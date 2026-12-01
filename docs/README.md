@@ -6,7 +6,8 @@
 
 | 文档 | 用途 | 什么时候看 |
 | --- | --- | --- |
-| [`project-structure.md`](project-structure.md) | 仓库文件地图、工具页与目录对应、改动守则 | 找文件、判断能不能动 |
+| [windows-user-guide.md](windows-user-guide.md) | 安装、配置、工具操作与故障排查 | 首次使用或查具体操作 |
+| [project-structure.md](project-structure.md) | 仓库文件地图、工具页与目录对应、改动守则 | 找文件、判断能不能动 |
 | [`windows-maintenance-model.md`](windows-maintenance-model.md) | 分阶段流程：开发、同步、上游对齐、发行前验收与回收 | 按任务阶段查阅 |
 | [`RUST_MIGRATION.md`](RUST_MIGRATION.md) | 哪些计算迁到 Rust、边界与验证口径 | 改计算、判断该走 Rust 还是 Python |
 
@@ -14,7 +15,7 @@
 
 - [`../AGENTS.md`](../AGENTS.md) — 维护约定（改动边界、验证策略、发布规则），改代码前必读
 - [`../CHANGELOG.md`](../CHANGELOG.md) — 逐版本记录，版本说明的唯一来源
-- [`../README.md`](../README.md) — 使用者文档（安装、配置、功能操作）
+- [`../README.md`](../README.md) — 项目首页（下载入口与工具一览）
 - [`../desktop/WINDOWS.md`](../desktop/WINDOWS.md) — 安装包使用边界与源码运行说明
 - [`../packaging/windows/README.md`](../packaging/windows/README.md) — Windows 打包与增量更新细则
 
