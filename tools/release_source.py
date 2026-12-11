@@ -25,8 +25,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--development", action="store_true")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--signing", choices=["unsigned", "signed"], default="unsigned")
+    parser.add_argument("--full-only", action="store_true")
     args = parser.parse_args()
     source = inspect_source(development=args.development)
+    source.update(signing=args.signing, full_only=args.full_only)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")

@@ -1,31 +1,171 @@
+import importlib.util
+import json
 import re
+import subprocess
+import tempfile
 import unittest
-from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from pathlib import Path, PurePosixPath
 
 
 TOOLBOX_TEST_TAGS = ()
 ROOT = Path(__file__).resolve().parents[3]
 
+AGENTS_MAX_BYTES = 6144
+USER_GUIDE_MAX_BYTES = 16384
+MAX_CHANGELOG_VERSIONS = 8
+
+ALLOWED_ROOT_DOCS = {"README.md", "AGENTS.md", "CHANGELOG.md", "NOTICE.md"}
+ALLOWED_DOCS_FILES = {
+    "docs/README.md",
+    "docs/windows-user-guide.md",
+    "docs/project-structure.md",
+    "docs/architecture.md",
+    "docs/maintenance.md",
+}
+ALLOWED_INFRA_DOCS = {
+    "desktop/assets/README.md",
+    "packaging/tauri/release_notes.md",
+}
+FORBIDDEN_ARCHIVE_DIRS = (
+    "docs/releases",
+    "docs/reviews",
+    "docs/superpowers",
+    "电力工具箱/docs",
+    "500kV断面分析/docs",
+    "说明文档",
+)
+
+
+def _load_doc_link_checker():
+    spec = importlib.util.spec_from_file_location("check_doc_links", ROOT / "tools/check_doc_links.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git_visible_markdown_files() -> list[str]:
+    listed = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"],
+        cwd=ROOT,
+    ).decode("utf-8")
+    return sorted(
+        filename
+        for filename in set(filter(None, listed.split("\0")))
+        if (ROOT / PurePosixPath(filename)).is_file()
+    )
+
 
 class MaintenanceDocumentationTests(unittest.TestCase):
-    def test_local_links_in_current_maintenance_docs(self):
-        documents = (
-            ROOT / "docs/README.md",
-            ROOT / "docs/project-structure.md",
-            ROOT / "docs/windows-maintenance-model.md",
-            ROOT / "packaging/windows/README.md",
+    def test_all_markdown_links_and_anchors(self):
+        checker = _load_doc_link_checker()
+        anchor_cache = {}
+        for filename in _git_visible_markdown_files():
+            document = ROOT / PurePosixPath(filename)
+            broken = list(checker.missing_links(document, anchor_cache))
+            with self.subTest(document=filename):
+                self.assertEqual(broken, [])
+
+    def test_doc_link_checker_detects_missing_heading_anchor(self):
+        checker = _load_doc_link_checker()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "target.md").write_text("# 目标\n\n## 有效章节\n", encoding="utf-8")
+            (base / "source.md").write_text(
+                "[ok](target.md#有效章节)\n[bad](target.md#不存在的章节)\n",
+                encoding="utf-8",
+            )
+            broken = list(checker.missing_links(base / "source.md"))
+            self.assertEqual(len(broken), 1)
+            self.assertEqual(broken[0][0], 2)
+            self.assertIn("missing anchor", broken[0][1])
+
+    def test_agents_md_size_budget(self):
+        size = (ROOT / "AGENTS.md").stat().st_size
+        self.assertLessEqual(
+            size,
+            AGENTS_MAX_BYTES,
+            f"AGENTS.md is {size} bytes (limit {AGENTS_MAX_BYTES}); move detailed procedures to docs/maintenance.md or docs/architecture.md.",
         )
-        for document in documents:
-            for target in re.findall(r"\[[^\]\n]+\]\(([^)\n]+)\)", document.read_text(encoding="utf-8")):
-                url = urlsplit(target)
-                if not url.scheme and not url.netloc and url.path:
-                    with self.subTest(document=document.name, link=target):
-                        self.assertTrue((document.parent / unquote(url.path)).exists())
+
+    def test_user_guide_size_budget(self):
+        size = (ROOT / "docs/windows-user-guide.md").stat().st_size
+        self.assertLessEqual(
+            size,
+            USER_GUIDE_MAX_BYTES,
+            f"docs/windows-user-guide.md is {size} bytes (limit {USER_GUIDE_MAX_BYTES}); keep it a concise quick reference and move complex contracts to module READMEs.",
+        )
+
+    def test_project_structure_covers_all_catalog_tool_ids(self):
+        catalog_text = (ROOT / "电力工具箱/toolbox/catalog.py").read_text(encoding="utf-8")
+        tool_ids = re.findall(r'ToolDescriptor\(\s*"([^"]+)"', catalog_text)
+        self.assertGreaterEqual(len(tool_ids), 1, "Failed to parse ToolDescriptor entries from catalog.py")
+        structure_text = (ROOT / "docs/project-structure.md").read_text(encoding="utf-8")
+        missing = [tid for tid in tool_ids if f"`{tid}`" not in structure_text]
+        self.assertEqual(
+            missing,
+            [],
+            f"docs/project-structure.md is missing catalog tool_ids: {missing}",
+        )
+
+    def test_engineering_doc_whitelist_and_no_process_archives(self):
+        md_files = _git_visible_markdown_files()
+        root_docs = {f for f in md_files if "/" not in f}
+        self.assertEqual(root_docs, ALLOWED_ROOT_DOCS)
+
+        docs_files = {f for f in md_files if f.startswith("docs/")}
+        self.assertEqual(
+            docs_files,
+            ALLOWED_DOCS_FILES,
+            f"Unexpected files under docs/: {sorted(docs_files - ALLOWED_DOCS_FILES)}",
+        )
+
+        infra_docs = {
+            f
+            for f in md_files
+            if f.startswith(("desktop/", "packaging/", "native/"))
+        }
+        self.assertEqual(
+            infra_docs,
+            ALLOWED_INFRA_DOCS,
+            f"Unexpected engineering docs outside docs/: {sorted(infra_docs - ALLOWED_INFRA_DOCS)}",
+        )
+
+        for forbidden in FORBIDDEN_ARCHIVE_DIRS:
+            self.assertFalse(
+                (ROOT / forbidden).exists(),
+                f"Forbidden historical/archive doc directory exists: {forbidden} (keep history in Git/Releases).",
+            )
+
+    def test_changelog_rolling_window(self):
+        text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        versions = re.findall(r"^##\s+\[\d+\.\d+\.\d+\]", text, re.M)
+        self.assertGreaterEqual(len(versions), 1, "CHANGELOG.md must keep at least the latest released version.")
+        self.assertLessEqual(
+            len(versions),
+            MAX_CHANGELOG_VERSIONS,
+            f"CHANGELOG.md has {len(versions)} released versions (limit {MAX_CHANGELOG_VERSIONS}); prune oldest entries (kept in Git history).",
+        )
+
+    def test_only_current_workflow_entry_points_and_pinned_actions(self):
+        workflows = ROOT / ".github/workflows"
+        self.assertEqual({p.name for p in workflows.glob("*.yml")}, {"windows-desktop.yml", "release.yml"})
+        docs = (ROOT / "docs/maintenance.md").read_text(encoding="utf-8")
+        for path in workflows.glob("*.yml"):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(path.name, docs)
+            self.assertIn("npm --prefix desktop test", text)
+            self.assertIn("--require-hashes -r packaging/windows/build-requirements.txt", text)
+            references = re.findall(r"^\s*- uses: (.*)$", text, re.M)
+            self.assertTrue(references)
+            for reference in references:
+                self.assertRegex(reference, r"^[\w./-]+@[0-9a-f]{40} # v[0-9]+$")
+        release = (workflows / "release.yml").read_text(encoding="utf-8")
+        for marker in ("build-and-verify:", "environment: release", "needs: build-and-verify",
+                       "id-token: write", "attestations: write", "tools/release_ci.py"):
+            self.assertIn(marker, release)
 
     def test_runtime_lock_tracks_all_direct_pins_and_playwright_matches_node(self):
-        import json
-
         windows = ROOT / "packaging/windows"
         pins = re.findall(r"^([\w-]+)==([^\s]+)", (windows / "requirements.txt").read_text(), re.M)
         locked = dict(re.findall(r"^([\w-]+)==([^\s]+)", (windows / "runtime-win-x64.lock.txt").read_text(), re.M))

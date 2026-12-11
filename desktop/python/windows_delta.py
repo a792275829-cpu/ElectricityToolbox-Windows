@@ -15,7 +15,7 @@ import unicodedata
 import uuid
 
 from delta_update import cancelled, digest, safe_name, select_route
-from github_update import UpdateError, version_parts
+from github_update import UpdateError, trusted_url, version_parts
 
 FORMAT = 1
 PLATFORM = 'windows-x64'
@@ -56,7 +56,7 @@ def select_windows_route(index, current, target, full_size, repository):
             raise UpdateError('Windows 增量索引无效')
         base, end = _version(edge.get('base')), _version(edge.get('target'))
         name = patch_name(base, end)
-        if edge.get('browser_download_url') != f'https://github.com/{repository}/releases/download/v{end}/{name}':
+        if not trusted_url(edge.get('browser_download_url'), repository, f'download/v{end}/{name}'):
             raise UpdateError('Windows 补丁下载地址无效')
     return select_route(index, current, target, full_size, repository, PLATFORM)
 

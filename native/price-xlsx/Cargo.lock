@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "toolbox-price-xlsx"
-version = "0.1.0"
+version = "0.1.48"
 dependencies = [
  "base64",
  "bigdecimal",

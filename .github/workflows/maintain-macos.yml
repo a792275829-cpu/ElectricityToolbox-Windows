@@ -1,9 +1,0 @@
-# Deprecated dispatch alias. Use maintain-windows.yml for new Windows runs.
-name: Windows checks (deprecated dispatch alias)
-on:
-  workflow_dispatch:
-permissions:
-  contents: read
-jobs:
-  windows:
-    uses: ./.github/workflows/desktop-ci.yml

@@ -13,6 +13,10 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 REPOSITORY = "a792275829-cpu/ElectricityToolbox-Windows"
+WINDOWS_REPOSITORY_ALIASES = frozenset({
+    REPOSITORY.casefold(),
+    "a792275829-cpu/electricity_toolbox-Windows".casefold(),
+})
 CHECK_TIMEOUT = 10
 SHA256_DIGEST = re.compile(r"sha256:[a-fA-F0-9]{64}")
 
@@ -32,10 +36,31 @@ def version_parts(value: str) -> tuple[int, ...]:
     return parts + (0,) * (4 - len(parts))
 
 
-def trusted_url(value: str, repository: str) -> bool:
-    url = urlsplit(value)
-    return (url.scheme == "https" and url.netloc == "github.com"
-            and url.path.startswith(f"/{repository}/releases/"))
+def release_url_path(value: str, repository: str) -> str | None:
+    if not isinstance(value, str) or any(char.isspace() or ord(char) < 32 for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+    except (TypeError, ValueError):
+        return None
+    if (url.scheme != "https" or url.netloc.casefold() != "github.com"
+            or url.query or url.fragment):
+        return None
+    parts = url.path.split("/", 4)
+    repository = repository.casefold()
+    aliases = WINDOWS_REPOSITORY_ALIASES if repository in WINDOWS_REPOSITORY_ALIASES else {repository}
+    if len(parts) != 5 or parts[3] != "releases" or "/".join(parts[1:3]).casefold() not in aliases:
+        return None
+    if any(part in {"", ".", ".."} for part in parts[4].split("/")):
+        return None
+    if any(char in parts[4] for char in ("%", chr(92))):
+        return None
+    return parts[4]
+
+
+def trusted_url(value: str, repository: str, expected_path: str | None = None) -> bool:
+    path = release_url_path(value, repository)
+    return path is not None and (expected_path is None or path == expected_path)
 
 
 @dataclass(frozen=True)
@@ -184,10 +209,10 @@ class GitHubUpdater:
 
         with request(base + "/latest") as response:
             page = response.geturl()
-            prefix = base + "/tag/"
-            if not page.startswith(prefix):
+            page_path = release_url_path(page, self.repository)
+            if not page_path or not page_path.startswith("tag/"):
                 raise UpdateError("GitHub 最新版本跳转地址无效")
-            tag = page[len(prefix):]
+            tag = page_path.removeprefix("tag/")
             if version_parts(tag) <= version_parts(self.current):
                 return None
             notes = "".join(read_html(response).notes).strip()
@@ -205,7 +230,7 @@ class GitHubUpdater:
             url = asset["browser_download_url"]
             if url.startswith("/"):
                 url = "https://github.com" + url
-            if not url.startswith(base + "/download/" + tag + "/") or not SHA256_DIGEST.fullmatch(
+            if not trusted_url(url, self.repository, f"download/{tag}/{asset['name']}") or not SHA256_DIGEST.fullmatch(
                     asset.get("digest", "")):
                 if required:
                     raise UpdateError("GitHub 发布附件链接或摘要无效")

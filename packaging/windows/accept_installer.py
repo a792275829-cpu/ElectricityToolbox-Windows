@@ -21,6 +21,14 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
+def require_inventory(actual: dict, expected: dict, label: str) -> None:
+    stale = actual.keys() - expected.keys()
+    missing = expected.keys() - actual.keys()
+    changed = {name for name in actual.keys() & expected.keys() if actual[name] != expected[name]}
+    require(not (stale or missing or changed),
+            f"{label}与全新安装不一致：残留 {len(stale)}，缺失 {len(missing)}，内容不同 {len(changed)}")
+
+
 def prepare_workspace(installation: Path, home: Path) -> None:
     payload = installation / "payload"
     subprocess.run(
@@ -58,7 +66,7 @@ def accept(old: Path, new: Path, patch: Path | None) -> None:
                 clone_installation(upgrade, stage)
                 apply_patch(stage, patch, baseline, target)
                 require(install_version(stage) == target, "补丁还原后的版本不匹配")
-                require(inventory(stage) == expected, "补丁还原与全新安装的文件清单不一致")
+                require_inventory(inventory(stage), expected, "补丁还原")
                 require(inventory(upgrade) == before, "补丁还原改变了旧版基准")
                 delta_home = work / "delta-workspace"
                 shutil.copytree(home, delta_home)
@@ -66,9 +74,14 @@ def accept(old: Path, new: Path, patch: Path | None) -> None:
                 require((delta_home / marker).read_text(encoding="utf-8") == marker_text,
                         "补丁还原后的工作区数据发生变化")
 
+            # Ensure the hook removes even a file absent from both installers.
+            stale = upgrade / "payload" / "acceptance-stale-payload.tmp"
+            require(not stale.exists() and not (fresh / "payload" / stale.name).exists(),
+                    "验收残留标记与发行文件冲突")
+            stale.write_text("remove during upgrade", encoding="utf-8")
             install_into(new, upgrade)
             require(install_version(upgrade) == target, "覆盖升级后的版本不匹配")
-            require(inventory(upgrade) == expected, "覆盖升级与全新安装的文件清单不一致")
+            require_inventory(inventory(upgrade), expected, "覆盖升级")
             prepare_workspace(upgrade, home)
             require((home / marker).read_text(encoding="utf-8") == marker_text, "覆盖升级改变了工作区数据")
 
@@ -77,7 +90,7 @@ def accept(old: Path, new: Path, patch: Path | None) -> None:
             check=True, timeout=600,
         )
     print(f"WINDOWS_INSTALLER_ACCEPTANCE=OK {baseline} -> {target} "
-          f"managed_entries={len(expected)} patch={'verified' if patch else 'full-only'}")
+          f"managed_entries={len(expected)} stale=0 patch={'verified' if patch else 'full-only'}")
 
 
 def main() -> None:

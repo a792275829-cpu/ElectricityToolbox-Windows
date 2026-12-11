@@ -1,17 +1,71 @@
-"""Check relative file paths in inline Markdown links and images."""
+"""Check relative file paths and Markdown heading anchors in inline links and HTML hrefs."""
 
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import unicodedata
 from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
 LINK = re.compile(r"""\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+["'][^\n]*?["'])?\s*\)""")
+HTML_HREF = re.compile(r"""<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*$")
 
 
-def missing_links(path: Path):
+def github_heading_slug(text: str) -> str:
+    cleaned = re.sub(r"`([^`]+)`", r"\1", text)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = cleaned.strip().lower()
+    out: list[str] = []
+    for ch in cleaned:
+        if ch in (" ", "-"):
+            out.append("-")
+        elif ch == "_":
+            out.append("_")
+        elif unicodedata.category(ch)[0] in ("L", "N"):
+            out.append(ch)
+    return "".join(out)
+
+
+def markdown_anchors(path: Path, cache: dict[Path, set[str]] | None = None) -> set[str]:
+    resolved = path.resolve()
+    if cache is not None and resolved in cache:
+        return cache[resolved]
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    fence = ""
+    for line in resolved.read_text(encoding="utf-8-sig").splitlines():
+        boundary = FENCE.match(line)
+        if boundary:
+            token = boundary[1]
+            if not fence:
+                fence = token
+            elif token.startswith(fence) and not line[boundary.end():].strip():
+                fence = ""
+            continue
+        if fence:
+            continue
+        match = HEADING.match(line)
+        if not match:
+            continue
+        slug = github_heading_slug(match[1])
+        if not slug:
+            continue
+        if slug in counts:
+            counts[slug] += 1
+            anchors.add(f"{slug}-{counts[slug]}")
+        else:
+            counts[slug] = 0
+            anchors.add(slug)
+    if cache is not None:
+        cache[resolved] = anchors
+    return anchors
+
+
+def missing_links(path: Path, anchor_cache: dict[Path, set[str]] | None = None):
+    cache = anchor_cache if anchor_cache is not None else {}
     fence = ""
     for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
         boundary = FENCE.match(line)
@@ -24,12 +78,22 @@ def missing_links(path: Path):
             continue
         if fence:
             continue
-        for link in LINK.finditer(line):
-            target = urlsplit(link[1] or link[2])
-            if target.scheme or target.netloc or not target.path or target.path.startswith("/"):
+        raw_targets = [link[1] or link[2] for link in LINK.finditer(line)]
+        raw_targets.extend(HTML_HREF.findall(line))
+        for raw in raw_targets:
+            target = urlsplit(raw)
+            if target.scheme or target.netloc or target.path.startswith("/"):
                 continue
-            if not (path.parent / unquote(target.path)).exists():
-                yield number, target.path
+            if not target.path and not target.fragment:
+                continue
+            resolved_target = path if not target.path else (path.parent / unquote(target.path))
+            if not resolved_target.exists():
+                yield number, raw
+                continue
+            if target.fragment and resolved_target.is_file() and resolved_target.suffix.lower() == ".md":
+                fragment = unquote(target.fragment).lower()
+                if fragment not in markdown_anchors(resolved_target, cache):
+                    yield number, f"{raw} (missing anchor #{fragment})"
 
 
 def main() -> int:
@@ -38,15 +102,16 @@ def main() -> int:
         cwd=ROOT,
     ).decode("utf-8")
     count = failures = 0
+    anchor_cache: dict[Path, set[str]] = {}
     for filename in sorted(set(filter(None, listed.split("\0")))):
         path = ROOT / PurePosixPath(filename)
         if not path.is_file():
             continue
         count += 1
-        for number, target in missing_links(path):
-            print(f"{filename}:{number}: missing relative link: {target}")
+        for number, target in missing_links(path, anchor_cache):
+            print(f"{filename}:{number}: broken relative link or anchor: {target}")
             failures += 1
-    print(f"Checked {count} Markdown files, {failures} missing relative links.")
+    print(f"Checked {count} Markdown files, {failures} broken relative links or anchors.")
     return int(failures > 0)
 
 

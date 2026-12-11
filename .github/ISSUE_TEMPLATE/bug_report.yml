@@ -1,0 +1,67 @@
+name: 故障与报错反馈
+description: 反馈工具箱安装、自动更新、登录或业务工具运行中的异常
+title: "[故障] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量补充 **工具名称、软件版本号与最早一条报错日志**，方便快速复现和定位。
+        > 日志位置：在工具箱窗口内打开 **「运行诊断 / 日志目录」** 即可查看最新日志文件。
+
+  - type: dropdown
+    id: tool
+    attributes:
+      label: 涉及工具 / 模块
+      description: 选择出现异常的具体工具或通用模块
+      options:
+        - 安装 / 自动更新 / 应用启动
+        - 统一账号 / 任务中心 / 界面通用
+        - 导出上网电量
+        - 风力预测截图
+        - 市场表更新
+        - 现货价格分析表更新
+        - 交易系统信息更新
+        - 功率调整收益统计表更新
+        - 广东电价预测
+        - 电力交易分析（出力受限分析）
+        - 500kV 断面分析
+        - 广东运行日报解析上传
+        - 南方分公司电力市场日报
+        - 生产经营报告生成（早报生成）
+        - 出清结果汇总上传
+        - 私有数据批量上传
+        - 上传集团每日数据
+        - WPS / KDocs 写入工具
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 工具箱版本号
+      description: 可在窗口标题栏或「检查更新」中查看
+      placeholder: 例如：0.1.48
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 异常现象与复现步骤
+      description: 请说明目标运行日期、触发操作，以及预期结果与实际结果的区别
+      placeholder: |
+        1. 目标运行日期：例如 2026-12-10
+        2. 操作步骤：点击了什么按钮 / 勾选了哪些选项
+        3. 实际现象：程序报错 / 数值口径不对 / 卡住无响应
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错日志或脱敏截图
+      description: 请粘贴「运行诊断 / 日志目录」中最早一条报错，或直接拖入不含账号密码的截图
+      placeholder: 在此粘贴关键报错行，或直接拖拽截图到输入框……
+    validations:
+      required: false

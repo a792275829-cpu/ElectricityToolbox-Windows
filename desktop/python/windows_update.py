@@ -16,10 +16,10 @@ import uuid
 import urllib.error
 import urllib.request
 
-from github_update import Cancelled, GitHubUpdater, Release, UpdateError, trusted_url, version_parts
+from github_update import REPOSITORY, Cancelled, GitHubUpdater, Release, UpdateError, trusted_url, version_parts
 from windows_delta import INDEX_NAME, cleanup_stage, install_version, prepare_update, select_windows_route
 
-WINDOWS_REPOSITORY = "a792275829-cpu/ElectricityToolbox-Windows"
+WINDOWS_REPOSITORY = REPOSITORY
 FALLBACK_NAME = 'windows-update-fallback.json'
 
 
@@ -50,8 +50,7 @@ def parse_windows_release(data, current):
         latest = version_parts(tag)
         if data['draft'] or data['prerelease'] or latest <= version_parts(current):
             return None
-        base = f'https://github.com/{WINDOWS_REPOSITORY}/releases'
-        if data['html_url'] != f'{base}/tag/{tag}':
+        if not trusted_url(data['html_url'], WINDOWS_REPOSITORY, f'tag/{tag}'):
             raise UpdateError('Windows 版本发布页面无效')
         name = installer_name(tag)
         assets = [asset for asset in data['assets'] if asset['name'] == name]
@@ -61,13 +60,13 @@ def parse_windows_release(data, current):
         if (type(asset['size']) is not int or not 0 < asset['size'] <= 2 * 1024**3
                 or not isinstance(asset['digest'], str)
                 or not re.fullmatch(r'sha256:[a-fA-F0-9]{64}', asset['digest'])
-                or asset['browser_download_url'] != f'{base}/download/{tag}/{name}'):
+                or not trusted_url(asset['browser_download_url'], WINDOWS_REPOSITORY, f'download/{tag}/{name}')):
             raise UpdateError('Windows 安装包链接、大小或 SHA-256 摘要无效')
         indices = [a for a in data['assets'] if a['name'] == INDEX_NAME]
         index = indices[0] if len(indices) == 1 else None
         if index and not (type(index.get('size')) is int and 0 < index['size'] <= 2*1024*1024
                 and isinstance(index.get('digest'), str) and re.fullmatch(r'sha256:[a-fA-F0-9]{64}',index['digest'])
-                and index.get('browser_download_url') == f'{base}/download/{tag}/{INDEX_NAME}'):
+                and trusted_url(index.get('browser_download_url'), WINDOWS_REPOSITORY, f'download/{tag}/{INDEX_NAME}')):
             index = None
         return Release(tag, str(data.get('body') or '此版本没有提供更新说明。')[:100_000],
                        data['html_url'], dict(asset), dict(index) if index else None)

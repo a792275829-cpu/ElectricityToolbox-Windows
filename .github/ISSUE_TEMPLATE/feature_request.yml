@@ -1,0 +1,54 @@
+name: 功能需求 / 口径调整
+description: 提出新功能建议、报表/写入口径变更或操作体验优化
+title: "[需求] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出功能建议或业务口径调整需求！若涉及 Excel 模板列变化或新网站接口，请一并说明参考文件或日期口径。
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 所属模块
+      options:
+        - 新增业务工具 / 整体体验优化
+        - 导出上网电量
+        - 风力预测截图
+        - 市场表更新
+        - 现货价格分析表更新
+        - 交易系统信息更新
+        - 功率调整收益统计表更新
+        - 广东电价预测
+        - 电力交易分析（出力受限分析）
+        - 500kV 断面分析
+        - 广东运行日报解析上传
+        - 南方分公司电力市场日报
+        - 生产经营报告生成（早报生成）
+        - 出清结果汇总上传
+        - 私有数据批量上传
+        - 上传集团每日数据
+        - WPS / KDocs 写入工具
+    validations:
+      required: true
+
+  - type: textarea
+    id: background
+    attributes:
+      label: 业务背景与口径说明
+      description: 描述当前痛点或需要调整的具体字段、日期口径、目标表格位置
+      placeholder: |
+        - 当前做法 / 痛点：
+        - 需要调整的字段或口径（如 D / D-1 / D-2、具体工作表与列）：
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望效果 / 参考示例
+      description: 如有参考截图或样例格式，可直接粘贴或拖入（注意脱敏）
+      placeholder: 描述希望达到的最终输出格式或交互效果……
+    validations:
+      required: false

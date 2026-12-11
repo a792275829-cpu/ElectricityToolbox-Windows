@@ -1,96 +1,47 @@
 # electricity-toolbox 工作约定
 
-平台范围：仅维护 **Windows 10 / 11 x64**。源码只保留 Windows 软件运行、构建、测试和维护所需的代码；删除 macOS 专用实现、平台分支、依赖、资源与 `*.command` 入口。共享模块须先核对 Windows 调用方，仅移除不再使用的实现，不因目录名称含 `tauri` 而整目录删除。新增功能只面向 Windows，不新增其他平台的兼容分支。历史发布记录、来源说明及依赖锁文件中的上游可选平台元数据不作代码清理。
+平台范围：仅维护 **Windows 10 / 11 x64**（混合运行时：Rust/Tauri 宿主 + Rust 任务服务/Excel 后端 + 原版 Tk/Python + 少量 Node）。不新增非 Windows 分支；保留原版 Tk 页面，不另写近似 UI。
 
-## 默认执行方式
+## 按需查阅路由（单一事实源）
 
-- 对修改、安装、配置、修复类请求，默认直接实施，不先输出长篇方案。
-- 只有业务口径、覆盖范围或破坏性操作存在实质歧义时才询问用户；其余小问题自行检查并处理。
-- 优先复用仓库已有的解析、计算、登录、写入和 GUI 适配逻辑，不创建功能重复的旁路实现。
-- 用户给出的中文字段名、日期口径、工作表名、单元格范围、文件路径和输出文件名均视为精确契约，不要擅自改写或推断。
-- 最终汇报保持简洁，只说明：完成内容、验证结果、输出路径和仍存在的问题。
+| 任务场景 | 必读文档 |
+| --- | --- |
+| 找文件、查调用链、判断载荷收录 | [docs/project-structure.md](docs/project-structure.md) |
+| 改桌面三层协议、工作区目录、Rust 后端/开关、自动更新 | [docs/architecture.md](docs/architecture.md) |
+| 初始化、测试、打包、归档回收、上游对齐、正式发行 | [docs/maintenance.md](docs/maintenance.md) |
+| 查 16 个工具的终端用户操作与配置 | [docs/windows-user-guide.md](docs/windows-user-guide.md) |
+| 全部文档与归档边界 | [docs/README.md](docs/README.md) |
 
-## 仓库与改动边界
+## 默认执行与改动边界
 
-- 本仓库是混合运行时项目：Rust/Tauri 宿主、Rust 任务服务与 Excel 后端、多个 Python/Tk 工具、少量 Node 工具，不要当作单一 Python 包处理。
-- **源码主线是 `main`**：它是集成、CI 和发行基线；允许短期 `codex/*` 工作分支，验证后合入 main。不重建长期 `development` 分支。
-- 动手前先看 `docs/project-structure.md` 判断目录性质；不清楚某目录能不能改时先查该文档，不猜。
-- 一次性产物不要放 `docs/` 根目录：评审与上游比对快照进 `docs/reviews/`，逐版本验证记录进 `docs/releases/vX.Y.Z.md`；`docs/README.md` 只索引当前有效文档与归档入口。
-- 修改前运行 `git status --short`，记录并保留用户已有改动；不得清理、覆盖或顺带格式化无关文件。
-- 只编辑完成当前任务所需的文件。真实配置、登录态、Cookie、`.browser-profile/`、业务数据、缓存与构建产物一律 Git 忽略，不入库、不写进日志和回复。
-- 修改现有功能时先查找其调用方、测试和 GUI 入口，避免只修脚本而遗漏工具箱页面或启动路径。
-- 修改、提交同步、正式发行是三个独立阶段。普通修复默认完成修改与验证；只有用户要求提交／同步时才提交推送，要求发行时才打标签、发布。只暂存本任务文件；已有混合改动无法可靠拆分时不替用户提交。推送后回读对应远端提交；验证受阻须明确说明，不冒充通过。
-- 本文件只定义长期规则；操作步骤以 `docs/windows-maintenance-model.md` 为准，目录事实以 `docs/project-structure.md` 为准。不在多份文档复制版本值、测试清单或发行检查表。
+- 修改、安装、配置、修复类请求默认直接实施；仅在业务口径、覆盖范围或破坏性操作有实质歧义时询问。最终汇报简明列出：完成内容、验证结果、输出路径与遗留问题。
+- 动手前运行 `git status --short`，保留用户已有改动，不顺带格式化或清理无关文件；只编辑当前任务所需文件。
+- 优先复用现有解析、计算、登录、写入与 GUI 适配逻辑；修改功能时同步核对调用方、测试、GUI 入口与载荷收录规则（`toolbox_*.py` 与 `MODULE_DIRECTORIES`）。
+- 源码主线是 `main`（允许短期 `codex/*` 分支）。**修改、提交同步、正式发行三阶段严格分离**：普通修复不自动提交、推送、升级版本或发版；仅在用户明确要求时暂存本任务文件并同步，推送后回读远端提交。
+- 真实配置、凭据、Cookie、登录态、`.browser-profile/`、业务数据、缓存与构建产物一律 Git 忽略，绝不入库或写入日志/回复。
 
-## 启动与依赖
+## 数据、Excel 与浏览器安全红线
 
-- Python 版本只有一处事实源：根目录 `.python-version`。本地 `.venv`、内置运行时和 CI 都按它安装，`build.ps1` 与 `verify_payload.py` 会校验，不一致直接报错；改动版本必须同时重建 payload。Windows 解释器是 `.venv\Scripts\python.exe`，不要把个人机器上的绝对解释器路径写入代码。
-- 依赖版本只在 `packaging/windows/requirements.txt` 维护（内置运行时用的同一套 pin）；根 `requirements.txt` 只转引它，不要另写版本号。
-- 入口：初始化 `setup_windows.ps1`，正式启动 `start_windows.ps1`，源码调试 `start_source_test.ps1`（`-Smoke` 自检输出 `TOOLBOX_SMOKE=OK`），安装包构建 `packaging/windows/build.ps1`。使用原版 Tk 页面，不另写一套外观近似的 UI。
-- 生成目录采用归档后重建；回收统一走 `packaging/windows/prune_build_archive.py`，默认预览、显式 `--apply` 执行，只允许仓库 `dist/build-archive/` 内的快照，拒绝链接／重解析点。成功构建可用 `-PruneArchive` 保留最近一份；失败现场保留至诊断结束。清理失败必须报告，不绕过会话守卫。不得删除源码、运行中目录、用户数据或虚拟环境的基础解释器。
-- 构建保留调用环境及安全守卫，不自动移除会话注入；`-KeepGuard` 仅作旧参数兼容。环境阻塞时保留第一条异常，修复环境后重试；不确定归档目标时用 `-DryRun` 自检。
-- 可移植承诺是：源码复制后可重新初始化，发行安装包独立运行。`.venv` 不承诺可搬移；复制／移动源码后重建它，不手改 `pyvenv.cfg` 修补路径。应用版本以 `desktop/package.json` 为准，Python 版本以 `.python-version` 为准，其他元数据由工具同步；目录名不承担版本管理。
-- 正式构建只使用干净 Git 检出的已跟踪文件，记录来源提交；开发构建显式传 `-DevelopmentBuild`，产物进入独立目录，禁止发布。`.gitignore` 不是载荷清单；新增模块必须核对载荷收录与安装版导入。
-- 目录和共享模块允许有目的地重构；同步调用方、注册项、载荷规则与兼容迁移，并验证源码及安装版。保持原版 Tk 页面，不把当前物理目录布局当作永久接口。
-- 路径处理使用 `pathlib.Path` 和脚本/仓库相对定位；打开目录及进程控制集中使用平台适配逻辑，避免把系统专用调用散布到业务页面。
-- Node/npm 依赖只应作用于实际需要它们的子工具，不得变成所有 Python 工具的强制前置条件。
+- 用户给出的中文字段名、日期口径（`D`/`D-1`/`D-2`）、工作表名、单元格范围、字段顺序与输出文件名均为精确契约，不得猜测或擅自改写；优先按标签/日期/表头定位。
+- 默认不覆盖用户原始工作簿，真实验证用副本或指定输出。Excel 写入退出码 `0` 不代表成功，必须重开文件回读关键单元格的值、顺序与显示格式（百分比、日期、空值、覆盖行为）。用户明确要求「执行真实写入」时须完成真实写入与回读。
+- `上网电量抓取`、`市场表更新`、`集团每日上传` 等工具的 `auth_state.json`、锁文件与 `.browser-profile/` 必须各自独立，禁止合并复用；退出后不得遗留锁文件。
 
-## Excel 与数据任务
+## 验证策略与工具链事实源
 
-- 修改映射前必须确认并显式保留：来源日期口径（如 `D`、`D-1`、`D-2`）、目标工作表、日期匹配方式、目标列范围、字段顺序和覆盖规则。
-- 报表名称不能唯一确定字段时，不要猜测；先从真实模板、现有代码或用户提供的精确字段表确认。
-- 优先按标签、日期或表头定位，避免在模板可能漂移时新增脆弱的固定行号。
-- 默认不覆盖用户原始工作簿；真实验证应使用副本或明确指定的输出文件。
-- 涉及 Excel 写入时，脚本退出码为 `0` 不足以证明成功；必须重新打开输出文件并回读关键单元格，核对值、字段顺序和必要的数字格式。
-- 百分比、日期时间、空值和已有单元格覆盖行为必须同时验证底层值与显示格式。
-- 用户明确要求“执行真实写入”时，在针对性测试通过后完成真实工作簿写入和回读，不得只做模拟测试。
-
-## 浏览器、登录态与并发
-
-- `上网电量抓取`、`市场表更新`、`集团每日上传` 等工具必须各自使用独立的 `auth_state.json`、锁文件和 `.browser-profile/`。
-- 不得为了复用登录而把多个可并行工具重新指向同一登录态或 profile 目录。
-- 修改登录、锁或 profile 逻辑时，检查所有消费者并做跨工具回归；验证退出后没有遗留锁文件。
-- 凭据、Cookie、登录态和真实配置只保存在 Git 忽略的本地文件中，日志和最终回复不得输出敏感内容。
-- 登录或网页自动化故障应保留第一条有效异常、退出码和复现命令；用户报告新 traceback 时按新的具体故障重新定位根因。
-
-## 验证策略
-
-- 采用“最小充分验证”，先跑与改动最相关的测试，再按风险扩大范围。测试统一走一个入口，不要手拼 `PYTHONPATH` 或直接 `unittest discover`（会卡在 GUI／网络用例上）：
-
+- 版本事实源：Python 见 `.python-version`（`.venv\Scripts\python.exe`），依赖见 `packaging/windows/requirements.txt`（锁文件 `runtime-win-x64.lock.txt`），Node 见 `.node-version`，Rust 见 `rust-toolchain.toml`，应用版本见 `desktop/package.json`。
+- 采用最小充分验证，**统一走测试入口**（禁止手拼 `PYTHONPATH` 或直接 `unittest discover`）：
   ```powershell
-  .venv\Scripts\python.exe tools\run_tests.py                    # fast 档：工具箱非 GUI/非联网 + 桌面
-  .venv\Scripts\python.exe tools\run_tests.py full               # 全量：含 GUI、联网与 500kV
-  .venv\Scripts\python.exe tools\run_tests.py --group desktop     # 只跑某一组
-  .venv\Scripts\python.exe tools\run_tests.py --module test_date_inputs   # 指定的模块，可重复
+  .venv\Scripts\python.exe tools\run_tests.py                          # fast 档
+  .venv\Scripts\python.exe tools\run_tests.py --module <name>          # 针对性模块
+  .venv\Scripts\python.exe tools\run_tests.py --group desktop          # 桌面/打包/文档护栏
+  .venv\Scripts\python.exe -X utf8 tools\check_doc_links.py            # 链接与 #anchor 校验
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\start_source_test.ps1 -Smoke
   ```
+- 新测试模块顶层必须显式声明 `TOOLBOX_TEST_TAGS = ()` 或 `("gui", "network")`。被环境/外部服务阻塞时明确报告未验证部分，不冒充通过；不用生产数据跑自动上传测试。
 
-  入口按模块隔离并带超时，保留后端环境变量。测试目录／分组只在 `tools/run_tests.py` 注册；只有环境或调用方式变化时才改 CI，不复制模块清单。测试可用模块顶层 `TOOLBOX_TEST_TAGS = ()` 或 `("gui", "network")` 显式声明需求，优先于旧启发式分类；新增测试必须声明，旧测试按实际需求逐步迁移。
-- 纯文档修改检查链接、命令和规则一致性，无需运行 GUI；界面文案／布局修改运行对应模块或页面创建 smoke test。
-- 计算、解析、映射修改：运行针对性模块，并用小型或真实样本核对结果。
-- 登录、真实写入、安装、并发改动：运行端到端流程，并检查实际产物或持久化状态。
-- 更新器、增量补丁与打包相关用例同样用该入口的 `--group desktop`。
-- 启动器 smoke test：`start_source_test.ps1 -Smoke`（输出 `TOOLBOX_SMOKE=OK`）。
-- 修改依赖或启动流程时，运行 `setup_windows.ps1` 或等价的 `.venv` 导入检查，并验证启动器实际可用。
-- 测试被环境、权限或外部服务阻塞时，明确报告未验证部分及具体原因，不要把部分成功表述成全部完成。
-- 发行前统一入口使用 `full --strict`，缺少整个测试模块依赖不得静默通过；模块内跳过项还须结合日志确认是否属于 Windows 必需能力。GUI／联网测试只使用隔离数据与测试账号，不因要求端到端而自动上传生产数据。
+## 文档与版本卫生（CI 强约束）
 
-## 输出与交付
-
-- 用户要求生成脚本、工作簿、报告或其他文件时，交付可直接使用的结果，不只提供操作说明。
-- 输出文件名应稳定、可辨识，并避免覆盖输入；最终回复给出绝对路径。
-- 报告验证证据时优先给出关键计数、关键单元格回读值、测试摘要或真实运行结果，不粘贴冗长完整日志。
-
-## 版本与更新日志
-
-- Windows 版本独立单调递增，已发布版本不得复用或倒退。mac 功能来源在 `docs/reviews/upstream-review-<日期>.md` 记录版本与提交，与 Windows 发行号解耦；上游版本变化不要求本地同步发版。
-- 用户可见变化先记入根目录 `CHANGELOG.md` 的 `[Unreleased]`，发行时整理为日期明确的版本条目；条数按实际变化，不凑数。纯测试、文档和内部整理无需硬写用户功能。已发布条目仅允许有明确说明的事实勘误，历史验证不改写；本轮验证写进 review，正式验收写进 `docs/releases/vX.Y.Z.md`。
-- 用 `.venv\Scripts\python.exe packaging\tauri\version.py set X.Y.Z --notes "具体变更"` 同步版本和日志；多项变更重复传入 `--notes`。日期默认采用 Asia/Shanghai，历史记录必须保留。
-- `set` 时将已完成的 Unreleased 条目作为 `--notes` 输入并移除对应草稿，未完成条目保留；同一变化不在草稿与发行条目重复维护。日常开发不必提前升级应用版本。
-- `CHANGELOG.md` 是逐版本更新内容的唯一来源；`packaging/tauri/release_notes.md` 只维护通用安装说明。发布时由 `version.py --release-notes` 提取当前版本内容并拼接安装说明。
-- 发布前执行 `version.py check --tag vX.Y.Z --require-notes`，确认版本一致且更新内容非空；缺少对应日志时禁止打包发布。已发布的版本不覆盖，下一次发布递增版本号。
-- 正式公开前完成隔离目录的全新安装、覆盖升级及补丁实际还原验收，回读版本、关键文件和数据保留情况；发布后核对远端附件摘要与真实下载链路。人工发布前的准备与校验尽量脚本化，不把首次安装验收留到公开之后。
-- 只发 Windows x64：构建 NSIS 安装包及 SHA-256，完成针对性测试与摘要校验后才发布正式版；生成物和签名私钥不进入 Git。0.1.28 起优先使用 Windows 文件增量补丁与 `windows-update-manifest.json`，缺少路径或验证失败回退完整 NSIS；0.1.27 及更早客户端需最后完整升级一次。跨主／次版本或 `build.ps1 -FullOnly` 的重大更新用完整包重设补丁基线。
-- 发布补丁前必须用旧应用副本实际还原，核对全部文件，并校验索引及 GitHub 附件摘要。签名与安装状态的验收口径以 [Windows 维护流程](docs/windows-maintenance-model.md#4-正式发行完整检查表) 为准；禁止把测试补丁直接当发行包。
-- 增量更新只在临时副本还原完整应用，校验后退出旧程序再运行安装程序，继续复用安装回滚逻辑，保留原配置、用户数据和样例。
-- `main` 上的 `maintain-*.yml` 只是转发壳，调用同仓库 reusable workflow，只跑检查和构建，不创建 Release；在本仓库打 tag 不触发发布，附件由手动上传。
-- 本仓库不保留 macOS 构建与 DMG 发布实现；历史发行附件和验证记录保持原状。
+- `CHANGELOG.md` 是逐版本用户可见更新的唯一来源（先记 `[Unreleased]`，内部整理不凑条目，工作树滚动保留最近 5 版、CI 限 ≤ 8 版，更早历史见 Git / Releases）；发版、打包与验收细则严格按 [docs/maintenance.md](docs/maintenance.md) 执行。
+- 文档分工与防漂移：`docs/windows-user-guide.md` 仅作终端用户轻量速查（CI 限 ≤ 16 KB，不逐按钮复述 UI）；复杂业务字段口径/CLI 就近放各自业务目录 `README.md`（简单工具不建）；跨模块“不能这样改”的负向约束写进 `docs/architecture.md`，模块级踩坑绑定到回归测试 docstring 与对应业务 `README.md`（不另建 `decisions.md`）。
+- 现行工程文档集中在 `docs/`（受白名单校验），禁止在根目录、`desktop/`、`packaging/`、`native/` 新增未登记文档，禁止创建 `docs/releases/`、`docs/reviews/` 等历史过程归档目录；新增/改动工具页须同步 `docs/project-structure.md` 映射表（CI 自动校验 `catalog.py` 一致性）。
+- 纯文档改动或标题变更后，必须运行 `check_doc_links.py` 与 `run_tests.py --module test_maintenance_docs`。

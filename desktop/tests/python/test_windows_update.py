@@ -150,6 +150,32 @@ class WindowsChannelTests(unittest.TestCase):
         data=metadata();data['assets'].append(dict(name='windows-update-manifest.json',size=True))
         self.assertIsNone(parse_windows_release(data,'0.1.21').update_asset)
 
+    def test_repository_alias_and_case_for_api_assets(self):
+        import windows_delta
+        data = metadata()
+        alias = "A792275829-CPU/ELECTRICITY_TOOLBOX-windows"
+        data["html_url"] = data["html_url"].replace(WINDOWS_REPOSITORY, alias)
+        asset = data["assets"][0]
+        asset["browser_download_url"] = asset["browser_download_url"].replace(WINDOWS_REPOSITORY, alias)
+        index = dict(asset, name=windows_delta.INDEX_NAME,
+                     browser_download_url=asset["browser_download_url"].rsplit("/", 1)[0]
+                     + "/" + windows_delta.INDEX_NAME)
+        data["assets"].append(index)
+        self.assertEqual(parse_windows_release(data, "0.1.20").update_asset, index)
+        for bad in ("https://github.com.evil.invalid", "https://github.com:443", "https://attacker@github.com"):
+            with self.subTest(bad=bad), self.assertRaises(UpdateError):
+                invalid = dict(data, html_url=data["html_url"].replace("https://github.com", bad))
+                parse_windows_release(invalid, "0.1.20")
+
+    def test_repository_alias_in_delta_index(self):
+        import windows_delta
+        name = windows_delta.patch_name("0.1.20", "0.1.22")
+        edge = dict(base="0.1.20", target="0.1.22", name=name, size=1,
+                    digest="sha256:" + "a" * 64,
+                    browser_download_url=f"https://github.com/A792275829-CPU/electricity_toolbox-Windows/releases/download/v0.1.22/{name}")
+        index = dict(format=1, platform=windows_delta.PLATFORM, version="0.1.22", patches=[edge])
+        self.assertEqual(windows_delta.select_windows_route(index, "0.1.20", "0.1.22", 10, WINDOWS_REPOSITORY), [edge])
+
     def test_retired_account_release_is_not_accepted_by_migration_channel(self):
         data=metadata('0.1.25')
         retired='Qiaozhang13/electricity-toolbox-rust-windows'
@@ -190,6 +216,9 @@ class WindowsChannelTests(unittest.TestCase):
 
     def test_rate_limit_fallback_reads_only_verified_windows_asset(self):
         data=metadata();asset=data['assets'][0];calls=[]
+        alias = "A792275829-CPU/electricity_toolbox-Windows"
+        data["html_url"] = data["html_url"].replace(WINDOWS_REPOSITORY, alias)
+        asset["browser_download_url"] = asset["browser_download_url"].replace(WINDOWS_REPOSITORY, alias)
         base=f'https://github.com/{WINDOWS_REPOSITORY}/releases'
         def opener(request,timeout):
             calls.append((request.full_url,request.get_method()))
@@ -198,7 +227,7 @@ class WindowsChannelTests(unittest.TestCase):
             if request.full_url==base+'/latest':
                 return Response(b'<div class="markdown-body">Windows notes</div>',data['html_url'])
             if request.full_url==base+'/expanded_assets/v0.1.22':
-                html=f'<li><a href="/{WINDOWS_REPOSITORY}/releases/download/v0.1.22/{asset["name"]}">installer</a><clipboard-copy value="{asset["digest"]}"></clipboard-copy></li>'
+                html=f'<li><a href="/{alias}/releases/download/v0.1.22/{asset["name"]}">installer</a><clipboard-copy value="{asset["digest"]}"></clipboard-copy></li>'
                 return Response(html.encode(),request.full_url)
             if request.full_url==asset['browser_download_url'] and request.get_method()=='HEAD':
                 return Response(b'',request.full_url,{'Content-Length':str(len(PAYLOAD))})

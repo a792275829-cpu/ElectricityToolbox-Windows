@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 Windows 使用指南与常见排障
+    url: https://github.com/a792275829-cpu/ElectricityToolbox-Windows/blob/main/docs/windows-user-guide.md
+    about: 提交问题前，可先查阅首次配置、写入口径、网络代理与常见报错排查。
+  - name: 📋 最近更新日志（CHANGELOG）
+    url: https://github.com/a792275829-cpu/ElectricityToolbox-Windows/blob/main/CHANGELOG.md
+    about: 查看最新版本已修复的问题、口径变更与增量更新记录。

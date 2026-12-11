@@ -220,7 +220,7 @@ class StoragePathTests(unittest.TestCase):
                      "每日生产经营情况汇报自动生成工具/模板/每日生产经营情况汇报（自动）.docx", "500kV断面分析/500kV节点拓扑.md"):
             self.assertTrue(module.runtime_source(Path(name)), name)
         for name in ("desktop/tests/python/test_desktop.py", "desktop/src/App.tsx", "packaging/tauri/prepare_payload.py",
-                     ".github/workflows/desktop-ci.yml", "电力工具箱/tests/test_toolbox.py", "上网电量抓取/config.json",
+                     ".github/workflows/windows-desktop.yml", "电力工具箱/tests/test_toolbox.py", "上网电量抓取/config.json",
                      "上网电量抓取/auth_state.json", "测试样例/输入.xlsx", "00_启动/电力工具箱.command"):
             self.assertFalse(module.runtime_source(Path(name)), name)
 

@@ -4,51 +4,27 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_call:
-    inputs:
-      tag:
-        type: string
-        default: ''
-      full_only:
-        type: boolean
-        default: false
-      installer:
-        type: boolean
-        default: true
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Optional existing version tag (empty builds main)
-        type: string
-        default: ''
-      full_only:
-        description: Reset the patch baseline with a full installer
-        type: boolean
-        default: false
-      installer:
-        description: Build the self-contained NSIS installer
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 env:
-  PYTHONUTF8: "1"
+  PYTHONUTF8: '1'
   PYTHONIOENCODING: utf-8
 
 jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || (github.event_name == 'workflow_dispatch' && 'main' || github.ref) }}
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version-file: .python-version
       - name: Check Markdown relative links
         run: python -X utf8 tools/check_doc_links.py
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .node-version
           cache: npm
@@ -60,12 +36,13 @@ jobs:
           rustup toolchain install $channel --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             native/price-xlsx -> target
             desktop/src-tauri -> target
-      - run: python -m pip install -r packaging/windows/build-requirements.txt
+      - run: >-
+          python -m pip install --only-binary :all: --require-hashes -r packaging/windows/build-requirements.txt
       - run: >-
           python -m pip install --only-binary :all: --require-hashes
           -r packaging/windows/runtime-win-x64.lock.txt
@@ -75,15 +52,7 @@ jobs:
         run: ./start_source_test.ps1 -Smoke -Python (Get-Command python).Source
       - run: python native/price-xlsx/build.py
       - run: cargo test --manifest-path native/price-xlsx/Cargo.toml --locked
-      - name: Validate version and release notes
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        shell: pwsh
-        run: |
-          $versionArgs = @('packaging/tauri/version.py', 'check', '--require-notes')
-          if ($env:RELEASE_TAG) { $versionArgs += @('--tag', $env:RELEASE_TAG) }
-          python @versionArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: python packaging/tauri/version.py check --require-notes
       - name: Install optional uploader dependencies
         working-directory: 电力工具脚本/private-data-uploader-tool
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -96,6 +65,7 @@ jobs:
         run: python tools/run_tests.py full --strict
       - run: npm ci
         working-directory: desktop
+      - run: npm --prefix desktop test
       - run: npm run web:build
         working-directory: desktop
       - name: Compile and test Rust desktop protocol
@@ -111,7 +81,6 @@ jobs:
           if (-not $runtime) { throw 'Pinned standalone Python runtime was not installed.' }
           "PAYLOAD_PYTHON_ROOT=$($runtime.FullName)" >> $env:GITHUB_ENV
       - name: Smoke-test the Windows payload in an isolated workspace
-        if: ${{ !((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.installer) }}
         run: |
           $payload = Join-Path $env:RUNNER_TEMP 'toolbox-smoke-payload'
           python packaging/windows/prepare_payload.py --python-root $env:PAYLOAD_PYTHON_ROOT --payload-dir $payload --development-build
@@ -119,23 +88,3 @@ jobs:
           python packaging/windows/verify_payload.py --payload-dir $payload --development-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/smoke_windows_payload.py $payload
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build Windows installer
-        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.installer
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          python -m venv .venv --system-site-packages
-          $buildArgs = @{ PythonRoot = $env:PAYLOAD_PYTHON_ROOT }
-          if (-not $env:RELEASE_TAG) { $buildArgs.DevelopmentBuild = $true }
-          if ('${{ inputs.full_only }}' -eq 'true') { $buildArgs.FullOnly = $true }
-          ./packaging/windows/build.ps1 @buildArgs
-      - uses: actions/upload-artifact@v4
-        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.installer
-        with:
-          name: ${{ inputs.tag && 'electricity-toolbox-windows-x64' || 'electricity-toolbox-windows-x64-development' }}
-          path: |
-            dist/windows/*
-            dist/windows-development/*
-          if-no-files-found: error

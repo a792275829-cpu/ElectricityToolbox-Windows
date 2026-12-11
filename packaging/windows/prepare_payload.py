@@ -46,7 +46,7 @@ def archive_plan(payload_dir: Path, archive_root: Path, stamp: str):
 def stash(path: Path, name: str, archive_root: Path, stamp: str):
     """Move a generated tree aside; renaming never counts as a bulk delete.
 
-    Agent sessions inject a bulk-delete guard (see packaging/windows/README.md).
+    Agent sessions inject a bulk-delete guard (see docs/maintenance.md).
     It fails closed inside non-interactive build children, so packaging must not
     call shutil.rmtree on the generated trees. Renames stay on the same volume.
     """
@@ -74,6 +74,15 @@ def find_uv() -> Path:
     if on_path:
         return Path(on_path)
     raise FileNotFoundError('Windows packaging requires uv.exe alongside Python, in Scripts, or on PATH.')
+
+
+def pinned_uv_version(requirements: Path) -> str:
+    pins = [line.split()[0].removeprefix("uv==")
+            for line in requirements.read_text(encoding="utf-8").splitlines()
+            if line.startswith("uv==")]
+    if len(pins) != 1 or not pins[0]:
+        raise ValueError("Windows build requirements must contain exactly one uv pin.")
+    return pins[0]
 
 
 def prepare(python_root: Path, forecast_workbook: Path | None = None,
@@ -109,7 +118,7 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
     run([python_root / 'python.exe', '-c',
          'import struct,sys,tkinter; assert struct.calcsize("P")==8; assert sys.version_info>=(3,11); t=tkinter.Tk();t.withdraw();t.destroy()'])
     uv = find_uv()
-    expected_uv = (ROOT / 'packaging/windows/build-requirements.txt').read_text().strip().split('==')[1]
+    expected_uv = pinned_uv_version(ROOT / 'packaging/windows/build-requirements.txt')
     uv_version = subprocess.check_output([str(uv), '--version'], text=True).split()[1]
     if uv_version != expected_uv:
         raise RuntimeError(f'Windows packaging requires uv {expected_uv}; found {uv_version}.')

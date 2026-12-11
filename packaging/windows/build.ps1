@@ -1,6 +1,8 @@
 ﻿param([Parameter(Mandatory=$true)][string]$PythonRoot, [string]$ForecastWorkbook, [switch]$FullOnly,
       [switch]$PruneArchive, [switch]$DryRun, [switch]$KeepGuard, [string]$ArchiveRoot,
-      [switch]$DevelopmentBuild)
+      [switch]$DevelopmentBuild, [string]$BaselineInstaller,
+      [string]$SignCommandJson = $env:TOOLBOX_SIGN_COMMAND_JSON,
+      [string]$CertificateThumbprint = $env:TOOLBOX_SIGN_CERT_THUMBPRINT)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 Set-Location -LiteralPath $root
@@ -10,7 +12,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 $env:PATH = "$env:USERPROFILE/.cargo/bin;$root/.venv/Scripts;$env:PATH"
 $archiveRoot = if ($ArchiveRoot) { [IO.Path]::GetFullPath($ArchiveRoot) } else { Join-Path $root 'dist/build-archive' }
 # Generated trees are replaced by renaming them aside, so the build stays correct
-# even when the guard cannot be dropped; see packaging/windows/README.md.
+# even when the guard cannot be dropped; see docs/maintenance.md.
 function Archive-Generated([string]$LiteralPath, [string]$Name) {
     if (-not (Test-Path -LiteralPath $LiteralPath)) { return }
     $target = Join-Path $archiveRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
@@ -23,6 +25,21 @@ function Archive-Generated([string]$LiteralPath, [string]$Name) {
 function Run-Native([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Program" }
+}
+function Read-Native([string]$Program, [string[]]$Arguments) {
+    $result = & $Program @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Version check failed: $Program" }
+    return $result
+}
+function Assert-PinnedVersion([string]$Tool, [string]$Actual, [string]$Expected) {
+    if (-not $Expected -or $Actual -cne $Expected) {
+        throw "$Tool runs '$Actual'; repository pins '$Expected'."
+    }
+}
+function Assert-Authenticode([string]$File) {
+    if ((Get-AuthenticodeSignature -LiteralPath $File).Status -ne 'Valid') {
+        throw "Authenticode verification failed: $File"
+    }
 }
 $arguments = @('packaging/windows/prepare_payload.py', '--python-root', $PythonRoot, '--archive-root', $archiveRoot)
 if ($ForecastWorkbook) { $arguments += @('--forecast-workbook', $ForecastWorkbook) }
@@ -50,12 +67,33 @@ $expectedPython = (Get-Content -LiteralPath (Join-Path $root '.python-version') 
 if (-not $expectedPython) { throw '.python-version is empty.' }
 $runtimePython = Join-Path $PythonRoot 'python.exe'
 if (-not (Test-Path -LiteralPath $runtimePython)) { throw "PythonRoot must contain python.exe: $PythonRoot" }
-$actualPython = (& $runtimePython '-c' "import sys;print('.'.join(map(str,sys.version_info[:3])))").Trim()
-if ($actualPython -ne $expectedPython) {
-    throw "PythonRoot runs $actualPython but .python-version pins $expectedPython; use that CPython or update .python-version first."
+$actualPython = Read-Native $runtimePython @('-c', "import sys;print('.'.join(map(str,sys.version_info[:3])))")
+Assert-PinnedVersion 'PythonRoot' $actualPython $expectedPython
+$expectedNode = (Get-Content -LiteralPath (Join-Path $root '.node-version') -Raw).Trim()
+Assert-PinnedVersion 'Node.js' (Read-Native 'node.exe' @('--version')) "v$expectedNode"
+$expectedRust = Read-Native "$root/.venv/Scripts/python.exe" @('-c', "import tomllib; print(tomllib.load(open('rust-toolchain.toml','rb'))['toolchain']['channel'])")
+$rustInfo = Read-Native 'rustc.exe' @('--version', '--verbose')
+Assert-PinnedVersion 'Rust' (($rustInfo -clike 'release: *') -replace '^release: ', '') $expectedRust
+Assert-PinnedVersion 'Rust host' (($rustInfo -clike 'host: *') -replace '^host: ', '') 'x86_64-pc-windows-msvc'
+
+$signing = 'unsigned'
+$signConfig = $null
+if ($SignCommandJson -and $CertificateThumbprint) { throw 'Choose one Authenticode signing method.' }
+if ($SignCommandJson) {
+    try { $command = $SignCommandJson | ConvertFrom-Json }
+    catch { throw 'Invalid Authenticode signing command JSON.' }
+    if ($command.cmd -isnot [string] -or -not $command.cmd.Trim() -or
+        $command.args -isnot [array] -or '%1' -cnotin $command.args) {
+        throw 'Signing command needs cmd and an args array containing %1.'
+    }
+    $signConfig = @{ signCommand = @{ cmd = $command.cmd; args = $command.args } }
 }
-Write-Host "Packaging runtime Python $actualPython (matches .python-version)"
-Run-Native "$root/.venv/Scripts/python.exe" @('-m', 'pip', 'install', '-r', 'packaging/windows/build-requirements.txt')
+if ($CertificateThumbprint) {
+    if ($CertificateThumbprint -notmatch '^[a-fA-F0-9]{40}$') { throw 'Invalid signing certificate thumbprint.' }
+    $signConfig = @{ certificateThumbprint = $CertificateThumbprint; digestAlgorithm = 'sha256' }
+}
+Write-Host "Pinned Python $expectedPython, Node.js $expectedNode, Rust $expectedRust (Windows x64)"
+Run-Native "$root/.venv/Scripts/python.exe" @('-m', 'pip', 'install', '--only-binary', ':all:', '--require-hashes', '-r', 'packaging/windows/build-requirements.txt')
 Run-Native "$root/.venv/Scripts/python.exe" $arguments
 # Verify the assembled payload against the checkout before invoking Tauri.
 $verifyArgs = @('packaging/windows/verify_payload.py')
@@ -66,8 +104,21 @@ $env:PATH = "$root/desktop/src-tauri/payload/runtime/node;$env:PATH"
 Archive-Generated (Join-Path $root 'desktop/node_modules') 'node_modules'
 Run-Native 'npm.cmd' @('--prefix', 'desktop', 'ci')
 Push-Location -LiteralPath (Join-Path $root 'desktop')
-try { Run-Native 'npm.cmd' @('run', 'build', '--', '--bundles', 'nsis') }
-finally { Pop-Location }
+$signFile = $null
+try {
+    $tauriArgs = @('run', 'build', '--', '--bundles', 'nsis')
+    if ($signConfig) {
+        $signFile = Join-Path ([IO.Path]::GetTempPath()) ("toolbox-sign-" + [guid]::NewGuid() + ".json")
+        $config = @{ bundle = @{ windows = $signConfig } } | ConvertTo-Json -Depth 8 -Compress
+        [IO.File]::WriteAllText($signFile, $config)
+        $tauriArgs += @('--config', $signFile)
+    }
+    Run-Native 'npm.cmd' $tauriArgs
+}
+finally {
+    if ($signFile -and (Test-Path -LiteralPath $signFile)) { Remove-Item -LiteralPath $signFile }
+    Pop-Location
+}
 $output = if ($DevelopmentBuild) { Join-Path $root 'dist/windows-development' } else { Join-Path $root 'dist/windows' }
 New-Item -ItemType Directory -Force $output | Out-Null
 $targetRoot = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { "$root/desktop/src-tauri/target" }
@@ -75,6 +126,11 @@ $version = (Get-Content -LiteralPath "$root/desktop/package.json" -Raw | Convert
 $downloadName = "ElectricityToolbox_${version}_windows_x64_setup.exe"
 $installers = @(Get-ChildItem -LiteralPath "$targetRoot/release/bundle/nsis" -Filter "*_${version}_x64-setup.exe")
 if ($installers.Count -ne 1) { throw 'NSIS build must produce exactly one installer for the current version.' }
+if ($signConfig) {
+    Assert-Authenticode $installers[0].FullName
+    Assert-Authenticode "$targetRoot/release/electricity-toolbox.exe"
+    $signing = 'signed'
+}
 $installers | ForEach-Object {
     $destination = Join-Path $output $downloadName
     if (Test-Path -LiteralPath $destination) { throw "Versioned installer already exists: $destination" }
@@ -83,6 +139,8 @@ $installers | ForEach-Object {
     [IO.File]::WriteAllText("$destination.sha256", "$digest  $downloadName`n")
 }
 Write-Host "Windows installer and SHA256: $output"
+$sourceArgs += @('--signing', $signing)
+if ($FullOnly) { $sourceArgs += '--full-only' }
 Run-Native "$root/.venv/Scripts/python.exe" ($sourceArgs + @('--output', (Join-Path $output "source-$version.json")))
 
 if ($DevelopmentBuild) {
@@ -95,6 +153,7 @@ if ($DevelopmentBuild) {
 
 $deltaArguments = @('packaging/windows/build_updates.py', '--installer', (Join-Path $output $downloadName), '--output', $output)
 if ($FullOnly) { $deltaArguments += '--full-only' }
+elseif ($BaselineInstaller) { $deltaArguments += @('--base-installer', $BaselineInstaller) }
 Run-Native "$root/.venv/Scripts/python.exe" $deltaArguments
 
 # A release without this index silently disables the delta channel for every client.
