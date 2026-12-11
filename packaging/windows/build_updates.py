@@ -119,7 +119,7 @@ def installed(installer):
                 for name,(value,kind) in values.items():winreg.SetValueEx(key,name,0,kind,value)
             if not exists:winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER,keypath,view)
 
-def build_one(old,new,assets,full_size):
+def build_one(old,new,assets,full_size,restore_check=True):
     base,target=install_version(old),install_version(new)
     patch=assets/patch_name(base,target)
     inventories={}
@@ -127,17 +127,25 @@ def build_one(old,new,assets,full_size):
     if edge['size']>=full_size:
         patch.unlink();return None
     before,after=inventories['before'],inventories['after']
-    with tempfile.TemporaryDirectory(prefix='ElectricityToolboxDeltaVerify-') as folder:
-        stage=Path(folder)/'restored'
-        counts=clone_installation(old,stage)
-        apply_patch(stage,patch,base,target)
-        if inventory(stage)!=after or inventory(old)!=before:
-            raise UpdateError('Windows 补丁还原或旧版保护验证失败')
+    if restore_check:
+        with tempfile.TemporaryDirectory(prefix='ElectricityToolboxDeltaVerify-') as folder:
+            stage=Path(folder)/'restored'
+            counts=clone_installation(old,stage)
+            apply_patch(stage,patch,base,target)
+            if inventory(stage)!=after or inventory(old)!=before:
+                raise UpdateError('Windows 补丁还原或旧版保护验证失败')
+    else:
+        # 还原校验按文件逐个删除旧版条目；受限环境下改用独立验收脚本分批还原。
+        # 这里只标记延后，不把未执行的校验记作通过，发布前必须完成真实还原验收。
+        counts=dict(restore_check='deferred')
+        print('警告：已延后程序内补丁还原校验（RESTORE_CHECK=DEFERRED），'
+              '发布前必须用旧版安装副本完成独立还原验收',flush=True)
     edge['browser_download_url']=f'https://github.com/{REPOSITORY}/releases/download/v{target}/{patch.name}'
     print(json.dumps(dict(base=base,target=target,patch_bytes=edge['size'],full_bytes=full_size,**counts)),flush=True)
     return edge
 
-def build(root,output,full_only=False,base_roots=(),fetch_history=True,limit=3,base_installers=()):
+def build(root,output,full_only=False,base_roots=(),fetch_history=True,limit=3,base_installers=(),
+          restore_check=True):
     root,output=Path(root),Path(output);target=install_version(root);inventory(root)
     full=output/INSTALLER_NAME.format(target)
     if not full.is_file():raise UpdateError('请先构建本版本完整 Windows 安装包')
@@ -169,7 +177,7 @@ def build(root,output,full_only=False,base_roots=(),fetch_history=True,limit=3,b
             for old in base_roots:
                 base=install_version(old)
                 if base in seen or version_parts(base)[:2]!=version_parts(target)[:2]:continue
-                edge=build_one(old,root,assets,full.stat().st_size);seen.add(base)
+                edge=build_one(old,root,assets,full.stat().st_size,restore_check);seen.add(base)
                 if edge:index['patches'].append(edge)
             candidates={}
             for path in base_installers:
@@ -192,7 +200,7 @@ def build(root,output,full_only=False,base_roots=(),fetch_history=True,limit=3,b
             for base,installer in candidates.items():
                 with installed(installer) as old:
                     if install_version(old)!=base:raise UpdateError(f'历史 Windows 安装包与版本 {base} 不一致')
-                    edge=build_one(old,root,assets,full.stat().st_size);seen.add(base)
+                    edge=build_one(old,root,assets,full.stat().st_size,restore_check);seen.add(base)
                     if edge:index['patches'].append(edge)
     index['patches']=list({(e['base'],e['target']):e for e in index['patches']}.values())
     select_windows_route(index,'0.0.0',target,full.stat().st_size,REPOSITORY)
@@ -215,9 +223,11 @@ if __name__=='__main__':
     parser.add_argument('--limit',type=int,default=3)
     parser.add_argument('--full-only',action='store_true')
     parser.add_argument('--no-fetch-history',action='store_true')
+    parser.add_argument('--defer-restore-check',action='store_true',
+        help='只生成补丁与索引，把还原校验交给独立验收；未完成真实还原验收不得发布')
     args=parser.parse_args()
     options=dict(full_only=args.full_only,base_roots=args.base_root,fetch_history=not args.no_fetch_history,
-        limit=args.limit,base_installers=args.base_installer)
+        limit=args.limit,base_installers=args.base_installer,restore_check=not args.defer_restore_check)
     if args.root:
         print(build(args.root,args.output,**options))
     elif args.installer:
