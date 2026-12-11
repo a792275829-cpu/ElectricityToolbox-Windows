@@ -152,12 +152,17 @@
   function switchView(curves) {
     hideTooltip();
     document.querySelector('.analysis-switch').dataset.view=curves ? 'curves' : 'topology';
-    (curves ? document.querySelector('.curve-main') : document.querySelector('.map-shell')).prepend(document.querySelector('.analysis-views'));
+    (curves ? document.querySelector('.curve-main') : document.querySelector('.map-shell')).prepend(document.querySelector('.analysis-header'));
     panel.hidden = !curves; mapPanel.hidden = curves;
     document.dispatchEvent(new CustomEvent('analysisviewchange'));
     $('showRegionCurves').setAttribute('aria-pressed',String(curves));
     $('showTopology').setAttribute('aria-pressed',String(!curves));
-    if (curves) { save(); draw(); } else {
+    if (curves) {
+      const topologyTime = $('topologyTimeLabel').textContent;
+      const index = times.indexOf(topologyTime);
+      if (index >= 0) showTime(index);
+      save(); draw();
+    } else {
       try { history.replaceState(null,'',location.pathname + location.search + '#topology'); } catch (_) {}
     }
   }
@@ -215,6 +220,9 @@
     });
   }
   function hideTooltip() { $('curveTooltip').hidden=true; lastPointer=null; tooltipKey=null; }
+  function priceText(price) {
+    return finite(price) ? price.toFixed(4) : '暂无数据';
+  }
   function showTooltip(clientX, clientY) {
     if (!$('curvePopupEnabled').checked || panel.hidden || !visibleSeries().length) return;
     const tooltip=$('curveTooltip');
@@ -236,7 +244,7 @@
         const name=item.name;
         label.append(swatch,document.createTextNode(name));
         const value=document.createElement('b'),price=item.prices[currentIndex];
-        value.textContent=finite(price) ? price.toFixed(4) : '暂无数据';row.append(label,value);tooltip.append(row);
+        value.textContent=priceText(price);row.append(label,value);tooltip.append(row);
       });
       tooltipKey=key;
     }
@@ -293,10 +301,27 @@
   }
   function showTime(index) {
     currentIndex=Math.max(0,Math.min(times.length-1,index));
+    const time = times[currentIndex] || "无时点";
+    $('curveTime').value=String(currentIndex);
+    $('curveTime').setAttribute('aria-valuetext',time);
+    $('curveTimeValue').textContent=time;
+    const visible = visibleSeries();
+    const prices = $('curveCurrentList');
+    const showPrices = Boolean(times.length && visible.length);
+    $('curveCurrentPrices').hidden = !showPrices;
+    prices.replaceChildren(...(showPrices ? visible.map(item => {
+      const row = document.createElement('div');
+      const name = document.createElement('dt');
+      const value = document.createElement('dd');
+      name.textContent = item.name;
+      value.textContent = priceText(item.prices[currentIndex]);
+      row.append(name, value);
+      return row;
+    }) : []));
     if (guide && chartX) { guide.setAttribute('x1',chartX(currentIndex)); guide.setAttribute('x2',chartX(currentIndex)); }
     if (markerLayer && chartY) {
       markerLayer.replaceChildren();
-      visibleSeries().forEach(item => {
+      visible.forEach(item => {
         const value=item.prices[currentIndex];
         if (finite(value)) markerLayer.append(make('circle',{cx:chartX(currentIndex),cy:chartY(value),r:4,
           fill:'var(--panel)',stroke:color(item.name),'stroke-width':2}));
@@ -315,11 +340,12 @@
     automaticColors=new Map(series.map((item,index) => [item.name,palette[index]]));
     renderLegend();renderRankings();
     const visible=visibleSeries();
+    $('curveShowAll').disabled=visible.length===series.length;
     const all=visible.flatMap(s => s.prices.filter(finite));
     $('curveEmpty').hidden=all.length>0;
-    $('curveEmpty').textContent=!selected.size ? '请从左侧勾选大区、市或节点。' : !visible.length ?
+    $('curveEmpty').textContent=!selected.size ? '在节点列表中勾选大区、市或节点，即可查看电价曲线。' : !visible.length ?
       '所有曲线已隐藏，可点击图例或“显示全部曲线”恢复。' : '所选节点在这份数据中暂无有效电价，请更换节点或数据文件。';
-    svg.hidden=!all.length; $('curveExport').disabled=!all.length;
+    svg.toggleAttribute('hidden',!all.length); $('curveExport').disabled=!all.length;
     if (!all.length) { showTime(currentIndex); return; }
     const width=Math.max(280,Math.round(svg.clientWidth)), height=Math.max(260,Math.min(520,Math.round(window.innerHeight*.43)));
     svg.setAttribute('viewBox',`0 0 ${width} ${height}`);
@@ -367,7 +393,17 @@
   $('curveSearch').addEventListener('keydown',event => {
     if (event.key==='Enter' && !event.isComposing) {event.preventDefault();renderTree();}
   });
+  $('curveTime').max=String(Math.max(0,times.length-1));
+  $('curveTime').disabled=!times.length;
+  $('curveTime').addEventListener('input',event => showTime(Number(event.target.value)));
+  $('curveTime').addEventListener('change',() =>
+    document.dispatchEvent(new CustomEvent('analysis-time-select',{detail:times[currentIndex]})));
   $('curveRankReverse').addEventListener('click',() => {rankAscending=!rankAscending;save();renderRankings();});
+  $('curveShowAll').addEventListener('click',() => {
+    for (const item of series) hiddenSeries.delete(seriesKey(item.name));
+    draw();
+    save();
+  });
   $('curvePopupEnabled').addEventListener('change',() => {hideTooltip();save();});
   document.querySelector('.analysis-switch').addEventListener('keydown',event => {
     if (!['ArrowLeft','ArrowRight'].includes(event.key)) return;

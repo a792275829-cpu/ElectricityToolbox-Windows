@@ -43,10 +43,12 @@ Excel 重活走 Rust 原生后端。仓库里同时存在「应用外壳」「Tk
 | `start_windows.ps1` | 启动（优先用已构建的 native 产物，`-Source` 强制走源码） |
 | `start_source_test.ps1` | 源码调试版启动，`-Smoke` 自检，数据隔离在 `.toolbox/source-test` |
 | `.python-version` | 解释器版本的唯一来源：`.venv`、内置运行时与 CI 都按它对齐，`build.ps1`／`verify_payload.py` 会校验 |
+| `.node-version` | 私有上传工具及便携 Node 的版本来源 |
+| `rust-toolchain.toml` | Rust 工具链及 Windows x64 目标的版本来源 |
 | `tools/run_tests.py` | 统一测试入口（fast／full／分组／指定模块），CI 与文档都调它，不再手抄模块清单 |
 | `requirements.txt` | 转引 `packaging/windows/requirements.txt`；依赖版本只在后者维护 |
 
-## 根目录 `toolbox_*.py`（37 个扁平模块）
+## 根目录 `toolbox_*.py`（44 个扁平模块）
 
 这些不是临时文件，是**打包时被平铺到载荷根目录的共享模块**：Windows 侧不用 `toolbox_shared/` 包结构，
 而是把公共模块直接放在仓库根。调整时必须同步 import、调用路径和载荷规则，并验证源码与安装版；这些路径是当前实现，不是永久禁止重构的接口。
@@ -68,18 +70,20 @@ Excel 重活走 Rust 原生后端。仓库里同时存在「应用外壳」「Tk
 按用途分四组：
 
 - **界面与基础设施**：`toolbox_platform`（平台适配）、`toolbox_storage`、`toolbox_version`、`toolbox_redaction`、
-  `toolbox_background_read`、`toolbox_choices`、`toolbox_dates`、`toolbox_date_input`、`toolbox_log_console`、`toolbox_file_button`
+  `toolbox_background_read`、`toolbox_cancellation`、`toolbox_choices`、`toolbox_dates`、`toolbox_calendar`、`toolbox_date_input`、
+  `toolbox_log_console`、`toolbox_file_button`、`toolbox_file_dialogs`、`toolbox_task_output`、`toolbox_ui_palette`
 - **登录与凭据**：`toolbox_auth_loader`、`toolbox_auth_requests`、`toolbox_cli_login`、`toolbox_credentials`、`toolbox_login_tools`、`toolbox_qingneng_login`、
   `toolbox_wps_config`、`toolbox_wps_urls`
 - **Excel/工作簿与业务**：`toolbox_excel_read`、`toolbox_market_workbook`、`toolbox_workbook_commit`、
-  `toolbox_workbook_inspection`、`toolbox_native_compute/domain/excel/workbook/write`（Rust 后端桥接）、
-  `toolbox_clearing_layout`（出清表布局）、`toolbox_trade_batch`（批量交易）、`toolbox_trade_report`（交易报告）
+  `toolbox_workbook_defaults`、`toolbox_workbook_inspection`、`toolbox_native_compute`、`toolbox_native_domain`、
+  `toolbox_native_excel`、`toolbox_native_workbook`、`toolbox_native_write`、`toolbox_node_prices`、
+  `toolbox_clearing_layout`、`toolbox_trade_batch`、`toolbox_trade_html`、`toolbox_trade_report`
 - **500kV 断面分析**：`toolbox_section_annotation_geometry`、`toolbox_section_basemap`、`toolbox_section_prelabel`、
   `toolbox_section_schema`、`toolbox_section_topology`、`toolbox_section_vision_review`、`toolbox_topology_web`
 
 ## 工具页 ↔ 业务目录
 
-界面页在 `电力工具箱/toolbox/pages.py` 按 `tool_id` 注册，页面通过 `commands.py` 调业务脚本。
+工具目录和页面类由 `电力工具箱/toolbox/catalog.py` 按 `tool_id` 注册。页面实现在 `pages.py` 和各 `*_page.py`，通过 `commands.py` 调业务脚本。
 
 | 页面 tool_id | 业务目录 | 入口脚本 |
 | --- | --- | --- |
@@ -98,16 +102,24 @@ Excel 重活走 Rust 原生后端。仓库里同时存在「应用外壳」「Tk
 | `summary-upload` | `广东运行日报PDF解析/` + 汇总上传 | 汇总表上传 |
 | `group-upload` | `集团每日上传/` | `upload_daily_report.py` |
 | `private-batch-upload` | `电力工具脚本/private-data-uploader-tool/` | `scripts/upload-private-data.mjs`（Node） |
-| WPS 写入页 | `wps自动/` | `wps_excel_to_kdocs_gui.py` |
+| `wps-writer` | `wps自动/` | `wps_excel_to_kdocs_gui.py` |
 
 `电力工具脚本/电量汇总工具/` 是 `summary-upload` 的计算侧；`wps自动/` 的浏览器 profile、pid、登录态都在本地忽略目录，不随仓库走。
+
+涉及写入时，从业务契约进入实现和测试。下列测试使用隔离样本或模拟接口。
+
+| 工具 | 契约与实现 | 针对性测试及样本入口 |
+| --- | --- | --- |
+| 市场表更新 | [日期与列映射](../README.md#2-市场表更新)，[动作和字段](../电力工具箱/toolbox/tool_contracts.py)，[写入脚本](../市场表更新/update_market_table.py) | [批量写入测试](../电力工具箱/tests/test_market_table_batch_write.py) |
+| 功率调整收益 | [日期、单位与覆盖规则](../功率调整收益统计表更新/README.md)，[页面](../电力工具箱/toolbox/power_benefit_page.py)，[服务表单](../电力工具箱/toolbox/service_catalog.py) | [工作簿回归](../电力工具箱/tests/test_power_benefit_update.py) |
+| WPS 写入 | [操作和覆盖行为](../README.md#11-wps-写入工具)，[随包配置](../wps自动/wps_excel_to_kdocs_config.defaults.json) | [接口恢复](../电力工具箱/tests/test_wps_api_recovery.py)，[批量读取](../电力工具箱/tests/test_wps_batch_reads.py) |
 
 ## 数据与状态放在哪
 
 | 类型 | 位置 | 是否入库 |
 | --- | --- | --- |
 | 源码调试数据、独立解释器 | `.toolbox/source-test/`、`.toolbox/standalone-python/` | 否 |
-| 源码调试版便携 Node | `runtime/node/`（`setup_windows.ps1` 按 `NODE_VERSION` 下载，上传功能用，约 100 MB，**勿删**） | 否 |
+| 源码调试版便携 Node | `runtime/node/`（`setup_windows.ps1` 按 `.node-version` 下载，上传功能用，约 100 MB，**勿删**） | 否 |
 | 运行日志 | `logs/`、`logs/source-test/` | 否 |
 | 安装版工作区 | `%APPDATA%\com.electricity.toolbox\app` | 否 |
 | 安装版载荷 | `%LOCALAPPDATA%\电力工具箱\payload` | 否 |
@@ -119,8 +131,8 @@ Excel 重活走 Rust 原生后端。仓库里同时存在「应用外壳」「Tk
 
 ## 改动守则
 
-1. 改页面/业务前，先查这个工具目录的调用方：`pages.py`（界面）、`commands.py`（命令）、`service_catalog.py`（服务表单）、`page_contracts.py`（字段契约）四层都要看。
-2. 新增工具页：`pages.py` 注册 `tool_id`、`commands.py` 接线、`service_catalog.py` 补表单、`page_contracts.py` 加字段，按当前实现同步四层并检查服务模式；后续允许收敛为统一注册源，不新增重复手写清单。
+1. 改页面或业务前，先从 `catalog.py` 查注册项及页面类，再查 `commands.py` 和 `workflows.py` 的执行路径。服务表单由 `service_catalog.py` 导出，页面采集由 `page_contracts.py` 绑定。
+2. 新增工具页时，在 `catalog.py` 注册 `tool_id` 并接通页面与服务。市场表更新与广东电价预测的动作、字段和数值规则集中在 `tool_contracts.py`，新增类似契约可沿用该入口。
 3. 新增共享模块：放仓库根并按 `toolbox_*.py` 命名即自动进载荷；命名不合规则不会报错，只在安装版缺文件。新增业务目录需同时加进 `prepare_payload.py` 的 `MODULE_DIRECTORIES`。
 4. 改打包或更新逻辑：先读 `packaging/windows/README.md` 与 `docs/windows-maintenance-model.md`，补丁验证必须真机还原。
 5. 按 `AGENTS.md` 的风险验证规则执行；用户可见变化进入 CHANGELOG 的 Unreleased，内部整理无需凑条目。需要留存的本轮验证放 reviews，发行验收放对应 releases，不改写历史验证。

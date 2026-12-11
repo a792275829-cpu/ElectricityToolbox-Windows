@@ -11,6 +11,10 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 
+class ForecastNotPublished(ValueError):
+    """Complete forecast curves with publication evidence are unavailable."""
+
+
 def filter_forecast_payload(payload, target_date, cutoff):
     import update_gdfire_data as updater
     cutoff = pd.Timestamp(cutoff)
@@ -84,8 +88,10 @@ def validate_forecast_snapshot(snapshot, receipt, target_date):
     import numpy as np
     from .features import FORECAST_COLUMNS
 
+    if snapshot is None and receipt is None:
+        raise ForecastNotPublished('没有预测日供需快照及发布时间记录')
     if snapshot is None or receipt is None:
-        raise ValueError('没有预测日供需快照及发布时间记录')
+        raise ValueError('预测日供需快照和发布时间记录必须同时提供')
     if receipt.get('target_date') != str(target_date):
         raise ValueError('供需快照日期与预测日不一致')
     cutoff=pd.Timestamp(receipt.get('cutoff'))
@@ -99,19 +105,19 @@ def validate_forecast_snapshot(snapshot, receipt, target_date):
     # Reuse the same canonical date/slot validation as the attachment path.
     attach_forecast_snapshot(snapshot[['日期','时刻']].iloc[:0], snapshot, target_date)
     if not set(FORECAST_COLUMNS).issubset(snapshot.columns):
-        raise ValueError('预测日10类供需字段未齐全')
+        raise ForecastNotPublished('预测日10类供需字段未齐全')
     values=snapshot[list(FORECAST_COLUMNS)].apply(pd.to_numeric,errors='coerce')
     if not np.isfinite(values.to_numpy(dtype=float)).all():
-        raise ValueError('预测日供需曲线含缺失或非有限值')
+        raise ForecastNotPublished('预测日供需曲线含缺失或非有限值')
     published_fields=set()
     for record in receipt.get('publications',[]):
         published=pd.Timestamp(record.get('published_at'))
         if pd.isna(published):
-            raise ValueError('供需曲线缺少发布时间')
+            raise ForecastNotPublished('供需曲线缺少发布时间')
         published=published.tz_localize('Asia/Shanghai') if published.tzinfo is None else published
         if published > cutoff:
             raise ValueError('供需曲线发布时间晚于快照截止时间')
         published_fields.add(record.get('field'))
     if not set(FORECAST_COLUMNS).issubset(published_fields):
-        raise ValueError('预测日10类供需发布时间记录未齐全')
+        raise ForecastNotPublished('预测日10类供需发布时间记录未齐全')
     return snapshot.assign(**{column:values[column] for column in FORECAST_COLUMNS})

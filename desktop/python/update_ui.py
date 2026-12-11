@@ -1,6 +1,8 @@
 """Tk update UI for verified Windows installers and file deltas."""
 from __future__ import annotations
 
+from toolbox_log_console import user_error_text
+
 import os
 import queue
 import re
@@ -105,7 +107,7 @@ class UpdateController:
                 self._retry_count += 1
                 self._retry_after = self.app.after(self.RETRY_DELAY_MS, self._retry_check)
             if manual:
-                messagebox.showerror("无法检查更新", str(error), parent=self.app)
+                messagebox.showerror("无法检查更新", user_error_text(error, fallback="无法获取更新信息，请稍后重试。"), parent=self.app)
             return
         self._cancel_retry()
         self._retry_count = 0
@@ -131,7 +133,7 @@ class UpdateController:
         if window and window.winfo_exists():
             window.update_event(method, params)
         elif method == "update_failed":
-            messagebox.showerror("更新未完成", params.get("error", "请重试更新"), parent=self.app)
+            messagebox.showerror("更新未完成", user_error_text(params.get("error"), fallback="更新失败，请重试。"), parent=self.app)
 
     def activate(self):
         self.check()
@@ -163,7 +165,7 @@ class UpdateWindow(tk.Toplevel):
         self.body = body
         body.columnconfigure(0, weight=1)
         body.rowconfigure(3, weight=1)
-        ttk.Label(body, text=f"发现新版本 {release.version}", font=("Helvetica", 20, "bold")).grid(sticky="w")
+        ttk.Label(body, text=f"发现新版本 {release.version}", style="PageTitle.TLabel").grid(sticky="w")
         self.platform_text = f"当前 v{controller.updater.current}  →  {release.version}  ·  Windows x64"
         ttk.Label(body, text=self.platform_text).grid(sticky="w", pady=(8, 16))
         ttk.Separator(body).grid(sticky="ew", pady=(0, 12))
@@ -193,22 +195,24 @@ class UpdateWindow(tk.Toplevel):
         notes.configure(state="disabled")
         self.progress = ttk.Progressbar(body, maximum=100)
         self.progress.grid(sticky="ew", pady=(12, 8))
-        self.status = tk.StringVar(self, "开始更新后将自动下载、校验、退出并安装，再重新启动工具箱；配置和数据保留。" +
-                                  'Windows 优先下载小补丁；补丁不适用时使用完整安装包，安装失败自动恢复旧程序。')
+        self.status = tk.StringVar(self, "准备更新。开始后将依次下载、校验并安装，完成后自动打开工具箱。")
         self.status_label = ttk.Label(body, textvariable=self.status, wraplength=490)
         self.status_label.grid(sticky="w", pady=(0, 16))
         actions = ttk.Frame(body)
         actions.grid(sticky="ew")
-        actions.columnconfigure(1, weight=1)
-        ttk.Button(actions, text="发布页面", command=lambda: webbrowser.open(release.page)).grid(row=0, column=0)
-        self.cancel_button = ttk.Button(actions, text="稍后", command=self.dismiss)
-        self.cancel_button.grid(row=0, column=2, padx=(8, 8))
+        actions.columnconfigure(2, weight=1)
         self.primary = ttk.Button(actions, text="开始更新", command=self.perform, style="Primary.TButton")
-        self.primary.grid(row=0, column=3)
+        self.primary.grid(row=0, column=0, sticky="w")
+        self.cancel_button = ttk.Button(actions, text="稍后", command=self.dismiss)
+        self.cancel_button.grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(actions, text="查看发布说明", command=lambda: webbrowser.open(release.page)).grid(
+            row=0, column=2, sticky="e"
+        )
         if not release.asset:
             self.primary.state(["disabled"])
-            self.status.set("此版本尚未提供 Windows x64 安装包，请查看发布页面。")
+            self.status.set("此版本尚未提供 Windows x64 安装包，请查看发布说明。")
         self._fit_to_content()
+        (self.primary if release.asset else self.cancel_button).focus_set()
         self.bind("<Configure>", self._on_resize, add="+")
 
     def _fit_to_content(self):
@@ -322,26 +326,32 @@ class UpdateWindow(tk.Toplevel):
 
     def dismiss(self):
         if self.installing:
-            return
+            self.bell()
+            return "break"
+        if self.cancel_download.is_set():
+            return "break"
         if self.downloading:
             self.cancel_download.set()
+            self.cancel_button.configure(state="disabled")
             self.status.set("正在取消下载…")
             return
         self.destroy()
 
     def perform(self):
-        if self.downloading or self.installing:
+        if self.downloading or self.installing or self.cancel_download.is_set():
             return
+        self.status_label.configure(style="TLabel")
         try:
             self.controller.service.call('prepare_update', {})
         except Exception as exc:
-            self.status.set(str(exc))
+            self.status_label.configure(style="Alert.TLabel")
+            self.status.set(user_error_text(exc, fallback="更新操作失败，请重试。"))
             return
         self.cancel_download.clear()
         self.downloading = True
         self.primary.configure(text="下载中…", state="disabled")
         self.cancel_button.configure(text="取消下载")
-        self.status.set("正在连接 GitHub…")
+        self.status.set("正在连接 GitHub，准备下载。此阶段可取消。")
         def progress(fraction):
             self.controller.messages.put((self.download_progress, fraction, None))
         def download():
@@ -371,7 +381,7 @@ class UpdateWindow(tk.Toplevel):
         return text if len(text) <= limit else text[:limit] + '…'
 
     def download_progress(self, fraction, error):
-        if self.winfo_exists():
+        if self.winfo_exists() and not (self.cancel_download.is_set() or self.installing):
             self.progress["value"] = fraction * 100
             updater = self.controller.updater
             phase = getattr(updater, 'phase', '')
@@ -405,31 +415,33 @@ class UpdateWindow(tk.Toplevel):
         self.primary.configure(state="normal", text="重试下载")
         if error:
             self.controller.service.call('abort_update', {})
-            self.status.set(str(error))
+            self.status_label.configure(style="Alert.TLabel")
+            self.status.set(user_error_text(error, fallback="更新下载失败，请重试。"))
             return
         self.downloaded_path = path
-        self.installing = True
+        self._begin_installing()
         self.primary.configure(text="安装准备中…", state='disabled')
         self.cancel_button.configure(state='disabled')
-        status = '正在校验 Windows 安装包并准备退出交接…'
+        status = '正在校验 Windows 安装包。校验和安装期间无法手动关闭此窗口。'
         fallback = self._fallback_reason(self.controller.updater)
         if fallback:
             status += f"\n增量补丁不适用（{self._short_reason(fallback)}），已改用完整安装包。"
         self.status.set(status)
-        def prepare():
-            try:
-                return self.controller.updater.prepare_install(self.release, path)
-            except Exception as error:
-                try:
-                    self.controller.updater.abort_update()
-                except Exception as cleanup:
-                    error.add_note(f'清理更新状态失败：{cleanup}')
-                raise
-        self.controller.worker(prepare, self.install_prepared)
+        self.controller.worker(lambda: self.controller.updater.prepare_install(self.release, path), self.install_prepared)
+
+    def _begin_installing(self):
+        self.installing = True
+        self.primary.configure(state="disabled")
+        self.cancel_button.configure(state="disabled")
+        self.grab_set()
+
+    def _release_install_grab(self):
+        if self.grab_current() is self:
+            self.grab_release()
 
     def install_prepared(self, result, error):
         if error:
-            self.controller.service.call('update_failed', dict(error=str(error)))
+            self.abort_install(error)
             return
         self.controller.worker(self.controller.updater.commit_install, self.install_committed)
 
@@ -437,7 +449,7 @@ class UpdateWindow(tk.Toplevel):
         if error:
             self.abort_install(error)
             return
-        self.status.set('校验通过，正在退出工具箱并自动安装；完成后将自动重新打开。')
+        self.status.set('校验通过，工具箱将关闭并自动安装。完成后将自动重新打开。')
         self._close_deadline = time.monotonic() + 30
         self.finish_update()
 
@@ -451,7 +463,16 @@ class UpdateWindow(tk.Toplevel):
                 self.abort_install(exc)
 
     def abort_install(self, error):
-        def finished(_result, _error):
+        self.cancel_button.configure(state="disabled")
+
+        def finished(_result, abort_error):
+            if abort_error:
+                reason = user_error_text(abort_error, fallback="请稍后重试。")
+                self.status.set(f"安装助手未确认取消，界面仍处于锁定状态：{reason}")
+                self.cancel_button.configure(
+                    state="normal", text="重试取消安装", command=lambda: self.abort_install(error),
+                )
+                return
             self.controller.service.call('update_failed', dict(error=str(error)))
         self.controller.worker(self.controller.updater.abort_update, finished)
 
@@ -460,17 +481,20 @@ class UpdateWindow(tk.Toplevel):
             self.downloading = False
             self.destroy()
         elif method == "update_failed":
+            self._release_install_grab()
             self.downloading = self.installing = False
+            self.cancel_download.clear()
             self.primary.configure(state="normal", text="重试更新")
-            self.cancel_button.configure(state="normal", text="稍后")
-            self.status.set(params.get("error", "更新失败，请重试。"))
-        elif method == "update_progress":
+            self.cancel_button.configure(state="normal", text="稍后", command=self.dismiss)
+            self.status_label.configure(style="Alert.TLabel")
+            self.status.set(user_error_text(params.get("error"), fallback="更新失败，请重试。"))
+        elif method == "update_progress" and not self.cancel_download.is_set():
             stage = params.get("stage", "downloading")
             self.progress["value"] = params.get("percent", 0)
             if stage == "installing":
                 self.downloading = False
-                self.installing = True
+                self._begin_installing()
                 self.cancel_button.configure(state="disabled")
-                self.status.set("签名校验通过，正在自动更新并重新启动…")
+                self.status.set("签名校验通过，正在自动安装。完成后工具箱将自动重新打开。")
             else:
                 self.status.set(f"正在下载及校验签名 · {params.get('percent', 0)}%")

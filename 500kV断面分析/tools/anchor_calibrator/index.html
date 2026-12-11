@@ -4,21 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>500kV节点锚点校准器</title>
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/editor_theme.css"><link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <aside>
     <header>
-      <small>WIRING DIAGRAM CALIBRATION</small>
       <h1>500kV节点锚点校准</h1>
       <p id="summary">正在加载…</p>
     </header>
-    <input id="search" type="search" placeholder="搜索节点">
+    <input id="search" type="search" aria-label="搜索节点" placeholder="搜索节点">
     <div class="filters">
-      <button data-filter="all" class="active">全部</button>
-      <button data-filter="unresolved">待处理</button>
-      <button data-filter="candidate">候选</button>
-      <button data-filter="verified">已确认</button>
+      <button data-filter="all" class="active" aria-pressed="true">全部</button>
+      <button data-filter="unresolved" aria-pressed="false">待处理</button>
+      <button data-filter="candidate" aria-pressed="false">候选</button>
+      <button data-filter="verified" aria-pressed="false">已确认</button>
     </div>
     <div id="nodeList" class="node-list"></div>
   </aside>
@@ -27,22 +26,25 @@
       <div>
         <strong id="nodeTitle">请选择节点</strong>
         <span id="nodeMeta"></span>
+        <output id="saveState" role="status"></output>
       </div>
       <div class="actions">
-        <button id="fit">适应窗口</button>
+        <button type="button" id="zoomOut" aria-label="缩小">−</button><button type="button" id="zoomReset" aria-label="重置缩放">100%</button><button type="button" id="zoomIn" aria-label="放大">+</button><button id="fit">适应底图</button>
         <button id="previous">上一个</button>
         <button id="next">下一个</button>
-        <button id="accept" class="primary">确认锚点</button>
+        <button id="accept" class="primary">保存锚点</button>
       </div>
     </div>
-    <div id="viewer" class="viewer">
+    <div id="viewer" class="viewer" tabindex="0" role="region" aria-label="接线图锚点取点" aria-describedby="mapHint">
+      <span id="pointPreview" aria-hidden="true" hidden></span>
+      <span id="pointStatus" class="visually-hidden" role="status"></span>
       <div id="stage" class="stage">
         <img id="diagram" src="/image.png" alt="广东电网接线图" draggable="false">
         <svg id="overlay" viewBox="0 0 7111 5025" aria-label="校准标记"></svg>
       </div>
-      <div class="hint">滚轮缩放 · 拖拽移动 · 点击图面设置锚点 · 数字键选择圆点候选 · Enter确认 · N下一个</div>
+      <div class="hint" id="mapHint">点击图面取点，滚轮缩放，拖动平移<br>方向键移动准星（Shift 加速），Enter 取点，Esc 取消准星<br>数字键选圆点候选，N 切换下一节点</div>
     </div>
   </main>
-  <script src="/app.js"></script>
+  <script src="/editor_dialog.js"></script><script src="/app.js"></script>
 </body>
 </html>

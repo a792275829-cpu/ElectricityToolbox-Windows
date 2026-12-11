@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'packaging/tauri'))
@@ -64,23 +65,40 @@ def stash(path: Path, name: str, archive_root: Path, stamp: str):
     return target
 
 
+def find_uv() -> Path:
+    interpreter_dir = Path(sys.executable).parent
+    for candidate in (interpreter_dir / 'uv.exe', interpreter_dir / 'Scripts' / 'uv.exe'):
+        if candidate.is_file():
+            return candidate
+    on_path = shutil.which('uv')
+    if on_path:
+        return Path(on_path)
+    raise FileNotFoundError('Windows packaging requires uv.exe alongside Python, in Scripts, or on PATH.')
+
+
 def prepare(python_root: Path, forecast_workbook: Path | None = None,
             archive_root: Path | None = None, dry_run: bool = False,
-            development_build: bool = False):
+            development_build: bool = False, *, payload_dir: Path | None = None):
     archive_root = (archive_root or ROOT / 'dist/build-archive').resolve()
+    payload = (payload_dir or ROOT / 'desktop/src-tauri/payload').resolve()
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     if dry_run:
-        for path, target, state in archive_plan(ROOT / 'desktop/src-tauri/payload', archive_root, stamp):
+        for path, target, state in archive_plan(payload, archive_root, stamp):
             print(f'[dry-run] 归档 {display(path)} -> {display(target)}（{state}）')
         print('[dry-run] 随后重导 app、重装内置依赖并重写清单；未改动任何文件')
         return
 
+    if payload_dir is not None and payload.exists():
+        raise FileExistsError(f'隔离载荷目录已存在：{payload}')
     provenance = inspect_source(ROOT, development=development_build)
     if forecast_workbook is not None and not development_build:
         raise ValueError('正式包不得携带本地业务工作簿；--forecast-workbook 仅用于开发验证。')
     if sys.platform != 'win32':
         raise RuntimeError('Windows payload must be built and tested on Windows x64.')
     version_info = subprocess.check_output(['rustc', '-vV'], text=True)
+    expected_rust = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
+    if not version_info.startswith(f'rustc {expected_rust} '):
+        raise RuntimeError(f'Windows packaging requires Rust {expected_rust}; found {version_info.splitlines()[0]}.')
     target = next(line.split(': ', 1)[1] for line in version_info.splitlines() if line.startswith('host: '))
     if target not in {'x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu'}:
         raise ValueError(f'Unsupported Windows build target: {target}')
@@ -90,15 +108,21 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
     # Check the source distribution before exporting anything.
     run([python_root / 'python.exe', '-c',
          'import struct,sys,tkinter; assert struct.calcsize("P")==8; assert sys.version_info>=(3,11); t=tkinter.Tk();t.withdraw();t.destroy()'])
-    payload = ROOT / 'desktop/src-tauri/payload'
+    uv = find_uv()
+    expected_uv = (ROOT / 'packaging/windows/build-requirements.txt').read_text().strip().split('==')[1]
+    uv_version = subprocess.check_output([str(uv), '--version'], text=True).split()[1]
+    if uv_version != expected_uv:
+        raise RuntimeError(f'Windows packaging requires uv {expected_uv}; found {uv_version}.')
     source, runtime = payload / 'app', payload / 'runtime'
     # These are generated trees only; neither user data nor the source checkout.
     # Archive the previous copy first and rebuild into a fresh directory, so the
     # build never deletes a large tree in place.
     stash(source, 'app', archive_root, stamp)
     source.mkdir(parents=True, exist_ok=True)
+    exported = []
     build_support.export_source(source, predicate=common.runtime_source,
-                                tracked_only=not development_build)
+                                collected=exported, tracked_only=not development_build)
+    source_files = {name: build_support.sha256(source / name) for name in exported}
     binary = source / '500kV断面分析/bin/toolbox-price-xlsx.exe'
     run([sys.executable, ROOT / 'native/price-xlsx/build.py', '--output', binary,
          '--service-output', source / '电力工具箱/bin/toolbox-service.exe'])
@@ -112,14 +136,13 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
     stash(bundled_python, 'python', archive_root, stamp)
     shutil.copytree(python_root, bundled_python,
                     ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'site-packages'))
-    uv = shutil.which('uv') or str(Path(sys.executable).parent / 'uv.exe')
     python = bundled_python / 'python.exe'
     run([uv, 'pip', 'install', '--python', python, '--system', '--break-system-packages', '--only-binary', ':all:',
-         '-r', ROOT / 'packaging/windows/requirements.txt'])
+         '--require-hashes', '-r', ROOT / 'packaging/windows/runtime-win-x64.lock.txt'])
     cache = ROOT / 'dist/windows-build'
     name = f'node-v{build_support.NODE_VERSION}-win-x64'
     base = f'https://nodejs.org/dist/v{build_support.NODE_VERSION}/'
-    checksums = build_support.download(base + 'SHASUMS256.txt', cache / 'SHASUMS256.txt')
+    checksums = build_support.download(base + 'SHASUMS256.txt', cache / f'SHASUMS256-{build_support.NODE_VERSION}.txt')
     expected = next(line.split()[0] for line in checksums.read_text().splitlines()
                     if line.split()[-1] == name + '.zip')
     archive = build_support.download(base + name + '.zip', cache / (name + '.zip'), expected)
@@ -127,12 +150,8 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
     build_support.extract(archive, unpack)
     shutil.copytree(unpack / name, runtime / 'node', dirs_exist_ok=True)
     uploader = source / '电力工具脚本/private-data-uploader-tool'
-    # Match the Python browser revision, for the packaged browser runtime.
-    package = json.loads((uploader / 'package.json').read_text(encoding='utf-8'))
-    package['dependencies']['playwright'] = build_support.PLAYWRIGHT_VERSION
-    (uploader / 'package.json').write_text(json.dumps(package, indent=2), encoding='utf-8')
     run([runtime / 'node/node.exe', runtime / 'node/node_modules/npm/bin/npm-cli.js',
-         'install', '--ignore-scripts', '--no-audit', '--no-fund'], cwd=uploader)
+         'ci', '--ignore-scripts', '--no-audit', '--no-fund'], cwd=uploader)
     browser_env = {**os.environ, 'PLAYWRIGHT_BROWSERS_PATH': str(runtime / 'ms-playwright')}
     subprocess.run([str(python), '-m', 'playwright', 'install', 'chromium'],
                    check=True, env=browser_env)
@@ -156,6 +175,8 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
               for path in sorted(defaults.rglob('*')) if path.is_file()}
     version = json.loads((ROOT / 'desktop/package.json').read_text())['version']
     manifest = dict(layout=2, version=version, target=target, files=files, source=provenance,
+                    source_files=source_files,
+                    update_window_ready=True,
                     defaults=list(hashes), default_hashes=hashes,
                     build=hashlib.sha256(json.dumps(dict(files=files, default_hashes=hashes), sort_keys=True).encode()).hexdigest())
     (payload / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -167,6 +188,7 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--python-root', type=Path)
+    parser.add_argument('--payload-dir', type=Path, help='隔离冒烟验证的载荷暂存目录')
     parser.add_argument('--forecast-workbook', type=Path)
     parser.add_argument('--archive-root', type=Path,
                         help='替换前的生成目录归档到此处，默认 dist/build-archive')
@@ -178,4 +200,4 @@ if __name__ == '__main__':
     if not args.dry_run and args.python_root is None:
         parser.error('--python-root is required unless --dry-run is used')
     prepare(args.python_root, args.forecast_workbook, args.archive_root, args.dry_run,
-            args.development_build)
+            args.development_build, payload_dir=args.payload_dir)

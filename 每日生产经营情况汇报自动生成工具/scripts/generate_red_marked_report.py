@@ -29,9 +29,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 APP_ROOT = SCRIPT_DIR.parent if SCRIPT_DIR.name in {"scripts", "\u811a\u672c"} else SCRIPT_DIR
 if str(APP_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(APP_ROOT.parent))
+from toolbox_task_output import record_task_output
 from toolbox_clearing_layout import brief_row_index, qingyuan_plan_values
 from toolbox_dates import normalize_date_input
-from toolbox_storage import data_path
+from toolbox_storage import data_path, save_office_atomic
 
 OUTPUT_DIR = data_path(APP_ROOT / "\u8f93\u51fa")
 CLEARING_WORKBOOK_DIR = Path.home() / "Downloads"
@@ -370,7 +371,9 @@ def read_workbook_run_date(workbook_path: Path | None) -> str | None:
     except Exception as exc:
         # 静默返回 None 会把「工作簿读不了」伪装成「日期与口径不符」，
         # 排查时容易被误导成文件选错，这里保留首选异常原因。
-        log(f"运行日读取失败（{Path(workbook_path).name}）：{exc}")
+        warning = f"运行日读取失败（{Path(workbook_path).name}）：{exc}"
+        log(warning)
+        record_task_output(warnings=(warning,))
         return None
     value: Any = None
     try:
@@ -596,7 +599,9 @@ def fetch_guangdong_weather_text(report_date: str) -> str:
     try:
         return _fetch_open_meteo_weather(report_date)
     except Exception as first_error:
-        log(f"天气主源 Open-Meteo 读取失败，尝试中国天气网广州预报：{first_error}")
+        warning = f"天气主源 Open-Meteo 读取失败，尝试中国天气网广州预报：{first_error}"
+        log(warning)
+        record_task_output(warnings=(warning,))
         try:
             request = urllib.request.Request(
                 "https://www.weather.com.cn/weather/101280101.shtml",
@@ -1527,7 +1532,9 @@ def load_unit_status_texts(date_text: str,
                 try:
                     transitions = _day_ahead_unit_transitions(workbook[plant])
                 except ValueError as exc:
-                    log(f"{date_text} {plant}厂日前电量读取失败，沿用基础信息机组状态：{exc}")
+                    warning = f"{date_text} {plant}厂日前电量读取失败，沿用基础信息机组状态：{exc}"
+                    log(warning)
+                    record_task_output(warnings=(warning,))
                     continue
                 parsed[plant] = [(key, transitions.get(key, status)) for key, status in parsed[plant]]
         finally:
@@ -1709,13 +1716,17 @@ def _document_row_index(table, label: str, sublabel: str | None = None) -> int |
 
 def fill_daily_clearing_table(table, rows: list[tuple[str, str | None, dict[int, str]]]) -> int:
     if len(table.columns) != DAILY_CLEARING_COLUMNS:
-        log("日清分表不是 24 列新版结构，跳过自动填数")
+        warning = "日清分表不是 24 列新版结构，跳过自动填数"
+        log(warning)
+        record_task_output(warnings=(warning,))
         return 0
     filled = 0
     for label, sublabel, values in rows:
         row_index = _document_row_index(table, label, sublabel)
         if row_index is None:
-            log(f"日清分表未找到 {label}{sublabel or ''} 行，跳过")
+            warning = f"日清分表未找到 {label}{sublabel or ''} 行，跳过"
+            log(warning)
+            record_task_output(warnings=(warning,))
             continue
         cells = table.rows[row_index].cells
         for column, text in values.items():
@@ -1729,7 +1740,9 @@ def fill_spot_deviation_analysis(document, texts: tuple[str, str]) -> bool:
     targets = (("日前-实时：", texts[0]), ("实际-实时：", texts[1]))
     if not all(any(paragraph.text.strip() == label for paragraph in document.paragraphs)
                for label, _ in targets):
-        log("模板不是「日前-实时／实际-实时」两段式，跳过现货偏差分析填数")
+        warning = "模板不是「日前-实时／实际-实时」两段式，跳过现货偏差分析填数"
+        log(warning)
+        record_task_output(warnings=(warning,))
         return False
     for label, text in targets:
         label_paragraph = find_exact_paragraph(document, label)
@@ -2595,14 +2608,14 @@ def generate(
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / report_filename(report_date)
     try:
-        doc.save(out_path)
+        save_office_atomic(doc, out_path)
     except PermissionError:
         dt = datetime.strptime(report_date, "%Y-%m-%d")
         out_path = output_dir / (
             f"\u6bcf\u65e5\u751f\u4ea7\u7ecf\u8425\u60c5\u51b5\u6c47\u62a5\uff08{dt.month}\u6708{dt.day}\u65e5\uff09_"
             f"{datetime.now().strftime('%H%M%S')}.docx"
         )
-        doc.save(out_path)
+        save_office_atomic(doc, out_path)
 
     audit_path = output_dir / f"red_report_audit_{report_date}.json"
     manual_sections = collect_manual_sections(doc, filled_plants=set(filled_plants))
@@ -2690,6 +2703,7 @@ def main() -> int:
             daily_clearing_workbook=Path(args.daily_clearing_workbook) if args.daily_clearing_workbook else None,
             prefer_previous_template=not template_was_provided,
         )
+        record_task_output(outputs=(out_path,))
         log(f"已生成: {out_path}")
         log(f"审计说明: {audit_path}")
         return 0

@@ -11,8 +11,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NODE_VERSION = "22.23.3"
-PLAYWRIGHT_VERSION = "1.55.0"
+NODE_VERSION = (ROOT / ".node-version").read_text(encoding="utf-8").strip()
 
 
 def normalize_permissions(root: Path, paths=None) -> None:
@@ -31,7 +30,8 @@ EXCLUDED_PARTS = {".git", ".venv", "node_modules", "dist", "__pycache__", ".code
                   "输出", "logs", "local_data", "result", "测试样例"}
 EXCLUDED_NAMES = {"config.json", "auth_state.json", "auth_state.json.lock", "upload.config.json",
                   "wps_excel_to_kdocs_config.json", "file_dialog_settings.json", "wps-chrome.pid",
-                  "wps-chrome-state.json", "500kv_node_position_candidates.png",
+                  "wps-chrome-state.json", "wps-auth-state.json", "wps-auth-state.json.tmp",
+                  "500kv_node_position_candidates.png",
                   "500kv_node_position_candidates_contact_sheet.png"}
 
 
@@ -53,21 +53,23 @@ def exportable(relative: Path) -> bool:
             and not relative.name.startswith("~$"))
 
 
+def source_paths(root: Path, *, predicate=exportable, tracked_only=False):
+    flags = ["-c"] if tracked_only else ["-co", "--exclude-standard"]
+    raw = subprocess.check_output(["git", "ls-files", *flags, "-z"], cwd=root)
+    for name in sorted(set(raw.decode("utf-8").split("\0")) - {""}):
+        relative = Path(name)
+        source = root / relative
+        if predicate(relative) and source.is_file() and not source.is_symlink():
+            yield relative
+
+
 def export_source(destination: Path, *, predicate=exportable, collected=None,
                   tracked_only=False) -> int:
-    flags = ["-c"] if tracked_only else ["-co", "--exclude-standard"]
-    raw = subprocess.check_output(["git", "ls-files", *flags, "-z"], cwd=ROOT)
     count = 0
-    for name in sorted(set(raw.decode("utf-8").split("\0"))):
-        if not name:
-            continue
-        relative = Path(name)
-        source = ROOT / relative
-        if not predicate(relative) or not source.is_file() or source.is_symlink():
-            continue
+    for relative in source_paths(ROOT, predicate=predicate, tracked_only=tracked_only):
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        shutil.copy2(ROOT / relative, target)
         if collected is not None:
             collected.append(relative.as_posix())
         count += 1

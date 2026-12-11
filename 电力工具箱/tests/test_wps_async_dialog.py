@@ -31,10 +31,12 @@ class WpsDialogAsyncTests(unittest.TestCase):
         module = load_module("wps_async_dialog_test", paths.wps_writer)
         read_started = threading.Event()
         allow_read_to_finish = threading.Event()
+        reader_threads = []
 
         def slow_read(*_args, **_kwargs):
+            reader_threads.append(threading.get_ident())
             read_started.set()
-            allow_read_to_finish.wait(timeout=2)
+            allow_read_to_finish.wait(timeout=5)
             return {"title": "Target document", "sheets": ["Sheet1", "Sheet2"]}
 
         initial = module.DocumentConfig(
@@ -57,15 +59,13 @@ class WpsDialogAsyncTests(unittest.TestCase):
             mock.patch.object(module.DocumentConfigDialog, "wait_visibility"),
             mock.patch.object(module.DocumentConfigDialog, "wait_window"),
         ):
-            started_at = time.monotonic()
             dialog = module.DocumentConfigDialog(self.root, "Edit config", initial)
-            elapsed = time.monotonic() - started_at
-
-            self.assertTrue(read_started.wait(timeout=0.5))
+            self.addCleanup(allow_read_to_finish.set)
+            self.assertTrue(read_started.wait(timeout=2))
+            self.assertNotEqual(reader_threads, [threading.get_ident()])
             self.assertEqual(dialog.target_doc_title.get(), "正在读取…")
             self.assertEqual(dialog.online_sheets, ["Saved target"])
 
-        self.assertLess(elapsed, 0.5)
         self.assertEqual(dialog.target_doc_title.get(), "正在读取…")
 
         allow_read_to_finish.set()
@@ -82,7 +82,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_truncated_xlsx_test", paths.wps_writer)
+        module = load_module("wps_truncated_xlsx_test", paths.wps_writer.with_name("wps_operations.py"))
         with TemporaryDirectory() as temp_dir:
             workbook_path = Path(temp_dir) / "summary.xlsx"
             workbook_path.write_bytes(b"PK\x03\x04partial workbook data")
@@ -94,7 +94,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_blank_tab_test", paths.wps_writer)
+        module = load_module("wps_blank_tab_test", paths.wps_writer.with_name("wps_operations.py"))
         blank_page = mock.Mock()
         blank_page.url = "about:blank"
         context = mock.Mock()
@@ -117,7 +117,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_background_page_test", paths.wps_writer)
+        module = load_module("wps_background_page_test", paths.wps_writer.with_name("wps_operations.py"))
         session = mock.Mock()
         browser = mock.Mock()
         browser.contexts = []
@@ -150,7 +150,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_ready_probe_test", paths.wps_writer)
+        module = load_module("wps_ready_probe_test", paths.wps_writer.with_name("wps_operations.py"))
         page = mock.Mock()
         page.evaluate.return_value = {
             "ready": True,
@@ -175,7 +175,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_chrome_state_cleanup_test", paths.wps_writer)
+        module = load_module("wps_chrome_state_cleanup_test", paths.wps_writer.with_name("wps_operations.py"))
 
         def fake_kill(_pid, sig):
             if sig == module.signal.SIGTERM:
@@ -203,7 +203,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_chrome_stale_pid_cleanup_test", paths.wps_writer)
+        module = load_module("wps_chrome_stale_pid_cleanup_test", paths.wps_writer.with_name("wps_operations.py"))
 
         with TemporaryDirectory() as temp_dir:
             pid_path = Path(temp_dir) / "wps-chrome.pid"
@@ -229,7 +229,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_chrome_reuse_test", paths.wps_writer)
+        module = load_module("wps_chrome_reuse_test", paths.wps_writer.with_name("wps_operations.py"))
         websocket_url = "ws://127.0.0.1:9222/devtools/browser/test"
 
         with (
@@ -258,7 +258,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_chrome_recovery_test", paths.wps_writer)
+        module = load_module("wps_chrome_recovery_test", paths.wps_writer.with_name("wps_operations.py"))
         websocket_url = "ws://127.0.0.1:9222/devtools/browser/recovered"
         process = mock.Mock(pid=456)
         process.poll.return_value = None
@@ -295,7 +295,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_empty_cdp_page_test", paths.wps_writer)
+        module = load_module("wps_empty_cdp_page_test", paths.wps_writer.with_name("wps_operations.py"))
         opener = mock.MagicMock()
         response = opener.open.return_value.__enter__.return_value
         response.read.return_value = b'{"id":"page-1","type":"page"}'
@@ -331,7 +331,7 @@ class WpsDialogAsyncTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        module = load_module("wps_managed_context_test", paths.wps_writer)
+        module = load_module("wps_managed_context_test", paths.wps_writer.with_name("wps_operations.py"))
         playwright = mock.Mock()
         browser = mock.Mock()
         context = mock.Mock()
@@ -517,7 +517,7 @@ class WpsConnectionTimeoutTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths, load_module
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        self.module = load_module("wps_connection_timeout_test", paths.wps_writer)
+        self.module = load_module("wps_connection_timeout_test", paths.wps_writer.with_name("wps_operations.py"))
         self.playwright = mock.Mock()
         self.browser = mock.Mock()
         self.context = mock.Mock()

@@ -1,11 +1,14 @@
 """Rolling-year bounds for the persistent forecast master, including API gaps."""
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import pandas as pd
+from openpyxl import load_workbook
 from pandas.testing import assert_frame_equal
 
 from toolbox.runtime import load_module
@@ -24,6 +27,29 @@ class MasterRetentionTests(unittest.TestCase):
         frame['日前统调负荷(MW)'] = 60000.
         return frame
 
+    def test_request_retries_transient_failures_only(self):
+        client = self.module.GDFireClient()
+        unavailable = HTTPError("https://example.invalid", 503, "unavailable", None, None)
+        client.opener = Mock()
+        client.opener.open.side_effect = [TimeoutError(), unavailable, ConnectionResetError(),
+                                          BytesIO(b'{"retCode": "T200", "data": []}')]
+        elapsed = 0.0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with patch.object(self.module.time, "monotonic", side_effect=lambda: elapsed), \
+             patch.object(self.module.time, "sleep", side_effect=sleep):
+            self.assertEqual(client._json_request("/test")["data"], [])
+        self.assertEqual(client.opener.open.call_count, 4)
+        self.assertAlmostEqual(elapsed, 3.5)
+        client.opener.reset_mock()
+        client.opener.open.side_effect = HTTPError("https://example.invalid", 401, "unauthorized", None, None)
+        with self.assertRaises(HTTPError):
+            client._json_request("/test")
+        client.opener.open.assert_called_once()
+
     def test_calendar_year_includes_d_and_handles_leap_day(self):
         for end, start, days in (
             ('2026-11-04', '2025-11-05', 365),
@@ -36,6 +62,33 @@ class MasterRetentionTests(unittest.TestCase):
                 self.assertEqual(str(actual_start.date()), start)
                 self.assertEqual(str(actual_end.date()), end)
                 self.assertEqual((actual_end - actual_start).days + 1, days)
+
+    def test_cropped_master_backup_and_conflict_check(self):
+        module = self.module
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'master.xlsx'
+            original = self.curve('2026-11-03', '2026-11-04')
+            module.write_large_xlsx(original, path, '总表')
+            before = path.read_bytes()
+            fingerprint = module.workbook_fingerprint(path)
+            cropped = original.tail(96)
+            module.write_large_xlsx(cropped, path, '总表', expected_source=fingerprint)
+            [backup] = list(path.parent.glob('*.备份-*.xlsx'))
+            self.assertEqual(backup.read_bytes(), before)
+            book = load_workbook(path, read_only=True)
+            try:
+                rows = list(book['总表'].iter_rows())
+                self.assertEqual(len(rows), 97)
+                self.assertEqual(rows[1][0].value.date(), date(2026, 11, 4))
+                price = list(cropped.columns).index('全省日前平均电价')
+                self.assertEqual(rows[1][price].value, 300)
+            finally:
+                book.close()
+            after = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, '工作簿被修改'):
+                module.write_large_xlsx(original, path, '总表', expected_source=fingerprint)
+            self.assertEqual(path.read_bytes(), after)
+            self.assertEqual(set(path.parent.iterdir()), {path, backup})
 
     def run_update(self, current, *, config=None, increment=None):
         temporary = tempfile.TemporaryDirectory()

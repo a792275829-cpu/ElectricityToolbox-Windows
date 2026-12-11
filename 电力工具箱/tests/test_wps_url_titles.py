@@ -13,6 +13,7 @@ from unittest import mock
 TOOLBOX_TEST_TAGS = ("gui",)
 
 from toolbox.runtime import load_module
+from wps自动 import wps_operations
 from toolbox_wps_config import build_config_export, runtime_config_from_export_payload
 from toolbox_wps_urls import url_choices
 
@@ -210,7 +211,7 @@ class WpsTitleDialogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / 'config.json'
             with (mock.patch.object(self.module, 'load_config', return_value={}),
-                  mock.patch.object(self.module, 'CONFIG_PATH', config_path)):
+                  mock.patch.object(wps_operations, 'CONFIG_PATH', config_path)):
                 frame = self.module.WpsWriterFrame(self.root)
                 try:
                     frame.remember_document_title(FIRST, TITLE)

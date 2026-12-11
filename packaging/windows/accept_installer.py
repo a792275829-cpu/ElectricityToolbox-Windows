@@ -1,0 +1,95 @@
+"""验收 Windows 安装包。请在专用 Windows 测试用户或虚拟机中执行。"""
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from build_updates import install_into, installed
+from github_update import version_parts
+from windows_delta import apply_patch, clone_installation, install_version, inventory
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def prepare_workspace(installation: Path, home: Path) -> None:
+    payload = installation / "payload"
+    subprocess.run(
+        [payload / "runtime/python/python.exe", "-I", "-X", "utf8", "-B",
+         payload / "bootstrap/prepare_workspace.py", payload, home, "--managed"],
+        cwd=home.parent, check=True, timeout=180,
+    )
+    state = json.loads((home / "state/installed.json").read_text(encoding="utf-8"))
+    manifest = json.loads((payload / "manifest.json").read_text(encoding="utf-8"))
+    require(state["build"] == manifest["build"], "隔离工作区记录的构建标识不匹配")
+
+
+def accept(old: Path, new: Path, patch: Path | None) -> None:
+    for artifact in (old, new, patch):
+        if artifact is not None and not artifact.is_file():
+            raise FileNotFoundError(artifact)
+
+    with installed(new) as fresh, installed(old) as upgrade:
+        target = install_version(fresh)
+        baseline = install_version(upgrade)
+        require(version_parts(target) > version_parts(baseline), "新包版本必须高于旧包")
+        expected = inventory(fresh)
+
+        with tempfile.TemporaryDirectory(prefix="ElectricityToolboxAcceptance-") as directory:
+            work = Path(directory)
+            home = work / "workspace"
+            prepare_workspace(upgrade, home)
+            marker = Path("data/acceptance-marker.txt")
+            marker_text = "user-data-preserved"
+            (home / marker).write_text(marker_text, encoding="utf-8")
+
+            if patch is not None:
+                stage = work / "restored"
+                before = inventory(upgrade)
+                clone_installation(upgrade, stage)
+                apply_patch(stage, patch, baseline, target)
+                require(install_version(stage) == target, "补丁还原后的版本不匹配")
+                require(inventory(stage) == expected, "补丁还原与全新安装的文件清单不一致")
+                require(inventory(upgrade) == before, "补丁还原改变了旧版基准")
+                delta_home = work / "delta-workspace"
+                shutil.copytree(home, delta_home)
+                prepare_workspace(stage, delta_home)
+                require((delta_home / marker).read_text(encoding="utf-8") == marker_text,
+                        "补丁还原后的工作区数据发生变化")
+
+            install_into(new, upgrade)
+            require(install_version(upgrade) == target, "覆盖升级后的版本不匹配")
+            require(inventory(upgrade) == expected, "覆盖升级与全新安装的文件清单不一致")
+            prepare_workspace(upgrade, home)
+            require((home / marker).read_text(encoding="utf-8") == marker_text, "覆盖升级改变了工作区数据")
+
+        subprocess.run(
+            [sys.executable, ROOT / "tools/smoke_windows_payload.py", fresh / "payload"],
+            check=True, timeout=600,
+        )
+    print(f"WINDOWS_INSTALLER_ACCEPTANCE=OK {baseline} -> {target} "
+          f"managed_entries={len(expected)} patch={'verified' if patch else 'full-only'}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--old", type=Path, required=True, help="旧版完整 NSIS 包")
+    parser.add_argument("--new", type=Path, required=True, help="本次完整 NSIS 包")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--patch", type=Path, help="从旧包版本到新包版本的直达补丁")
+    mode.add_argument("--full-only", action="store_true", help="仅验收重设基线的完整包")
+    args = parser.parse_args()
+    accept(args.old, args.new, args.patch)
+
+
+if __name__ == "__main__":
+    main()

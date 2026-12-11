@@ -74,6 +74,21 @@ def configure_dpi():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
 
 
+def windows_high_contrast() -> bool:
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class HighContrast(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwFlags", wintypes.DWORD), ("scheme", wintypes.LPWSTR)]
+
+    contrast = HighContrast()
+    contrast.cbSize = ctypes.sizeof(contrast)
+    return bool(ctypes.windll.user32.SystemParametersInfoW(0x0042, contrast.cbSize, ctypes.byref(contrast), 0)
+                and contrast.dwFlags & 1)
+
+
 def window_scale(root) -> float:
     """Return the DPI scale Tk applies to window geometry.
 
@@ -89,8 +104,8 @@ def window_scale(root) -> float:
         return 1.0
 
 
-def windows_work_area() -> tuple[int, int, int, int] | None:
-    """Return the primary work area ``(x, y, width, height)`` in physical pixels.
+def windows_work_area(widget=None) -> tuple[int, int, int, int] | None:
+    """Return the widget monitor or primary work area ``(x, y, width, height)`` in physical pixels.
 
     ``SPI_GETWORKAREA`` already excludes the taskbar, so sizing a window from
     it keeps the status bar on screen.  Returns ``None`` outside Windows or
@@ -107,6 +122,22 @@ def windows_work_area() -> tuple[int, int, int, int] | None:
 
     rect = _Rect()
     try:
+        if widget is not None:
+            class MonitorInfo(ctypes.Structure):
+                _fields_ = [("size", wintypes.DWORD), ("monitor", _Rect),
+                            ("work", _Rect), ("flags", wintypes.DWORD)]
+
+            user32 = ctypes.windll.user32
+            monitor_from_window = user32.MonitorFromWindow
+            monitor_from_window.argtypes = (wintypes.HWND, wintypes.DWORD)
+            monitor_from_window.restype = wintypes.HANDLE
+            get_monitor_info = user32.GetMonitorInfoW
+            get_monitor_info.argtypes = (wintypes.HANDLE, ctypes.POINTER(MonitorInfo))
+            info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+            monitor = monitor_from_window(widget.winfo_id(), 2)
+            if monitor and get_monitor_info(monitor, ctypes.byref(info)):
+                area = info.work
+                return area.left, area.top, area.right - area.left, area.bottom - area.top
         if not ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
             return None
     except Exception:
@@ -129,8 +160,8 @@ def windows_frame_metrics() -> tuple[int, int]:
     import ctypes
     user32 = ctypes.windll.user32
     padded = user32.GetSystemMetrics(92)  # SM_CXPADDEDBORDER
-    frame_width = user32.GetSystemMetrics(32) + padded  # SM_CXSIZEFRAME
-    frame_height = user32.GetSystemMetrics(4) + user32.GetSystemMetrics(33) + padded  # SM_CYCAPTION + SM_CYSIZEFRAME
+    frame_width = 2 * (user32.GetSystemMetrics(32) + padded)  # SM_CXSIZEFRAME
+    frame_height = user32.GetSystemMetrics(4) + 2 * (user32.GetSystemMetrics(33) + padded)
     return max(0, frame_width), max(0, frame_height)
 
 
@@ -259,8 +290,10 @@ def directory_lock(directory: Path):
     kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     identity = os.path.normcase(str(directory.resolve())).encode("utf-8")
-    name = "Global\\ElectricityToolbox.Output." + hashlib.sha256(identity).hexdigest()
-    handle = kernel.CreateMutexW(None, False, name)
+    name = "ElectricityToolbox.Output." + hashlib.sha256(identity).hexdigest()
+    handle = kernel.CreateMutexW(None, False, "Global\\" + name)
+    if not handle and ctypes.get_last_error() == 5:  # ERROR_ACCESS_DENIED
+        handle = kernel.CreateMutexW(None, False, "Local\\" + name)
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     acquired = False

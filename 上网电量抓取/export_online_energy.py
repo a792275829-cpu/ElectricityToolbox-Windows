@@ -25,6 +25,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORKSPACE = SCRIPT_DIR.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
+from toolbox_task_output import record_task_output
 from toolbox_credentials import mark_browser_session, prepare_browser_session, read_login_config
 from toolbox_auth_loader import wait_for_login
 from toolbox_dates import normalize_date_input
@@ -39,7 +40,7 @@ BASE_URL = "https://xhxt.chng.com.cn"
 FIRE_APP_URL = f"{BASE_URL}/gdfire/PrivateDataManage/PowerSituationReport"
 ENERGY_APP_URL = f"{BASE_URL}/gdfire/PrivateDataManageCE/PowerSituationReport"
 LOGIN_URL = f"{BASE_URL}/usercenter/#/login"
-from toolbox_storage import data_path, online_energy_output_dir
+from toolbox_storage import data_path, online_energy_output_dir, save_office_atomic
 
 PROFILE_DIR = data_path(SCRIPT_DIR / ".browser-profile")
 AUTH_STATE_PATH = data_path(SCRIPT_DIR / "auth_state.json")
@@ -64,10 +65,11 @@ COMPANY_DISPLAY_NAME = {
     "华能（汕头金平）新能源有限责任公司": "金平",
     "华能（潮州潮安）新能源有限责任公司": "潮安",
     "清远电厂": "清远",
+    "广州花都区启帆新能源有限责任公司": "花都",
 }
 
 # Append new companies so existing workbook rows/WPS region mappings stay stable.
-COMPANY_DISPLAY_ORDER = ["汕头", "海门", "东莞", "海风", "金平", "潮安", "清远"]
+COMPANY_DISPLAY_ORDER = ["汕头", "海门", "东莞", "海风", "金平", "潮安", "清远", "花都"]
 
 
 @dataclass
@@ -548,9 +550,21 @@ def drop_units_created_later(units: list[dict[str, Any]], run_date: str,
     return kept
 
 
+def online_energy_companies(companies: list[dict[str, str]]) -> list[dict[str, str]]:
+    configured = []
+    for company in companies:
+        name = company["name"]
+        if display_company_name(name) in COMPANY_DISPLAY_ORDER:
+            configured.append(company)
+        else:
+            log(f"{name} 未纳入上网电量导出配置，本次不采集。")
+    return configured
+
+
 def collect_date_rows(run_date: str, context, companies: list[dict[str, str]],
                       config: Config) -> list[dict[str, Any]]:
     detail_rows: list[dict[str, Any]] = []
+    companies = online_energy_companies(companies)
 
     for index, company in enumerate(companies, start=1):
         tenant_id = company["tenantId"]
@@ -562,7 +576,14 @@ def collect_date_rows(run_date: str, context, companies: list[dict[str, str]],
 
         units = sorted(get_units(context), key=lambda item: natural_key(unit_display_name(item)))
         units = drop_units_created_later(units, run_date, company_name)
+        if not units:
+            warning = f"  跳过：{run_date} {company_name} 无数据：导出日期暂无已建档机组。"
+            log(warning)
+            record_task_output(warnings=(warning,))
+            continue
         unit_names = {str(item.get("id")): unit_display_name(item) for item in units if item.get("id")}
+        if len(unit_names) != len(units):
+            raise ValueError(f"{company_name} 机组列表缺少ID或ID重复，停止导出。")
 
         plans: dict[str, tuple[float | None, ...]] = {}
         plan_date = ""
@@ -591,8 +612,6 @@ def collect_date_rows(run_date: str, context, companies: list[dict[str, str]],
             raw_rows = fetch_fire_rows(context, run_date, tenant_id)
 
         power_items = [item for item in raw_rows if str(item.get("unitId") or "") != "-"]
-        if not unit_names or len(unit_names) != len(units):
-            raise ValueError(f"{company_name} 机组列表为空、缺少ID或ID重复，停止导出。")
         by_unit: dict[str, dict[str, Any]] = {}
         for item in power_items:
             unit_id = str(item.get("unitId") or "")
@@ -646,7 +665,7 @@ def iter_detail_rows(dates: list[str], config: Config):
         context = launch_context(playwright, headless=config.headless)
         try:
             ensure_login(context, config)
-            companies = get_companies(context)
+            companies = online_energy_companies(get_companies(context))
             if not companies:
                 raise ValueError("未返回可采集公司，停止导出。")
             for index, run_date in enumerate(dates, start=1):
@@ -777,11 +796,11 @@ def save_excel(run_date: str, detail_rows: list[dict[str, Any]], output_dir: Pat
     write_summary_sheet(ws, detail_rows)
 
     try:
-        wb.save(path)
+        save_office_atomic(wb, path)
         return path
     except PermissionError:
         fallback = output_dir / f"上网电量汇总_{run_date}_{datetime.now().strftime('%H%M%S')}.xlsx"
-        wb.save(fallback)
+        save_office_atomic(wb, fallback)
         return fallback
 
 
@@ -802,7 +821,9 @@ def log_blank_summary(run_date: str, detail_rows: list[dict[str, Any]]) -> None:
     """Workbook is written anyway; the summary is what the UI flags as 完成（有提示）。"""
     labels = blank_unit_labels(detail_rows)
     if labels:
-        log(f"提示：{run_date} 有 {len(labels)} 个机组当日无数据：{'、'.join(labels)}（已导出为空白，网站补录后可重新导出）。")
+        warning = f"提示：{run_date} 有 {len(labels)} 个机组当日无数据：{'、'.join(labels)}（已导出为空白，网站补录后可重新导出）。"
+        log(warning)
+        record_task_output(warnings=(warning,))
 
 
 def export_online_energy(run_date: str, config: Config) -> Path:
@@ -866,6 +887,7 @@ def main() -> int:
             end_date = validate_date(args.end_date)
             with AuthStateLock():
                 paths = export_online_energy_range(start_date, end_date, config)
+            record_task_output(outputs=paths)
             log(f"\n完成：共 {len(paths)} 个文件")
             for path in paths:
                 log(f"  {path}")
@@ -874,6 +896,7 @@ def main() -> int:
         run_date = validate_date(args.date) if args.date else ask_date()
         with AuthStateLock():
             path = export_online_energy(run_date, config)
+        record_task_output(outputs=(path,))
         log(f"\n完成：{path}")
         return 0
     except KeyboardInterrupt:

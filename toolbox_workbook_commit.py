@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import hashlib
 from toolbox_platform import directory_lock
+from toolbox_storage import sync_file
 import shutil
 import uuid
 from contextlib import contextmanager, ExitStack
@@ -82,6 +83,28 @@ class PreparedFile(Protocol):
 
 
 T = TypeVar("T", bound=PreparedFile)
+
+
+def backup_workbook(path: Path) -> Path:
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    identifier = uuid.uuid4().hex
+    backup = path.with_name(f"{path.stem}.备份-{timestamp}-{identifier[:8]}{path.suffix}")
+    temporary = path.with_name(f".{identifier}.backup.tmp")
+    try:
+        shutil.copy2(path, temporary)
+        # Copy preserves readonly attributes, so flush with the source mode restored afterward.
+        mode = temporary.stat().st_mode
+        temporary.chmod(mode | 0o200)
+        try:
+            sync_file(temporary)
+        finally:
+            temporary.chmod(mode)
+        os.replace(temporary, backup)
+    finally:
+        if temporary.exists():
+            temporary.chmod(0o600)
+            temporary.unlink()
+    return backup
 
 
 def commit_workbooks(

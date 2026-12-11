@@ -105,7 +105,11 @@ def set_version(version, notes=(), date=None):
                 count=1,
             )
         )
-    changelog_path.write_text(changelog_content, encoding="utf-8")
+    # read_text normalizes line endings; restore the changelog's own style
+    # instead of letting Windows translate every LF to CRLF.
+    original = changelog_path.read_bytes() if changelog_path.exists() else b""
+    newline = "\r\n" if b"\r\n" in original else "\n"
+    changelog_path.write_text(changelog_content, encoding="utf-8", newline=newline)
 
 
 if __name__ == "__main__":

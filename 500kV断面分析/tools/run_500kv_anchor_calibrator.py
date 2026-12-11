@@ -107,6 +107,9 @@ class Handler(SimpleHTTPRequestHandler):
                 positions = ensure_positions(candidates)
             self._json({"candidates": candidates, "positions": positions})
             return
+        if path in {"/editor_theme.css", "/editor_dialog.js"}:
+            self._serve_file(WEB_ROOT.parent / path[1:])
+            return
         if path == "/image.png":
             self._serve_file(IMAGE_PATH)
             return

@@ -9,9 +9,11 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.append(str(Path(__file__).resolve().parents[1]))
 
-from src.analyze_500kv_section_gaps import analyze_section_gaps, topology_cache_scope
+from src.analyze_500kv_section_gaps import analyze_section_gaps, read_price_workbook, topology_cache_scope
 from src.build_500kv_map_html import build_map_html
 from src.deduplicate_500kv_prices import process_workbook
+from src.price_xlsx_backend import PriceSheet, PriceWorkbook
+from toolbox_native_excel import excel_session
 
 
 def default_html_name(raw_price_path: Path) -> str:
@@ -25,6 +27,7 @@ class BlockageMapResult:
     removed_rows: int
     flagged_edges: int
     flagged_intervals: int
+    cleaned_path: Path | None = None
 
 
 def generate_blockage_map(
@@ -33,6 +36,7 @@ def generate_blockage_map(
     output_dir: Path,
     threshold: float = 80.0,
     html_name: str | None = None,
+    *, keep_processed: bool = False,
 ) -> BlockageMapResult:
     topology_path = Path(topology_path)
     raw_price_path = Path(raw_price_path)
@@ -40,21 +44,17 @@ def generate_blockage_map(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     html_path = output_dir / (html_name or default_html_name(raw_price_path))
+    processed = output_dir / f"{raw_price_path.stem}_500kV去重{raw_price_path.suffix}"
+    if keep_processed and processed.exists():
+        raise FileExistsError(f"清洗工作簿已存在：{processed}")
 
-    with tempfile.TemporaryDirectory(prefix="500kv_blockage_") as tmp:
-        work_dir = Path(tmp)
-        temp_processed_path = work_dir / f"{raw_price_path.stem}_500kV去重{raw_price_path.suffix}"
-        result = _run_pipeline(
-            topology_path,
-            raw_price_path,
-            work_dir,
-            threshold,
-            html_path,
-            temp_processed_path,
-        )
-    # Only the owned temporary directory is disposable. Files in output_dir
-    # can be inputs or user-retained results, regardless of their old names.
-    return result
+    with excel_session():
+        if topology_path.suffix.lower() == '.json':
+            with tempfile.TemporaryDirectory(prefix="500kv_blockage_") as temporary:
+                return _run_editor_pipeline(topology_path, raw_price_path, Path(temporary), threshold, html_path,
+                                            processed if keep_processed else None)
+        return _run_pipeline(topology_path, raw_price_path, output_dir, threshold, html_path, processed,
+                             keep_processed=keep_processed)
 
 
 def _run_pipeline(
@@ -64,6 +64,7 @@ def _run_pipeline(
     threshold: float,
     html_path: Path,
     processed_price_path: Path,
+    *, keep_processed: bool = False,
 ) -> BlockageMapResult:
     if topology_path.suffix.lower() == '.json':
         return _run_editor_pipeline(topology_path, raw_price_path, output_dir, threshold, html_path)
@@ -72,6 +73,8 @@ def _run_pipeline(
             raw_price_path,
             processed_price_path,
             topology_path=topology_path,
+            export_workbook=keep_processed,
+            return_cleaned=True,
         )
         analysis_result = analyze_section_gaps(
             topology_path=topology_path,
@@ -79,7 +82,10 @@ def _run_pipeline(
             output_dir=output_dir,
             threshold=threshold,
             export_workbook=False,
+            cleaned_workbook=dedupe_result.cleaned,
         )
+        if keep_processed:
+            _verify_cleaned_workbook(processed_price_path, analysis_result.data)
         build_map_html(
             topology_path=topology_path,
             original_price_path=raw_price_path,
@@ -87,6 +93,7 @@ def _run_pipeline(
             analysis_path=analysis_result.output_path,
             output_path=html_path,
             analysis_data=analysis_result.data,
+            processed_stats={"rows": dedupe_result.kept_rows, "sheets": len(dedupe_result.cleaned.worksheets)},
             threshold=threshold,
         )
 
@@ -96,10 +103,11 @@ def _run_pipeline(
         removed_rows=dedupe_result.removed_rows,
         flagged_edges=analysis_result.flagged_edges,
         flagged_intervals=analysis_result.flagged_intervals,
+        cleaned_path=processed_price_path if keep_processed else None,
     )
 
 
-def _run_editor_pipeline(topology_path, raw_price_path, work_dir, threshold, html_path):
+def _run_editor_pipeline(topology_path, raw_price_path, work_dir, threshold, html_path, cleaned_path=None):
     repo_root = Path(__file__).resolve().parents[2]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
@@ -115,13 +123,25 @@ def _run_editor_pipeline(topology_path, raw_price_path, work_dir, threshold, htm
     for node in current['nodes']:
         if not node.get('city'):
             node['city'] = cities.get(node['station'], '')
-    topology, processed, positions = materialize_analysis(current, work_dir / 'editor')
-    analysis = analyze_section_gaps(topology, processed, work_dir, threshold, export_workbook=False)
+    rows = []
+    topology, processed, positions = materialize_analysis(current, work_dir / 'editor', collect_prices=rows,
+                                                          export_prices=cleaned_path)
+    workbook = PriceWorkbook(None, [PriceSheet('500kV节点电价', rows)])
+    analysis = analyze_section_gaps(topology, processed, work_dir, threshold, export_workbook=False,
+                                    cleaned_workbook=workbook)
+    if cleaned_path is not None:
+        _verify_cleaned_workbook(cleaned_path, analysis.data)
     build_map_html(topology, raw_price_path, processed, analysis.output_path, html_path,
-                   node_positions_path=positions, analysis_data=analysis.data, threshold=threshold)
+                   node_positions_path=positions, analysis_data=analysis.data,
+                   processed_stats={"rows": len(rows) - 1, "sheets": 1}, threshold=threshold)
     return BlockageMapResult(html_path, analysis.matched_nodes,
                             max(0, imported['rows']-analysis.matched_nodes),
-                            analysis.flagged_edges, analysis.flagged_intervals)
+                            analysis.flagged_edges, analysis.flagged_intervals, cleaned_path)
+
+
+def _verify_cleaned_workbook(path, data):
+    if read_price_workbook(path) != (data["time_headers"], data["price_rows"]):
+        raise RuntimeError(f"清洗工作簿回读与分析数据不一致：{path}")
 
 
 def main() -> None:
@@ -131,6 +151,7 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True, type=Path, help="输出目录")
     parser.add_argument("--threshold", default=80.0, type=float, help="价差阈值，默认 80 元/MWh")
     parser.add_argument("--html-name", help="输出 HTML 文件名；默认使用原数据文件名加_500kV分析")
+    parser.add_argument("--keep-processed", action="store_true", help="交付清洗后的节点电价工作簿")
     args = parser.parse_args()
 
     result = generate_blockage_map(
@@ -139,6 +160,7 @@ def main() -> None:
         output_dir=args.output_dir,
         threshold=args.threshold,
         html_name=args.html_name,
+        keep_processed=args.keep_processed,
     )
 
     print(f"阻塞地图HTML: {result.html_path}")

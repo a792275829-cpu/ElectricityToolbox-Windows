@@ -9,8 +9,11 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import ssl
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from uuid import uuid4
@@ -35,12 +38,15 @@ from toolbox_dates import normalize_date_input
 from toolbox_excel_read import read_cell_snapshots
 from toolbox_native_excel import read_model_frame
 from toolbox_native_write import apply_table_style, read_table_layout, save_frame
+from toolbox_workbook_commit import (
+    assert_workbook_unchanged, backup_workbook, workbook_commit_lock, workbook_fingerprint,
+)
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 from gd_price_forecast.paths import DEFAULT_BASE_WORKBOOK, DEFAULT_MASTER_WORKBOOK, resolve_module_path, resolve_paths
 
-from toolbox_storage import data_path
+from toolbox_storage import data_path, sync_file
 
 CONFIG_PATH = data_path(SCRIPT_DIR / "config.json")
 SHARED_CONFIG_PATH = data_path(SCRIPT_DIR.parent / "上网电量抓取" / "config.json")
@@ -127,8 +133,28 @@ class GDFireClient:
                 "Referer": BASE_URL + "/gdfire/SpotDecisionSupport/InfoCompare",
             },
         )
-        with self.opener.open(request, timeout=120) as response:
-            payload = json.load(response)
+        for attempt in range(4):
+            checkpoint()
+            try:
+                with self.opener.open(request, timeout=120) as response:
+                    payload = json.load(response)
+                break
+            except (urllib.error.URLError, OSError) as error:
+                if isinstance(error, urllib.error.HTTPError):
+                    transient = 500 <= error.code <= 599
+                else:
+                    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+                    transient = isinstance(reason, (TimeoutError, ConnectionError)) or (
+                        isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN
+                    )
+                if attempt == 3 or not transient:
+                    raise
+                if isinstance(error, urllib.error.HTTPError):
+                    error.close()
+                deadline = time.monotonic() + 0.5 * 2**attempt
+                while (remaining := deadline - time.monotonic()) > 0:
+                    checkpoint()
+                    time.sleep(min(remaining, 0.1))
         if payload.get("retCode") != "T200":
             raise RuntimeError(
                 f"{path}: {payload.get('retCode')} {payload.get('retMsg')} "
@@ -404,14 +430,20 @@ def workbook_layout(path: Path, sheet_name: str = "整合数据") -> dict[str, d
     return read_table_layout(path, sheet_name)
 
 
-def write_large_xlsx(frame, path, sheet_name, *, format_source=None):
+_CURRENT_SOURCE = object()
+
+
+def write_large_xlsx(frame, path, sheet_name, *, format_source=None, expected_source=_CURRENT_SOURCE):
     """Verify representative values/formats before atomically publishing the table."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if expected_source is _CURRENT_SOURCE:
+        expected_source = workbook_fingerprint(path) if path.is_file() else None
     temporary = path.with_name(f".{path.stem}.{uuid4().hex}.tmp.xlsx")
     try:
         checkpoint()
         _write_large_xlsx(frame, temporary, sheet_name, format_source=format_source)
+        sync_file(temporary)
         book = load_workbook(temporary, read_only=True, data_only=False)
         try:
             sheet = book[sheet_name]
@@ -454,7 +486,14 @@ def write_large_xlsx(frame, path, sheet_name, *, format_source=None):
         finally:
             book.close()
         checkpoint()
-        temporary.replace(path)
+        with workbook_commit_lock((path,)):
+            if expected_source is not None:
+                assert_workbook_unchanged(path, expected_source)
+                backup_workbook(path)
+                assert_workbook_unchanged(path, expected_source)
+            elif path.exists():
+                raise RuntimeError(f"准备期间总表输出位置出现其他文件，停止覆盖：{path}")
+            temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -576,8 +615,10 @@ def update_master_workbook(
     end_date = normalize_date_input(run_date) if run_date is not None else date.today().isoformat()
     window_start, window_end = master_date_window(end_date)
 
-    if master_path.is_file():
+    master_fingerprint = workbook_fingerprint(master_path) if master_path.is_file() else None
+    if master_fingerprint is not None:
         current = read_data_workbook(master_path)
+        assert_workbook_unchanged(master_path, master_fingerprint)
     elif base_path.is_file():
         current = read_data_workbook(base_path)
     else:
@@ -601,7 +642,8 @@ def update_master_workbook(
         gaps = sorted(set(gaps) | {day.date() for day in pd.date_range(start, end, freq="D")})
     if not gaps:
         if not master_path.is_file() or truncated:
-            write_large_xlsx(current, master_path, "整合数据", format_source=master_path if master_path.is_file() else base_path)
+            write_large_xlsx(current, master_path, "整合数据", format_source=master_path if master_fingerprint is not None else base_path,
+                             expected_source=master_fingerprint)
         return {
             "master": master_path.resolve(),
             "requested_dates": [],
@@ -617,7 +659,7 @@ def update_master_workbook(
         increment = fetch_increment(client, start, end)
 
     merged = trim_master_frame(merge_data_frames(current, increment), window_start, window_end)
-    write_large_xlsx(merged, master_path, "整合数据", format_source=master_path)
+    write_large_xlsx(merged, master_path, "整合数据", format_source=master_path, expected_source=master_fingerprint)
     present_dates = set(pd.to_datetime(merged["日期"]).dt.date)
     remaining = sorted(set(missing_dates(merged, end_date)) | {
         day.date() for day in pd.date_range(window_start, window_end, freq="D")

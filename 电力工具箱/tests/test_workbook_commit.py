@@ -8,13 +8,36 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import BadZipFile
 
 TOOLBOX_TEST_TAGS = ()
 
 from toolbox_workbook_commit import commit_workbooks, workbook_commit_lock, workbook_fingerprint
+from toolbox_storage import save_office_atomic
 
 
 class WorkbookCommitTests(unittest.TestCase):
+    def test_atomic_office_save_preserves_original_on_invalid_staging(self):
+        from openpyxl import Workbook, load_workbook
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "结果.xlsx"
+            workbook = Workbook()
+            workbook.active["A1"] = 0.125
+            workbook.active["A1"].number_format = "0.0%"
+            save_office_atomic(workbook, path)
+            original = path.read_bytes()
+            broken = SimpleNamespace(save=lambda stage: stage.write_bytes(b"partial"))
+            with self.assertRaises(BadZipFile):
+                save_office_atomic(broken, path)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            result = load_workbook(path, read_only=True)
+            try:
+                self.assertEqual((result.active["A1"].value, result.active["A1"].number_format), (0.125, "0.0%"))
+            finally:
+                result.close()
+
     def test_python_commit_rehashes_same_length_external_edit_with_restored_mtime(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, TOOLBOX_DOMAIN_BACKEND="python"):
             root = Path(directory)

@@ -27,6 +27,18 @@ def destroy_tk(root: tk.Misc) -> None:
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_directory_write_probe_checks_permission_and_cleans_up(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from toolbox.diagnostics import _directory_writable
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            self.assertTrue(_directory_writable(path))
+            self.assertEqual(list(path.iterdir()), [])
+            with patch("toolbox.diagnostics.tempfile.NamedTemporaryFile", side_effect=PermissionError):
+                self.assertFalse(_directory_writable(path))
+
     def test_file_dialog_state_remembers_module_and_common_directories(self) -> None:
         from toolbox.file_dialogs import FileDialogState
 
@@ -62,6 +74,28 @@ class RuntimeTests(unittest.TestCase):
                 state.initial_directory("market_workbook", folder / "market.xlsx"),
                 folder,
             )
+
+    def test_file_dialog_state_merges_selections_and_clears_lists(self) -> None:
+        from toolbox.file_dialogs import FileDialogState
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / "file_dialog_settings.json"
+            report = FileDialogState(settings)
+            analysis = FileDialogState(settings)
+            first, second = root / "日报.xlsx", root / "断面.xlsx"
+
+            report.remember_file("report_online", first)
+            analysis.remember_files("section_analysis_input", [second, first])
+            report.remember_directory("private_batch_upload", root)
+
+            restored = FileDialogState(settings)
+            self.assertEqual(restored.last_file("report_online"), str(first))
+            self.assertEqual(restored.last_files("section_analysis_input"), [second, first])
+            self.assertEqual(restored.last_files("private_batch_upload"), [])
+            restored.remember_files("section_analysis_input", [])
+            self.assertEqual(FileDialogState(settings).last_files("section_analysis_input"), [])
+            self.assertEqual(restored.last_file("report_online"), str(first))
 
     def test_tool_paths_resolve_from_workspace(self) -> None:
         from toolbox.runtime import ToolPaths
@@ -901,7 +935,7 @@ class ToolboxAppTests(unittest.TestCase):
         page.set_busy(True, "运行中")
         root.update()
 
-        self.assertIn("第一条日志", page.log_text.get("1.0", "end"))
+        self.assertIn("第一条日志", page.log_console.latest_label.cget("text"))
         self.assertTrue(page.busy)
         self.assertEqual(page.status_var.get(), "运行中")
 
@@ -983,6 +1017,72 @@ class PageAdapterTests(unittest.TestCase):
         self.assertEqual(Path(export_command[-5]), self.paths.online_energy)
         self.assertTrue(trade.output_dir.get())
         self.assertEqual(summary.default_output_for(Path("C:/data")).suffix, ".xlsx")
+
+    def test_report_file_boxes_restore_independent_selections(self) -> None:
+        from toolbox.pages import MarketReportPage, ReportPage
+        from toolbox.runtime import ToolPaths
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ToolPaths(root)
+            for page_type, chooser, fields in (
+                (ReportPage, "choose_excel", (("online_workbook", "report_online"),
+                                             ("daily_workbook", "report_daily"))),
+                (MarketReportPage, "choose_file", (("day_report", "market_report_d"),
+                                                   ("previous_report", "market_report_d1"))),
+            ):
+                with self.subTest(page=page_type.__name__):
+                    page = page_type(self.root, paths, self.registry)
+                    for attribute, key in fields:
+                        with mock.patch("tkinter.filedialog.askopenfilename", return_value=str(root / f"{key}.xlsx")):
+                            getattr(page, chooser)(getattr(page, attribute), key)
+                    page.destroy()
+
+                    restored = page_type(self.root, paths, self.registry)
+                    for attribute, key in fields:
+                        self.assertEqual(getattr(restored, attribute).get(), str(root / f"{key}.xlsx"))
+                    restored.destroy()
+
+    def test_multi_file_pages_restore_lists_except_private_upload(self) -> None:
+        from toolbox.pages import PrivateBatchUploadPage, SectionAnalysisPage, TradeAnalysisPage
+        from toolbox.runtime import ToolPaths
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ToolPaths(root)
+            files = [root / "20261124.xlsx", root / "20261125.xlsx"]
+            for file in files:
+                file.touch()
+            with mock.patch("tkinter.filedialog.askopenfilenames", return_value=tuple(map(str, files))):
+                for page_type in (TradeAnalysisPage, SectionAnalysisPage):
+                    with self.subTest(page=page_type.__name__):
+                        page = page_type(self.root, paths, self.registry)
+                        page.add_files()
+                        page.destroy()
+                        restored = page_type(self.root, paths, self.registry)
+                        self.assertEqual(restored.files, files)
+                        restored.listbox.selection_set(0)
+                        restored.remove_selected()
+                        restored.destroy()
+                        remaining = page_type(self.root, paths, self.registry)
+                        self.assertEqual(remaining.files, files[1:])
+                        with mock.patch("tkinter.messagebox.askyesno", return_value=False):
+                            remaining.clear_files()
+                        self.assertEqual(remaining.files, files[1:])
+                        with mock.patch("tkinter.messagebox.askyesno", return_value=True):
+                            remaining.clear_files()
+                        remaining.destroy()
+                        cleared = page_type(self.root, paths, self.registry)
+                        self.assertEqual(cleared.files, [])
+                        cleared.destroy()
+                private = PrivateBatchUploadPage(self.root, paths, self.registry)
+                private.choose_files()
+                self.assertEqual(private.selected_paths, files)
+                private.destroy()
+                restored_private = PrivateBatchUploadPage(self.root, paths, self.registry)
+                self.assertEqual(restored_private.selected_paths, [])
+                self.assertEqual(restored_private.file_dialogs.last_files("private_batch_upload"), [])
+                restored_private.destroy()
 
     def test_online_energy_defaults_to_previous_day(self) -> None:
         from toolbox.pages import OnlineEnergyPage
@@ -1221,13 +1321,20 @@ class PageAdapterTests(unittest.TestCase):
         from toolbox.runtime import load_module
 
         module = load_module("toolbox_wps_writer_layout_test", self.paths.wps_writer)
-        frame = module.WpsWriterFrame(self.root)
+        with mock.patch.object(module.WpsWriterFrame, "_schedule_login_check"):
+            frame = module.WpsWriterFrame(self.root)
         frame.pack(fill="both", expand=True)
-        self.root.geometry("520x360")
-        self.root.update_idletasks()
+        self.root.deiconify()
 
-        content_root = frame.winfo_children()[0]
-        self.assertGreaterEqual(content_root.grid_rowconfigure(1)["minsize"], 220)
+        for size in ("520x500", "980x640"):
+            with self.subTest(size=size):
+                self.root.geometry(size)
+                self.root.update()
+                self.assertTrue(frame.tree.winfo_ismapped())
+                self.assertGreaterEqual(frame.tree.winfo_height(), 100)
+                self.assertGreater(frame.execution_toolbar.winfo_rooty(), frame.tree.winfo_rooty())
+                self.assertLessEqual(frame.execution_toolbar.winfo_rooty() + frame.execution_toolbar.winfo_height(),
+                                     frame.winfo_rooty() + frame.winfo_height())
 
     def test_wps_writer_imports_exported_config_payload(self) -> None:
         from toolbox.runtime import load_module
@@ -1322,7 +1429,7 @@ class PageAdapterTests(unittest.TestCase):
         self.assertEqual(module.runtime_config_from_export_payload(exported)["configs"], exported["configs"])
         disabled = {**runtime_config, "overwrite": False}
         exported_disabled = module.build_config_export(disabled, exported_at="2026-06-29T16:45:11")
-        self.assertFalse(module.runtime_config_from_export_payload(exported_disabled)["overwrite"])
+        self.assertTrue(module.runtime_config_from_export_payload(exported_disabled)["overwrite"])
 
 
 
@@ -1350,6 +1457,18 @@ class PageAdapterTests(unittest.TestCase):
 
         self.assertEqual(match, latest)
 
+    def _wait_initial_group_upload(self, page):
+        finished = tk.BooleanVar(self.root)
+
+        def poll():
+            if page._initial_files_read.pending:
+                self.root.after(10, poll)
+            else:
+                finished.set(True)
+
+        self.root.after(0, poll)
+        self.root.wait_variable(finished)
+
     def test_group_upload_page_initializes_with_d_minus_two_energy_file(self) -> None:
         from toolbox.pages import GroupUploadPage
 
@@ -1374,6 +1493,7 @@ class PageAdapterTests(unittest.TestCase):
                 self.registry,
                 today=date(2026, 6, 17),
             )
+            self._wait_initial_group_upload(page)
 
         self.assertEqual(page.selected_paths, [energy.resolve()])
         self.assertIn("能销数据", page.selection_var.get())
@@ -1402,6 +1522,7 @@ class PageAdapterTests(unittest.TestCase):
                 self.registry,
                 today=date(2026, 7, 7),
             )
+            self._wait_initial_group_upload(page)
 
         self.assertEqual(page.selected_paths, [energy.resolve()])
         command = page.build_upload_command(page.selected_paths, force=False)
@@ -1437,6 +1558,7 @@ class PageAdapterTests(unittest.TestCase):
                 "group_upload": self.paths.group_upload, "group_upload_dir": folder,
             })()
             page = GroupUploadPage(self.root, paths, self.registry, today=date(2026, 10, 25))
+            self._wait_initial_group_upload(page)
             self.assertEqual(page.selected_paths, [energy.resolve()])
             self.assertIn("2026-10-23", page.summary_var.get())
             self.assertIn("省内数据模板.xlsx", page.selection_var.get())

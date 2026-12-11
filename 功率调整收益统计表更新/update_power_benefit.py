@@ -597,10 +597,7 @@ def verify_workbook(path: Path, prepared: PreparedWorkbook) -> None:
         workbook.close()
 
 
-def prepare_workbook(plan: WorkbookPlan, series: dict[date, dict[str, tuple[float, ...]]]) -> PreparedWorkbook:
-    source_fingerprint = workbook_fingerprint(plan.path)
-    if fingerprint(plan.path) != plan.fingerprint:
-        raise RuntimeError(f"抓取期间工作簿被修改，停止写入：{plan.path}")
+def planned_workbook_changes(plan: WorkbookPlan, series: dict[date, dict[str, tuple[float, ...]]]):
     expectations = []
     changes: dict[str, dict[str, float]] = {}
     for cell in plan.cells:
@@ -613,8 +610,16 @@ def prepare_workbook(plan: WorkbookPlan, series: dict[date, dict[str, tuple[floa
         value = values[cell.hour]
         expectations.append((cell, value))
         changes.setdefault(cell.sheet, {})[cell.coordinate] = value
+    return tuple(expectations), changes
+
+
+def prepare_workbook(plan: WorkbookPlan, series: dict[date, dict[str, tuple[float, ...]]]) -> PreparedWorkbook:
+    source_fingerprint = workbook_fingerprint(plan.path)
+    if fingerprint(plan.path) != plan.fingerprint:
+        raise RuntimeError(f"抓取期间工作簿被修改，停止写入：{plan.path}")
+    expectations, changes = planned_workbook_changes(plan, series)
     temporary = plan.path.with_name(f".{plan.path.stem}.{uuid.uuid4().hex}.tmp.xlsx")
-    prepared = PreparedWorkbook(plan.path, temporary, tuple(expectations), source_fingerprint)
+    prepared = PreparedWorkbook(plan.path, temporary, expectations, source_fingerprint)
     try:
         sheet_paths = shared_spot().xlsx_sheet_paths(plan.path)
         part_changes = {sheet_paths[sheet]: values for sheet, values in changes.items()}
@@ -641,7 +646,7 @@ def prepare_workbook(plan: WorkbookPlan, series: dict[date, dict[str, tuple[floa
 @with_native_session
 def run_update(paths: tuple[Path, ...], *, end_date: date, start_date: date | None = None,
                create_backup: bool = True, headed: bool = False,
-               overwrite: bool = True) -> tuple[PreparedWorkbook, ...]:
+               overwrite: bool = True, dry_run: bool = False) -> tuple[PreparedWorkbook, ...]:
     if start_date and end_date < start_date:
         raise ValueError("截止日期不能早于开始日期。")
     plans = tuple(inspect_workbook(path, end_date=end_date, start_date=start_date,
@@ -649,9 +654,20 @@ def run_update(paths: tuple[Path, ...], *, end_date: date, start_date: date | No
     if len({plan.station for plan in plans}) != len(plans):
         raise ValueError("每个场站一次只能选择一个工作簿。")
     for plan in plans:
-        make_writable(plan.path)
-        log(f"{plan.path.name}：已解除文件只读；截至 {end_date} 待补 {len(plan.cells)} 个单元格。")
+        if not dry_run:
+            make_writable(plan.path)
+        log(f"{plan.path.name}：截至 {end_date} 待补 {len(plan.cells)} 个单元格。")
     data = collect_data(plans, headed=headed) if any(plan.cells for plan in plans) else {}
+    if dry_run:
+        for plan in plans:
+            checkpoint()
+            if fingerprint(plan.path) != plan.fingerprint:
+                raise RuntimeError(f"抓取期间工作簿被修改，请重新预览：{plan.path}")
+            expectations, changes = planned_workbook_changes(plan, data.get(plan.station, {}))
+            sheets = "，".join(f"{sheet} {len(cells)} 格" for sheet, cells in changes.items())
+            log(f"预览（不写入）{plan.path.name}：预计写入 {len(expectations)} 格"
+                f"，未发布 {len(plan.cells) - len(expectations)} 格。{sheets}")
+        return ()
     prepared: list[PreparedWorkbook] = []
     try:
         for plan in plans:
@@ -686,6 +702,7 @@ def main() -> int:
     parser.add_argument("--end-date", type=parse_date_input, default=date.today(), help="截止日期 D（含），默认今天")
     parser.add_argument("--no-backup", action="store_true")
     parser.add_argument("--skip-existing", action="store_true", help="已有非空单元格时跳过，不覆盖")
+    parser.add_argument("--dry-run", action="store_true", help="抓取并预览变更，不写入工作簿或创建备份")
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--login", action="store_true")
     args = parser.parse_args()
@@ -695,7 +712,7 @@ def main() -> int:
         else:
             run_update(tuple(args.workbook or DEFAULT_WORKBOOKS), end_date=args.end_date,
                        start_date=args.start_date, create_backup=not args.no_backup,
-                       headed=args.headed, overwrite=not args.skip_existing)
+                       headed=args.headed, overwrite=not args.skip_existing, dry_run=args.dry_run)
         return 0
     except TaskCancelled:
         raise

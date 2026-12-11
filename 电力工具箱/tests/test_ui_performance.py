@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import builtins
+from contextlib import contextmanager
 import gc
 import tempfile
 import threading
@@ -9,11 +11,25 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from tkinter import ttk
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from toolbox.runtime import TaskRegistry
 from toolbox.tasks import TaskSnapshot, TaskState
-from toolbox.ui import DashboardPage, TaskCenter
+from toolbox.ui import TaskCenter
+
+
+@contextmanager
+def stub_wps_import(**options):
+    original = builtins.__import__
+    load = Mock(**options)
+
+    def import_module(name, *args, **kwargs):
+        if name == "wps自动.wps_excel_to_kdocs_gui":
+            return load()
+        return original(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=import_module):
+        yield load
 
 
 class UiRefreshTests(unittest.TestCase):
@@ -44,6 +60,27 @@ class UiRefreshTests(unittest.TestCase):
         self.assertIn("完成", center.listbox.get(0))
         self.assertEqual("disabled", str(center.cancel_button.cget("state")))
 
+    def test_task_center_subscribes_and_stops_timer_when_idle(self) -> None:
+        import threading
+        import time
+
+        center = TaskCenter(self.root, self.registry)
+        self.assertIsNone(center._after_id)
+        release = threading.Event()
+        self.registry.start_callable("样本任务", lambda *_: release.wait(3))
+        try:
+            self.root.update()
+            self.assertIn("运行中", center.listbox.get(0))
+            self.assertIsNotNone(center._after_id)
+        finally:
+            release.set()
+        deadline = time.monotonic() + 3
+        while center._after_id is not None and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.02)
+        self.assertIn("已完成", center.listbox.get(0))
+        self.assertIsNone(center._after_id)
+
     def test_cancellation_permission_change_still_updates_button(self) -> None:
         task = TaskSnapshot("task", "写入数据", TaskState.RUNNING)
         self.registry._snapshots[task.task_id] = task
@@ -54,19 +91,6 @@ class UiRefreshTests(unittest.TestCase):
         self.registry._snapshots[task.task_id] = task.transition(TaskState.RUNNING, cancellable=False)
         center._refresh()
         self.assertEqual("disabled", str(center.cancel_button.cget("state")))
-
-    def test_dashboard_only_writes_metrics_when_values_change(self) -> None:
-        dashboard = DashboardPage(self.root, self.registry, lambda _name: None)
-        writes = []
-        for label, variable in dashboard.metric_vars.items():
-            variable.trace_add("write", lambda *_args, name=label: writes.append(name))
-        for _ in range(5):
-            dashboard._refresh()
-        self.assertEqual([], writes)
-        self.registry._snapshots["task"] = TaskSnapshot("task", "导出", TaskState.RUNNING)
-        dashboard._refresh()
-        self.assertEqual(["运行中"], writes)
-        self.assertEqual("1", dashboard.metric_vars["运行中"].get())
 
     def test_description_reflow_only_happens_when_width_changes(self) -> None:
         from toolbox.widgets import ToolPage
@@ -85,12 +109,29 @@ class UiRefreshTests(unittest.TestCase):
         # 宽窗口不再继续放宽，避免说明文字把页面撑得比设计宽度更大。
         self.assertEqual(820, int(page.description_label.cget("wraplength")))
 
-        label = ttk.Label(self.root, wraplength=250)
-        with patch.object(label, "configure", wraps=label.configure) as configure:
-            DashboardPage._resize_detail(SimpleNamespace(width=292), label)
-            configure.assert_not_called()
-            DashboardPage._resize_detail(SimpleNamespace(width=242), label)
-            configure.assert_called_once_with(wraplength=200)
+    def test_viewport_coalesces_canvas_size_changes(self) -> None:
+        from toolbox.ui.viewport import Viewport
+
+        viewport = Viewport(self.root, width=400)
+        event = SimpleNamespace(widget=viewport.canvas, width=400, height=300)
+        viewport._on_canvas_resize(event)
+        self.root.update_idletasks()
+
+        event.width = 420
+        viewport._on_canvas_resize(event)
+        first = viewport._resize_id
+        viewport._on_canvas_resize(event)
+        self.assertEqual(first, viewport._resize_id)
+        event.width = 440
+        viewport._on_canvas_resize(event)
+        pending = viewport._resize_id
+        timers = self.root.tk.call("after", "info")
+        self.assertNotIn(first, timers)
+        self.assertIn(pending, timers)
+
+        viewport.refresh()
+        self.assertIsNone(viewport._resize_id)
+        self.assertNotIn(pending, self.root.tk.call("after", "info"))
 
     def test_hidden_page_keeps_inputs_and_finishes_background_task(self) -> None:
         from toolbox.app import PAGE_NAMES, ToolboxApp
@@ -187,7 +228,7 @@ class UiRefreshTests(unittest.TestCase):
         factories["WPS写入工具"] = WpsWriterPage
         app = ToolboxApp(page_factories=factories, lazy_pages=True)
         self.root = app
-        with patch("toolbox.pages.load_module", side_effect=load_writer):
+        with stub_wps_import(side_effect=load_writer):
             try:
                 app.show_page("WPS写入工具")
                 page = app.pages["WPS写入工具"]
@@ -309,7 +350,7 @@ class UiRefreshTests(unittest.TestCase):
             self._settle_navigation(app)
         error.assert_called_once()
         self.assertNotIn(names[1], app.pages)
-        self.assertEqual({app.dashboard, app.pages[names[0]], app._loading_frame},
+        self.assertEqual({app.pages[names[0]], app._loading_frame},
                          set(app.page_host.winfo_children()))
         app._factories[names[1]] = lambda parent, *_: ttk.Frame(parent)
         app.request_page(names[1])
@@ -341,7 +382,7 @@ class UiRefreshTests(unittest.TestCase):
         error.assert_called_once()
         self.assertEqual(names[2], app.current_page)
         self.assertTrue(app.pages[names[2]].winfo_exists())
-        self.assertEqual(f"当前功能：{names[2]}", app.status_var.get())
+        self.assertEqual(f"当前模块 · {names[2]}", app.status_var.get())
 
     def test_leaving_wps_before_import_pauses_loading_and_return_imports_only_once(self):
         from toolbox.pages import WpsWriterPage
@@ -354,7 +395,7 @@ class UiRefreshTests(unittest.TestCase):
             builds.append(1)
             return ttk.Frame(parent)
 
-        with patch("toolbox.pages.load_module", return_value=SimpleNamespace(WpsWriterFrame=frame)) as load:
+        with stub_wps_import(return_value=SimpleNamespace(WpsWriterFrame=frame)) as load:
             app.show_page("WPS写入工具")
             page = app.pages["WPS写入工具"]
             app.request_page(names[0])
@@ -396,10 +437,10 @@ class UiRefreshTests(unittest.TestCase):
         self.assertEqual(["导出上网电量"], list(app.pages))
         self.assertEqual([threading.main_thread()], created)
         self.assertEqual("导出上网电量", app.current_page)
-        self.assertEqual("", app.dashboard.winfo_manager())
+        self.assertEqual([app.pages[app.current_page]], app.page_host.winfo_children())
         app.show_page("WPS写入工具")
         page = app.pages["WPS写入工具"]
-        app.show_page("今日概览")
+        app.show_page("导出上网电量")
         self.assertEqual("", page.winfo_manager())
         app.show_page("WPS写入工具")
         self.assertIs(page, app.pages["WPS写入工具"])
@@ -410,7 +451,7 @@ class UiRefreshTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        with patch("toolbox.pages.load_module", side_effect=ImportError("加载测试失败")):
+        with stub_wps_import(side_effect=ImportError("加载测试失败")):
             page = WpsWriterPage(self.root, paths, self.registry)
             page._start_writer_load()
             page._writer_loader.join(2)
@@ -431,7 +472,7 @@ class UiRefreshTests(unittest.TestCase):
             release.wait(3)
             return SimpleNamespace(WpsWriterFrame=lambda *_args, **_kwargs: self.fail("Destroyed page rebuilt"))
 
-        with patch("toolbox.pages.load_module", side_effect=load_writer):
+        with stub_wps_import(side_effect=load_writer):
             page = WpsWriterPage(self.root, paths, self.registry)
             page._start_writer_load()
             callback = page._writer_load_after_id
@@ -449,7 +490,7 @@ class UiRefreshTests(unittest.TestCase):
         from toolbox.runtime import ToolPaths
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
-        with patch("toolbox.pages.load_module") as load:
+        with stub_wps_import() as load:
             page = WpsWriterPage(self.root, paths, self.registry)
             callback = page._writer_load_after_id
             self.assertIsNone(page._writer_loader.ident)

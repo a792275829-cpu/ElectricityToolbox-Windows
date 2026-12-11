@@ -214,6 +214,17 @@ class GuangdongPageTests(unittest.TestCase):
                 command = run.call_args.args[0]
                 self.assertEqual("15", command[command.index("--forecast-days") + 1])
                 self.assertEqual("1", command[command.index("--training-months") + 1])
+                page.training_months.set("1.5")
+                with mock.patch.object(page, "run_process") as run, mock.patch("toolbox.pages.messagebox.showerror") as error:
+                    page.start_prediction()
+                run.assert_not_called()
+                self.assertEqual("训练窗口无效", error.call_args.args[0])
+                page.training_months.set(0)
+                page.forecast_days.set("abc")
+                with mock.patch.object(page, "run_process") as run, mock.patch("toolbox.pages.messagebox.showerror") as error:
+                    page.start_prediction()
+                run.assert_not_called()
+                self.assertEqual("预测天数无效", error.call_args.args[0])
                 page.forecast_days.set(16)
                 with mock.patch.object(page, "run_process") as run, mock.patch("toolbox.pages.messagebox.showerror") as error:
                     page.start_prediction()

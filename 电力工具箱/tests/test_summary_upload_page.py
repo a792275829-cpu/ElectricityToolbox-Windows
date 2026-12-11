@@ -40,6 +40,12 @@ class SummaryUploadPageTests(unittest.TestCase):
         self.root.destroy()
         gc.collect()
 
+    def test_login_uses_private_uploader_directory(self):
+        with mock.patch.object(self.page, "run_process") as run:
+            self.page.start_login()
+        self.assertEqual(run.call_args.kwargs["cwd"], self.page.paths.private_uploader_dir)
+        self.assertEqual(run.call_args.kwargs["action"], "login")
+
     def test_slow_directory_scan_does_not_block_page_or_replace_user_input(self) -> None:
         entered = threading.Event()
         release = threading.Event()
@@ -131,7 +137,7 @@ class SummaryUploadPageTests(unittest.TestCase):
                 page._apply_default_input()
                 self.assertEqual(Path(page.input_dir.get()), self.folder)
                 page._drain_log_queue()
-                self.assertIn("目录不可读", page.log_text.get("1.0", "end"))
+                self.assertIn("目录不可读", page.log_console.latest_label.cget("text"))
                 self.assertFalse(page.busy)
             finally:
                 page.destroy()
@@ -173,6 +179,11 @@ class SummaryUploadPageTests(unittest.TestCase):
             self.assertFalse(hasattr(self.page, "summary_form"))
             self.assertEqual(bool(self.page.preview_button.winfo_manager()), upload)
             self.assertEqual(bool(self.page.open_button.winfo_manager()), summary)
+            self.assertEqual(bool(self.page.mode_summary.winfo_manager()), summary)
+            if summary:
+                self.assertEqual(
+                    f"汇总表  {Path(self.page.output_file.get()).name}", self.page.mode_summary.cget("text")
+                )
             self.assertEqual(Path(self.page.input_dir.get()), self.folder)
 
     def test_changing_input_updates_default_output_but_keeps_custom_output(self) -> None:
@@ -319,11 +330,11 @@ class SummaryUploadPageTests(unittest.TestCase):
         self.prepare_summary_inputs()
         worker, options = self.start_worker("summary")
         output = worker(CancellationToken())
-        with mock.patch("toolbox.summary_upload_page.messagebox.showinfo") as info:
-            options["on_success"](output)
-        self.assertIn("缺少单元数据", info.call_args.args[1])
-        self.assertIn("海门", info.call_args.args[1])
-        self.assertNotIn("缺少单元数据：汕头", info.call_args.args[1])
+        options["on_success"](output)
+        message = self.page.result_message.cget("text")
+        self.assertIn("缺少单元数据", message)
+        self.assertIn("海门", message)
+        self.assertNotIn("缺少单元数据：汕头", message)
 
     def test_invalid_input_does_not_start_or_confirm_upload(self) -> None:
         self.page.input_dir.set("")

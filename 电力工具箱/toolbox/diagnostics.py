@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -200,13 +201,23 @@ def _path_access_check(name: str, path: Path, *, category: str = "文件与权�
     return DiagnosticCheck(name, True, str(path), category)
 
 
+def _directory_writable(path: Path) -> bool:
+    try:
+        with tempfile.NamedTemporaryFile(dir=path, prefix=".toolbox-write-probe-") as probe:
+            probe.write(b"probe")
+            probe.flush()
+    except OSError:
+        return False
+    return True
+
+
 def diagnose_path(path: Path, *, require_write: bool = True) -> DiagnosticReport:
-    """只读检查一个用户文件的存在性与当前进程访问权限。"""
+    """检查文件的读取权限及所在目录的实际写入权限。"""
     path = Path(path).expanduser().resolve()
     checks = [_path_access_check("文件存在且可读取", path)]
     if path.exists():
         target = path if path.is_dir() else path.parent
-        writable = os.access(target, os.W_OK)
+        writable = _directory_writable(target)
         if path.is_file():
             writable = writable and os.access(path, os.W_OK)
         checks.append(
@@ -248,7 +259,7 @@ def diagnose_environment(paths: ToolPaths) -> DiagnosticReport:
     workspace = paths.workspace
     checks.append(_path_access_check("工具箱工作目录", workspace))
     if workspace.exists():
-        writable = os.access(workspace, os.W_OK)
+        writable = _directory_writable(workspace)
         checks.append(
             DiagnosticCheck(
                 "工作目录写入权限",
@@ -285,7 +296,7 @@ def diagnose_environment(paths: ToolPaths) -> DiagnosticReport:
                 )
             )
     tool_files: tuple[tuple[str, Path], ...] = (
-        ("上网电量", paths.online_energy), ("交易分析", paths.trade_analysis),
+        ("上网电量", paths.online_energy), ("风力预测截图", paths.wind_forecast), ("交易分析", paths.trade_analysis),
         ("500kV断面分析", paths.section_analysis_runner),
         ("500kV拓扑名单", paths.section_analysis_topology),
         ("广东运行日报解析上传", paths.daily_pdf_parser),

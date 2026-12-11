@@ -18,10 +18,12 @@ WORKSPACE = pathlib.Path(__file__).resolve().parents[2]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from toolbox_file_button import FileSelectButton
+from toolbox_log_console import LogConsole
 from toolbox_native_excel import load_value_workbook
 from toolbox_platform import open_path
 from toolbox_native_domain import invoke as _invoke_domain, backend_mode, with_native_session
 from toolbox_clearing_layout import brief_row_index
+from toolbox_trade_html import render_trade_page, render_trade_table
 from toolbox_trade_batch import plan_batch_outputs, iter_batch_reports
 
 
@@ -830,24 +832,7 @@ class ReportBuilder:
         results.sort(key=lambda item: (item["unit"], to_hour_number(item["time"])))
         return results
 
-    def _table(self, headers, rows, cls=""):
-        head = "".join(f"<th>{esc(item)}</th>" for item in headers)
-        rendered_rows = []
-        for row in rows:
-            rendered_cells = []
-            for cell in row:
-                if isinstance(cell, dict):
-                    text = cell.get("html", cell.get("text", ""))
-                    style = cell.get("style", "")
-                    css_class = cell.get("class", "")
-                    class_attr = f' class="{css_class}"' if css_class else ""
-                    style_attr = f' style="{style}"' if style else ""
-                    rendered_cells.append(f"<td{class_attr}{style_attr}>{text}</td>")
-                else:
-                    rendered_cells.append(f"<td>{cell}</td>")
-            rendered_rows.append("<tr>" + "".join(rendered_cells) + "</tr>")
-        body = "".join(rendered_rows)
-        return f'<table class="{cls}"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>'
+    _table = staticmethod(render_trade_table)
 
     def _kpis(self, item):
         fields = self._metric_fields()
@@ -992,7 +977,9 @@ class ReportBuilder:
             f'<b>偏差收益合计：</b>{fmt(total_profit)} 万元'
             '</p>'
         )
-        return summary + self._table(headers, rows, "detail detail-table")
+        return summary + self._table(
+            headers, rows, "detail-table", label=f"{unit}逐时出清明细", row_headers=True
+        )
 
     def _bid_check(self, units):
         paragraphs = []
@@ -1010,7 +997,7 @@ class ReportBuilder:
                 for point in self.hourly.get(unit, [])
             ]
             mismatch_count = sum(1 for result in hourly_results if isinstance(result, str) and result.startswith("不匹配"))
-            badge = f'<span class="ok">全部匹配</span>' if mismatch_count == 0 and hourly_results else f'<span class="bad">{mismatch_count}</span>'
+            badge = f'<span class="ok">全部匹配</span>' if mismatch_count == 0 and hourly_results else f'<span class="bad">不匹配 {mismatch_count}</span>'
             paragraphs.append(
                 f'<p><b>{esc(unit)}</b>：厂用电率 {fmt(card.get("plant_rate", 0) * 100)}%；报价段（连续同价已合并）：{esc(segment_text)}；不匹配小时 {badge}</p>'
             )
@@ -1046,7 +1033,7 @@ class ReportBuilder:
             )
             sections.append(
                 f"""
-<h2 id="{esc(company_name)}">{esc(company_name)}</h2>
+<h2 id="{esc(company_name)}" tabindex="-1">{esc(company_name)}</h2>
   {self._kpis(item)}
   <div class="card"><h3>{"实时-日前偏差代表点" if self.compare_mode == "realtime_vs_dayahead" else "日前-中长期偏差代表点"}</h3>
   {self._table(["类型", "单元", "时点", "偏差电量(MWh)", "价差(元/MWh)", "偏差收益(万元)"], representative_rows, "compact")}
@@ -1082,30 +1069,15 @@ class ReportBuilder:
             else f"火电日前出清电量 {fmt(thermal['da_mwh'])} MWh，较中长期偏差 {fmt(thermal.get('dev_mwh', thermal.get('dev_ml_mwh', 0)))} MWh，偏差收益估算 {fmt(thermal.get('profit_wanyuan', thermal.get('profit_ml_wanyuan', 0)))} 万元；新能源合计日前出清电量 {fmt(new_energy['da_mwh'])} MWh，偏差收益估算 {fmt(new_energy.get('profit_ml_wanyuan', 0))} 万元。"
         )
 
-        css = """
-*{box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",Arial,sans-serif;margin:0;background:#f6f7fb;color:#1f2937;line-height:1.55}.sidebar{position:fixed;top:0;left:0;width:220px;height:100vh;background:#fff;box-shadow:4px 0 16px #0001;padding:24px 16px;overflow-y:auto;z-index:100}.sidebar h3{margin-top:0;font-size:16px;margin-bottom:16px;border-bottom:2px solid #eef2ff;padding-bottom:8px}.sidebar ul{list-style:none;padding:0;margin:0}.sidebar li{margin-bottom:8px}.sidebar a{display:block;padding:10px 12px;color:#1f2937;text-decoration:none;border-radius:8px;transition:all .2s}.sidebar a:hover{background:#eef2ff;color:#2563eb}.wrap{margin-left:240px;max-width:1400px;padding:28px}h1{font-size:28px;margin:0 0 12px}.meta{color:#6b7280;font-size:13px;margin-bottom:10px}h2{border-left:6px solid #2563eb;padding-left:10px;margin-top:36px;font-size:22px}h3{margin-top:0;font-size:17px}h4{font-size:16px;margin:12px 0}.card{background:#fff;border-radius:14px;padding:20px;margin:14px 0;box-shadow:0 4px 16px #0001}.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:14px 0}.kpi{background:#f8fafc;border:1px solid #e5e7eb;border-radius:12px;padding:12px}.kpi span{display:block;color:#6b7280;font-size:13px}.kpi b{display:block;font-size:20px;margin-top:4px}table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0;background:white}th,td{border:1px solid #e5e7eb;padding:6px 8px;text-align:right;white-space:nowrap;vertical-align:top}th{background:#eef2ff;color:#111827}td:first-child,th:first-child{text-align:left}.ok{color:#047857;font-weight:700}.bad{color:#dc2626;font-weight:700}.note,.muted{color:#6b7280;font-size:13px}.split{margin-top:24px;border-top:2px dashed #d1d5db;padding-top:12px}.toc a{margin-right:10px;color:#2563eb}.detail{display:block;overflow-x:auto}.detail-table{min-width:1380px;font-size:15px}.detail-table th,.detail-table td{padding:9px 12px}.detail-table th{font-size:14px}.method{font-size:13px}.compact td,.compact th{font-size:13px}.pill{display:inline-block;background:#eef2ff;color:#1d4ed8;border-radius:999px;padding:2px 8px;font-size:12px;margin-left:8px}@media(max-width:800px){.sidebar{width:100%;height:auto;position:relative;box-shadow:none;padding:16px}.wrap{margin-left:0;padding:18px}.kpis{grid-template-columns:1fr 1fr}table{font-size:12px}.detail-table{min-width:1100px;font-size:13px}.detail-table th,.detail-table td{padding:8px 10px}}
-"""
-
-        return f"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>电力交易出清分析报告</title><link rel="icon" href="data:,"><style>{css}</style></head>
-<body>
-<aside class="sidebar">
-<h3>目录导航</h3>
-<ul>
-<li><a href="#总览">总览</a></li>
-{''.join(f'<li><a href="#{esc(name)}">{esc(name)}</a></li>' for name in self.companies)}
-</ul>
-</aside>
-<main class="wrap">
-<h1>电力交易出清分析报告</h1>
-<div class="meta">运行日期：{run_date} <span class="pill">{compare_pill}</span></div>
-<div class="card note method"><b>方法说明：</b>
-{method_text} 报价单取自“运行补偿”页各机组出力段报价，量价匹配按出清电量 ÷ (1 - 厂用电率) 得到机端出力后逐小时判断，连续相同报价段合并判断。新能源单元海风、鮀莲、归湖仅展示电量、价格、偏差和收益，不做报价单与量价匹配。收益测算标签只作为数据块来源，不作为机组名称展示。</div>
-<h2 id="总览">总览</h2>
-{self._kpis(overview_kpis)}
-<div class="card note">{overview_note}</div>
-{''.join(sections)}
-</main></body></html>"""
+        return render_trade_page(
+            companies=self.companies,
+            run_date=run_date,
+            compare_pill=compare_pill,
+            overview=self._kpis(overview_kpis),
+            overview_note=overview_note,
+            method_text=method_text,
+            sections=sections,
+        )
 
 
 def generate_report(xlsx_path, out_path=None):
@@ -1131,8 +1103,7 @@ class ReportApp:
         frame.pack(fill="both", expand=True)
 
         title = ttk.Label(frame, text="电力交易出清分析", font=("Microsoft YaHei UI", 16, "bold"))
-        title.pack(anchor="w")
-        ttk.Label(frame, text="可一次选择多个出清 Excel，批量生成 HTML 报告。", foreground="#667085").pack(anchor="w", pady=(4, 14))
+        title.pack(anchor="w", pady=(0, 14))
 
         toolbar = ttk.Frame(frame)
         toolbar.pack(fill="x")
@@ -1159,10 +1130,8 @@ class ReportApp:
         self.run_button.pack(side="left")
         ttk.Button(action_frame, text="打开输出目录", command=self.open_output_dir).pack(side="left", padx=(8, 0))
 
-        log_frame = ttk.LabelFrame(frame, text="运行日志", padding=12)
-        log_frame.pack(fill="both", expand=False, pady=(8, 0))
-        self.log_text = tk.Text(log_frame, height=10, wrap="word", state="disabled", font=("Consolas", 10))
-        self.log_text.pack(fill="both", expand=True)
+        self.log_console = LogConsole(frame, module="电力交易分析", compact=True, show_status=False)
+        self.log_console.pack(fill="x", pady=(8, 0))
 
         status_bar = ttk.Label(frame, textvariable=self.status, foreground="#475467")
         status_bar.pack(anchor="w", pady=(10, 0))
@@ -1205,10 +1174,7 @@ class ReportApp:
         open_directory(path)
 
     def append_log(self, text):
-        self.log_text.configure(state="normal")
-        self.log_text.insert(tk.END, text + "\n")
-        self.log_text.see(tk.END)
-        self.log_text.configure(state="disabled")
+        self.log_console.append(text)
 
     def run_batch(self):
         if not self.files:
@@ -1224,6 +1190,7 @@ class ReportApp:
         output_dir.mkdir(parents=True, exist_ok=True)
         self.run_button.configure(state="disabled")
         self.status.set("正在生成报告，请稍候...")
+        self.log_console.begin()
         self.append_log(f"开始批量分析，共 {len(self.files)} 个文件。")
         threading.Thread(target=self._run_batch_worker, args=(files, output_dir), daemon=True).start()
 

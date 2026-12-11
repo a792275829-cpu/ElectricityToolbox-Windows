@@ -3,9 +3,63 @@
 from __future__ import annotations
 
 import os
+import tempfile
+import time
+import uuid
+from datetime import datetime
 from pathlib import Path
+from zipfile import ZipFile
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent
+
+
+def sync_file(path: Path) -> None:
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
+
+
+def new_run_log(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    current = directory / f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.log"
+    current.touch(mode=0o600, exist_ok=False)
+    candidates = []
+    for path in directory.glob("*.log"):
+        if path != current and not path.is_symlink():
+            try:
+                candidates.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+    cutoff = time.time() - 30 * 24 * 60 * 60
+    for index, (modified, path) in enumerate(sorted(candidates, reverse=True)):
+        if index >= 199 or modified < cutoff:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+    return current
+
+
+def save_office_atomic(document, destination: Path, *, verify=None) -> None:
+    """Stage and check an Office file on the same volume before publishing it."""
+    destination = Path(destination)
+    descriptor, name = tempfile.mkstemp(
+        prefix=f".{destination.stem}.", suffix=destination.suffix, dir=destination.parent,
+    )
+    os.close(descriptor)
+    temporary = Path(name)
+    try:
+        document.save(temporary)
+        sync_file(temporary)
+        if verify is None:
+            main_part = "word/document.xml" if destination.suffix.lower() == ".docx" else "xl/workbook.xml"
+            with ZipFile(temporary) as package:
+                if not package.read(main_part):
+                    raise ValueError("Office 文件保存后主内容回读为空。")
+        else:
+            verify(temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def online_energy_output_dir(output_dir: str | Path | None = None) -> Path:

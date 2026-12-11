@@ -10,13 +10,17 @@ from datetime import datetime
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
+from toolbox_ui_palette import FORM_PADDING
+from toolbox_task_output import TaskOutput, capture_task_output
 from typing import Callable, TypeVar
 
-from toolbox_log_console import LogConsole
+from toolbox_log_console import LogConsole, plain_error_summary
+from toolbox_platform import open_path
 from toolbox_cancellation import run_with_checkpoint, uses_checkpoints
 
+from .catalog import default_catalog
 from .runtime import TaskRegistry, utf8_environment
-from .tasks import TaskSnapshot, TaskState, classify_error
+from .tasks import ProcessRunner, TaskSnapshot, TaskState, classify_error
 from .tasks.errors import RemoteTaskError
 
 
@@ -48,9 +52,11 @@ class ToolPage(ttk.Frame):
         title: str = "",
         description: str = "",
         expand_content: bool = False,
+        actions_below_content: bool = False,
     ) -> None:
         super().__init__(parent, padding=18)
         self.registry = registry
+        self.source_page: str | None = None
         self.busy = False
         self.status_var = tk.StringVar(master=self, value="")
         self._busy_widgets: list[tk.Widget] = []
@@ -59,9 +65,7 @@ class ToolPage(ttk.Frame):
         self._completion_queue: queue.Queue[tuple[TaskSnapshot, Callable | None]] = queue.Queue()
         self._poll_after_id: str | None = None
         self._current_cancellable = True
-        self._log_fit_after_id: str | None = None
-        self._log_fit_binding: str | None = None
-        self._fitting_log = False
+        self._layout_fit_after_id: str | None = None
         self._content_wraplength = 0
         self._auto_wrapped_labels: set[tk.Widget] = set()
 
@@ -70,7 +74,8 @@ class ToolPage(ttk.Frame):
         # 留下整片空白；改成内容贴顶、剩余高度归日志。内容本身需要撑满的
         # 页面（表格、清单）传 expand_content=True。
         self._expand_content = expand_content or os.name != "nt"
-        self.rowconfigure(2, weight=1)
+        content_row, actions_row = (1, 2) if actions_below_content else (2, 1)
+        self.rowconfigure(content_row, weight=1)
 
         header = ttk.Frame(self)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
@@ -80,6 +85,9 @@ class ToolPage(ttk.Frame):
                 text=title,
                 style="PageTitle.TLabel",
             ).pack(anchor="w")
+        tool_id = getattr(self, "tool_id", None)
+        if not description and tool_id:
+            description = next((item.description for item in default_catalog() if item.tool_id == tool_id), "")
         if description:
             self._description_wraplength = 820
             self.description_label = ttk.Label(
@@ -91,12 +99,17 @@ class ToolPage(ttk.Frame):
             self.description_label.pack(anchor="w", pady=(6, 0))
             header.bind("<Configure>", self._resize_description)
 
-        self.actions = ttk.Frame(self)
-        self.actions.grid(row=1, column=0, sticky="ew", pady=(0, 12))
-
-        self.content = ttk.Frame(self)
-        self.content.grid(row=2, column=0, sticky="nsew")
+        # Keep creation order aligned with keyboard traversal on both layouts.
+        if actions_below_content:
+            self.content = ttk.Frame(self)
+            self.actions = ttk.Frame(self)
+        else:
+            self.actions = ttk.Frame(self)
+            self.content = ttk.Frame(self)
         self.content.columnconfigure(0, weight=1)
+        self.content.grid(row=content_row, column=0, sticky="nsew")
+        self.actions.grid(row=actions_row, column=0, sticky="ew",
+                          pady=(12, 0) if actions_below_content else (0, 12))
 
         self.footer = ttk.Frame(self)
         self.footer.grid(row=3, column=0, sticky="ew", pady=(12, 0))
@@ -110,19 +123,27 @@ class ToolPage(ttk.Frame):
             self.footer, text="取消任务", command=self.cancel_current_task, state="disabled"
         )
         self.cancel_button.grid(row=0, column=1, padx=(8, 0))
-        ttk.Label(self.footer, textvariable=self.status_var).grid(
-            row=1, column=0, sticky="w", pady=(5, 0)
-        )
+        self.cancel_button.grid_remove()
+        self.result = ttk.Frame(self.footer)
+        self.result.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.result.grid_remove()
+        self.result.columnconfigure(0, weight=1)
+        self.result_message = ttk.Label(self.result, justify="left", wraplength=400)
+        self.result_message.grid(row=0, column=0, sticky="w")
+        self.result_single = ttk.Button(self.result, text="打开结果")
+        self.result_single.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        self.result_single.grid_remove()
+        self.result_open = ttk.Menubutton(self.result, text="打开结果")
+        self.result_open.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        self.result_menu = tk.Menu(self.result_open, tearoff=False)
+        self.result_open.configure(menu=self.result_menu)
 
-        self.log_console = LogConsole(self.footer, module=title or "工具箱")
-        self.log_console.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
-        self.log_text = self.log_console.text
-        self.log_text.configure(height=10)
+        self.log_console = LogConsole(self.footer, module=title or "工具箱", compact=True)
+        self.log_console.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
         if not self._expand_content:
-            self.rowconfigure(2, weight=0)
+            self.rowconfigure(content_row, weight=0)
             self.rowconfigure(3, weight=1)
             self.footer.grid_configure(sticky="nsew")
-            self.footer.rowconfigure(2, weight=1)
         self._schedule_poll()
 
     def _resize_description(self, event) -> None:
@@ -136,27 +157,10 @@ class ToolPage(ttk.Frame):
             self._description_wraplength = wraplength
             self.description_label.configure(wraplength=wraplength)
 
-    LOG_MIN_LINES = 3
-    LOG_MAX_LINES = 10
-    LOG_PANEL_GAP = 8
-
     def prepare_for_display(self) -> None:
-        """Size the log panel before the page is mapped.
-
-        A page taller than the viewport has to scroll, and every switch then
-        repaints the whole clipped canvas window (measured about three times
-        the cost of a page that fits). The log panel gives up lines first so
-        the form itself never has to.
-        """
         self._fit_description()
         self._fit_content_labels()
-        self._fit_log_console(force=True)
-        # 首次适配发生在页面还没排完版的时候，描述换行和行高会再变一次；
-        # 等这一轮布局结束再收缩一遍，避免字体／主题差异留下几像素溢出。
-        self._queue_log_fit()
-        if self._log_fit_binding is None:
-            self._log_fit_binding = self.winfo_toplevel().bind(
-                "<Configure>", self._queue_log_fit, add="+")
+        self.queue_layout_fit()
 
     def _fit_description(self) -> None:
         if not hasattr(self, "description_label"):
@@ -190,6 +194,8 @@ class ToolPage(ttk.Frame):
         if wraplength == self._content_wraplength:
             return
         self._content_wraplength = wraplength
+        self.log_console.status_label.configure(wraplength=max(180, width - 60))
+        self.result_message.configure(wraplength=max(180, width - 200))
         for label in list(self._auto_wrapped_labels):
             try:
                 label.configure(wraplength=wraplength)
@@ -210,62 +216,15 @@ class ToolPage(ttk.Frame):
                 except tk.TclError:
                     continue
 
-    def _queue_log_fit(self, _event=None) -> None:
-        if self._log_fit_after_id is None:
-            self._log_fit_after_id = self.after_idle(self._run_log_fit)
+    def queue_layout_fit(self) -> None:
+        if self._layout_fit_after_id is None:
+            self._layout_fit_after_id = self.after_idle(self._run_layout_fit)
 
-    def _run_log_fit(self) -> None:
-        self._log_fit_after_id = None
-        self._fit_content_labels()
-        # 拖拽窗口时只收缩不放大：放大需要重新排版，留到下次进入页面时再做。
-        self._fit_log_console(allow_grow=False)
-
-    def _fit_log_console(self, *, force: bool = False, allow_grow: bool = True) -> None:
-        if self._fitting_log:
-            return
-        if not force and not self.winfo_ismapped():
-            # 窗口尺寸变化时只有当前页面需要重新适配，隐藏页面进入时再算。
-            return
-        viewport = getattr(self.winfo_toplevel(), "page_viewport", None)
-        if viewport is None:
-            return
-        # 留 2 像素余量：字体回退或主题差异会让实际行高比估算略大，正好卡在
-        # 视口高度上时多余的一点高度会触发整页滚动。
-        available = viewport.canvas.winfo_height() - 2
-        if available <= 1:
-            return
-        if self.winfo_reqheight() <= 1:
-            # A fresh page reports no size until it has been laid out; a layout
-            # pass draws nothing, unlike the repaint this avoids.
-            self.update_idletasks()
-        text = self.log_text
-        lines = int(text.cget("height"))
-        text_height = text.winfo_reqheight()
-        if lines <= 0 or text_height <= 0:
-            return
-        line_height = max(1.0, text_height / lines)
-        fixed = self.winfo_reqheight() - text_height - self.LOG_PANEL_GAP
-        desired = int((available - fixed) / line_height)
-        desired = max(self.LOG_MIN_LINES, min(self.LOG_MAX_LINES, desired))
-        if desired > lines and not allow_grow:
-            return
-        if desired == lines and self.winfo_reqheight() <= available:
-            return
-        self._fitting_log = True
-        try:
-            # 逐次收敛：滚动态和日志行数会互相影响，算出来仍超出时再让一行。
-            for _ in range(6):
-                text.configure(height=desired)
-                self.update_idletasks()
-                if desired <= self.LOG_MIN_LINES:
-                    break
-                overflow = self.winfo_reqheight() - available
-                if overflow <= 0:
-                    break
-                desired = max(self.LOG_MIN_LINES,
-                              desired - max(1, int(overflow / line_height + 0.999)))
-        finally:
-            self._fitting_log = False
+    def _run_layout_fit(self) -> None:
+        self._layout_fit_after_id = None
+        if self.winfo_ismapped():
+            self._fit_description()
+            self._fit_content_labels()
 
     def set_task_console_visible(self, visible: bool) -> None:
         """Show or hide this module's generic task controls and log console."""
@@ -287,21 +246,6 @@ class ToolPage(ttk.Frame):
                 self.after(80, widget.refresh)
                 return
             widget = getattr(widget, "master", None)
-
-    def destroy(self) -> None:
-        if self._log_fit_after_id is not None:
-            try:
-                self.after_cancel(self._log_fit_after_id)
-            except tk.TclError:
-                pass
-            self._log_fit_after_id = None
-        if self._log_fit_binding is not None:
-            try:
-                self.winfo_toplevel().unbind("<Configure>", self._log_fit_binding)
-            except tk.TclError:
-                pass
-            self._log_fit_binding = None
-        super().destroy()
 
     def register_busy_widgets(self, *widgets: tk.Widget) -> None:
         self._busy_widgets.extend(widgets)
@@ -334,6 +278,10 @@ class ToolPage(ttk.Frame):
                 self.log_console.status.set(status)
             elif status == "无数据":
                 self.log_console.finish(status)
+        if busy:
+            self.cancel_button.grid()
+        else:
+            self.cancel_button.grid_remove()
         self.cancel_button.configure(state="normal" if busy and self._current_cancellable else "disabled")
 
     def _sync_progress_animation(self, _event=None) -> None:
@@ -345,7 +293,8 @@ class ToolPage(ttk.Frame):
             self.progress.stop()
 
     def append_log(self, text: str) -> None:
-        self._log_queue.put(f"[{datetime.now():%H:%M:%S}] " + text.rstrip("\n") + "\n")
+        line = text.rstrip("\n")
+        self._log_queue.put((f"[{datetime.now():%H:%M:%S}] {line}" if line.strip() else line) + "\n")
         if threading.current_thread() is threading.main_thread():
             self._drain_log_queue()
 
@@ -391,9 +340,90 @@ class ToolPage(ttk.Frame):
             return
         self.log_console.append("".join(chunks), render=render)
 
+    def disclosure(self, parent, row: int, title: str) -> ttk.LabelFrame:
+        def toggle():
+            if panel.winfo_manager():
+                panel.grid_remove()
+                button.configure(text=f"▸ {title}")
+            else:
+                panel.grid()
+                button.configure(text=f"▾ {title}")
+            self._fit_content_labels()
+            self.refresh_viewport()
+
+        button = ttk.Button(parent, text=f"▸ {title}", command=toggle)
+        button.grid(row=row, column=0, sticky="w", pady=(8, 0))
+        panel = ttk.LabelFrame(parent, text=title, padding=FORM_PADDING)
+        panel.grid(row=row + 1, column=0, sticky="ew", pady=(6, 0))
+        panel.grid_remove()
+        return panel
+
+    def confirm_workbook_overwrite(self, workbooks, date_scope: str, *, backup: bool) -> bool:
+        targets = "\n".join(str(path) for path in workbooks)
+        backup_text = "写入前生成备份" if backup else "写入前不生成备份"
+        return messagebox.askyesno("确认覆盖工作簿",
+                                   f"{targets}\n\n{date_scope}\n覆盖非空单元格\n{backup_text}",
+                                   icon=messagebox.WARNING, default=messagebox.NO, parent=self)
+
+    def show_results(self, message: str, paths=()) -> None:
+        self.result_message.configure(text=message)
+        self.result_menu.delete(0, "end")
+        files = tuple(dict.fromkeys(Path(path) for path in paths if path))
+        completed = getattr(self, "_completed_task_id", None)
+        if completed and files:
+            self.registry.record_outputs(completed, files)
+        for path in files:
+            self.result_menu.add_command(label=path.name, command=lambda selected=path: self._open_result_path(selected))
+        if len(files) == 1:
+            self.result_open.grid_remove()
+            self.result_single.configure(command=lambda: self._open_result_path(files[0]))
+            self.result_single.grid()
+        else:
+            self.result_single.grid_remove()
+            if files:
+                self.result_open.grid()
+            else:
+                self.result_open.grid_remove()
+        self.result.grid()
+        self.refresh_viewport()
+
+    def _open_result_path(self, path: Path) -> None:
+        try:
+            open_path(path)
+        except OSError:
+            messagebox.showerror("无法打开结果", f"请检查文件或默认打开方式：\n{path}", parent=self)
+
+    def run_output_command(self, command, cwd, token, *, cooperative=False) -> TaskOutput:
+        with capture_task_output(utf8_environment()) as (env, result):
+            ProcessRunner().run(
+                command, cwd=cwd, env=env, token=token, on_output=self.append_log,
+                cooperative=cooperative,
+            )
+            return result()
+
     def clear_log(self) -> None:
+        self.result.grid_remove()
         self._drain_log_queue()
         self.log_console.begin()
+
+    def _task_replay(self, action):
+        from .page_contracts import PAGE_BINDINGS
+        from .tasks.engine import safe_replay
+        from .ui_tasks import page_request
+
+        if getattr(self, "tool_id", None) not in PAGE_BINDINGS:
+            return None
+        try:
+            tool_id, values = page_request(self, action)
+            return safe_replay(tool_id, action, values)
+        except (AttributeError, ValueError, TypeError, tk.TclError):
+            return None
+
+    def _source_task_running(self):
+        if self.source_page and any(item.source_page == self.source_page for item in self.registry.active_snapshots()):
+            messagebox.showwarning("任务正在运行", "请等待本工具的当前任务完成。", parent=self)
+            return True
+        return False
 
     def run_in_thread(
         self,
@@ -404,7 +434,7 @@ class ToolPage(ttk.Frame):
         cancellable: bool = True,
         action: str = "run",
     ) -> None:
-        if self.busy:
+        if self.busy or self._source_task_running():
             return
         if not self._save_login_draft(action):
             return
@@ -430,6 +460,8 @@ class ToolPage(ttk.Frame):
             task_worker,
             on_done=lambda snapshot: self._completion_queue.put((snapshot, on_success)),
             cancellable=cancellable,
+            source_page=self.source_page,
+            log_path=self.log_console.path, replay=self._task_replay(action),
         )
 
     def _finish_success(
@@ -444,10 +476,10 @@ class ToolPage(ttk.Frame):
 
     def _finish_error(self, exc: Exception, details: str) -> None:
         error = classify_error(exc, details)
-        self.log_console.finish("执行失败", error.summary, error.advice)
-        self.append_log(details)
+        self.log_console.append(details, preview=False)
+        self.log_console.finish("执行失败", plain_error_summary(error.summary, fallback="任务执行失败"), error.advice)
         self.set_busy(False, "执行失败")
-        messagebox.showerror("执行失败", f"{error.summary}\n\n{error.advice}", parent=self)
+        messagebox.showerror("执行失败", f"{plain_error_summary(error.summary, fallback='任务执行失败')}\n\n{error.advice}", parent=self)
 
     def cancel_current_task(self) -> None:
         if self.current_task_id and self.registry.cancel(self.current_task_id):
@@ -461,31 +493,42 @@ class ToolPage(ttk.Frame):
         self.current_task_id = None
         self._drain_log_queue()
         if snapshot.state is TaskState.SUCCEEDED:
-            output = self.log_console.contents()
-            warning = any(marker in output for marker in ("跳过", "回读不一致", "读取失败", "数据缺失", "无数据："))
+            if isinstance(snapshot.result, TaskOutput):
+                warning = bool(snapshot.result.warnings)
+            else:
+                # Older pages still report notices in their CLI logs.
+                output = self.log_console.contents()
+                warning = any(marker in output for marker in ("跳过", "回读不一致", "读取失败", "数据缺失", "无数据："))
             state = "完成（有提示）" if warning else "已完成"
             self.log_console.finish(state)
             self.set_busy(False, state)
             if callback is not None:
-                callback(snapshot.result)
+                self._completed_task_id = snapshot.task_id
+                try:
+                    callback(snapshot.result)
+                finally:
+                    self._completed_task_id = None
             return
         if snapshot.state is TaskState.CANCELLED:
             self.log_console.finish("已取消")
             self.set_busy(False, "已取消")
             return
         error = classify_error(snapshot.error or RuntimeError("未知错误"), self.log_console.contents())
-        self.log_console.finish("执行失败", error.summary, error.advice)
         if snapshot.error is not None:
             details = (snapshot.error.log_details if isinstance(snapshot.error, RemoteTaskError)
                        else "".join(traceback.format_exception(snapshot.error)))
-            self.append_log(details)
+            self.log_console.append(details, preview=False)
+        self.log_console.finish("执行失败", plain_error_summary(error.summary, fallback="任务执行失败"), error.advice)
         self.set_busy(False, "执行失败")
         kind = getattr(snapshot.error, "kind", None) or getattr(snapshot.error, "error_detail", {}).get("login_kind")
         panel = getattr(self.winfo_toplevel(), "credentials_panel", None)
         if kind == "verification" and panel is not None and callable(getattr(self, "start_login", None)):
             panel.offer_manual_login(self.start_login)
+            open_panel = getattr(self.winfo_toplevel(), "show_right_rail", None)
+            if open_panel is not None:
+                open_panel()
         messagebox.showerror(
-            "执行失败", f"{error.summary}\n\n{error.advice}", parent=self
+            "执行失败", f"{plain_error_summary(error.summary, fallback='任务执行失败')}\n\n{error.advice}", parent=self
         )
 
     def run_process(
@@ -494,16 +537,25 @@ class ToolPage(ttk.Frame):
         *,
         cwd: Path,
         status: str,
-        on_success: Callable[[int], None] | None = None,
+        on_success: Callable[[int | TaskOutput], None] | None = None,
         cancellable: bool = True,
         action: str = "run",
+        structured: bool = False,
     ) -> None:
-        if self.busy:
+        if self.busy or self._source_task_running():
             return
         if not self._save_login_draft(action):
             return
         if getattr(self.registry, "remote_business", False) is True:
             worker = self.registry.prepare_page_worker(self, status, command=command, process=True, action=action)
+            self.append_log(f"工作目录：{cwd}\n> {shlex.join(command)}")
+            self.run_in_thread(worker, status=status, on_success=on_success, cancellable=cancellable, action=action)
+            return
+        if structured:
+            def worker(token):
+                return self.run_output_command(
+                    command, cwd, token, cooperative=uses_checkpoints(getattr(self, "tool_id", None), action)
+                )
             self.append_log(f"工作目录：{cwd}\n> {shlex.join(command)}")
             self.run_in_thread(worker, status=status, on_success=on_success, cancellable=cancellable, action=action)
             return
@@ -522,9 +574,17 @@ class ToolPage(ttk.Frame):
             on_done=lambda snapshot: self._completion_queue.put((snapshot, on_success)),
             cancellable=cancellable,
             cooperative=uses_checkpoints(getattr(self, "tool_id", None), action),
+            source_page=self.source_page,
+            log_path=self.log_console.path, replay=self._task_replay(action),
         )
 
     def destroy(self) -> None:
+        if self._layout_fit_after_id is not None:
+            try:
+                self.after_cancel(self._layout_fit_after_id)
+            except tk.TclError:
+                pass
+            self._layout_fit_after_id = None
         # The app has stopped task producers before destroying pages. Persist
         # their queued tail without rebuilding either log view during shutdown.
         while not self._log_queue.empty():

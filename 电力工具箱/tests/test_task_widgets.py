@@ -48,22 +48,36 @@ class ToolPageTaskTests(unittest.TestCase):
         thread.start()
         thread.join()
         self.page._drain_log_queue()
-        lines = self.page.log_text.get("1.0", "end-1c").splitlines()
-        self.assertEqual(5_000, len(lines))
+        self.page.append_log(" ")
+        lines = self.page.log_console.latest_label.cget("text").splitlines()
+        self.assertEqual(1, len(lines))
         self.assertTrue(lines[-1].endswith("line-9999"))
+        self.assertIn("line-0\n", self.page.log_console.contents())
 
     def test_process_output_uses_engine_and_page_recovers(self) -> None:
         self.page._poll_queues()
         self.assertIsNone(self.page._poll_after_id)
-        self.page.run_process(
-            [sys.executable, "-c", "print('hello')"],
-            cwd=Path.cwd(),
-            status="运行测试",
-        )
-        self.assertIsNotNone(self.page._poll_after_id)
-        self.assertTrue(self.wait_for(lambda: not self.page.busy))
+        with tempfile.TemporaryDirectory() as temp:
+            release_file = Path(temp) / "continue"
+            script = (
+                "import pathlib, sys, time\n"
+                "print('hello')\n"
+                "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.02)\n"
+            )
+            self.page.run_process(
+                [sys.executable, "-c", script, str(release_file)],
+                cwd=Path.cwd(),
+                status="运行测试",
+            )
+            self.assertIsNotNone(self.page._poll_after_id)
+            self.assertTrue(self.wait_for(lambda: self.page.log_console.latest_label.cget("text").endswith("hello")))
+            self.assertTrue(self.page.busy)
+            release_file.touch()
+            self.assertTrue(self.wait_for(lambda: not self.page.busy))
         self.page._drain_log_queue()
-        self.assertIn("hello", self.page.log_text.get("1.0", "end"))
+        self.assertIn("hello", self.page.log_console.contents())
+        self.assertTrue(self.page.log_console.latest_label.cget("text").endswith("hello"))
+        self.assertTrue(self.page.log_console.status.get().startswith("已完成 · 耗时"))
         self.assertEqual("已完成", self.page.status_var.get())
         self.assertIsNone(self.page._poll_after_id)
 
@@ -123,7 +137,7 @@ class ToolPageTaskTests(unittest.TestCase):
             page._poll_queues()
             path = page.log_console.path
             self.assertEqual(800, page._log_queue.qsize())
-            with patch.object(page.log_console.text, "insert", side_effect=AssertionError("Shutdown rendered logs")):
+            with patch.object(page.log_console.latest_label, "configure", side_effect=AssertionError("Shutdown rendered logs")):
                 page.destroy()
             saved = path.read_text()
             self.assertEqual(1000, saved.count("record-"))

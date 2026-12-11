@@ -5,6 +5,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from toolbox_storage import save_office_atomic
 
 from .parser import QuoteRow
 
@@ -39,5 +40,5 @@ def write_quote_excel(rows: Iterable[QuoteRow], output_path: str | Path) -> Path
     for column, width in {"A": 16, "B": 12, "C": 12, "D": 12}.items():
         sheet.column_dimensions[column].width = width
     sheet.freeze_panes = "A2"
-    workbook.save(output)
+    save_office_atomic(workbook, output)
     return output

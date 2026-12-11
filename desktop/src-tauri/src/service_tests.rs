@@ -2,10 +2,8 @@ use super::*;
 
 #[test]
 fn reopening_a_closed_ui_reports_pending_cleanup_without_replaying_tasks() {
-    let state = State {
-        backend: Err("unused".into()), ui: Err("Python 任务服务已退出".into()),
-        native_closed: AtomicBool::new(true),
-    };
+    let state = State::new();
+    state.native_closed.store(true, Ordering::Release);
     let error = state.ensure_ui_open().unwrap_err();
     assert!(error.contains("后台正在结束任务并清理"));
     assert!(error.contains("不要重复写入"));
@@ -46,7 +44,41 @@ fn backend_reports_a_dead_worker_without_writing_to_its_pipe() {
     let input = child.stdin.take().unwrap();
     child.wait().unwrap();
     let backend = Backend { input: Arc::new(Mutex::new(input)), child: Mutex::new(child),
-        pending: Arc::new(Mutex::new(HashMap::new())), next_id: AtomicU64::new(1) };
+        pending: Arc::new(Mutex::new(HashMap::new())), next_id: AtomicU64::new(1),
+        disconnected: Arc::new(AtomicBool::new(false)), stderr: Arc::new(Mutex::new(VecDeque::new())) };
     assert_eq!(backend.request("start", json!({})).unwrap_err(), "Python 任务服务已退出");
     assert!(backend.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn disconnected_live_worker_rejects_requests_and_can_be_reaped() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let venv = root.join(platform::venv_python());
+    let python = if venv.exists() { venv } else { PathBuf::from("python") };
+    let mut child = Command::new(python)
+        .args(["-c", "import sys; sys.stdin.buffer.read()"])
+        .stdin(Stdio::piped()).spawn().unwrap();
+    let input = child.stdin.take().unwrap();
+    let backend = Backend { input: Arc::new(Mutex::new(input)), child: Mutex::new(child),
+        pending: Arc::new(Mutex::new(HashMap::new())), next_id: AtomicU64::new(1),
+        disconnected: Arc::new(AtomicBool::new(true)), stderr: Arc::new(Mutex::new(VecDeque::new())) };
+    assert!(!backend.stopped());
+    assert_eq!(backend.request("shutdown", json!({})).unwrap_err(), "任务服务连接已断开");
+    assert!(backend.pending.lock().unwrap().is_empty());
+    backend.kill_and_reap().unwrap();
+    assert!(backend.stopped());
+}
+
+#[test]
+fn startup_details_keep_the_last_fifty_lines_and_hide_credentials() {
+    let mut lines = VecDeque::new();
+    for index in 0..55 {
+        push_stderr(&mut lines, &format!("stack frame {index}"));
+    }
+    push_stderr(&mut lines, "password=example");
+    push_stderr(&mut lines, "RuntimeError: final cause");
+    assert_eq!(lines.len(), 50);
+    assert_eq!(lines.front().unwrap(), "stack frame 7");
+    assert!(!lines.iter().any(|line| line.contains("example")));
+    assert_eq!(lines.back().unwrap(), "RuntimeError: final cause");
 }

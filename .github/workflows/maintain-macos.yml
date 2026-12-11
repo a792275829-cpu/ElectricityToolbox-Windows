@@ -1,5 +1,5 @@
-# Legacy filename retained; macOS builds have stopped.
-name: Check Windows from main (legacy entry)
+# Deprecated dispatch alias. Use maintain-windows.yml for new Windows runs.
+name: Windows checks (deprecated dispatch alias)
 on:
   workflow_dispatch:
 permissions:

@@ -239,7 +239,41 @@ class WindowsHelperTests(unittest.TestCase):
         self.helper.wait(timeout=20)
 
     def test_real_delta_switches_verified_tree_and_reuses_runtime_files(self):
-        self.launch_delta()
+        import ctypes
+        from ctypes import wintypes
+
+        user = ctypes.WinDLL("user32")
+        user.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        user.FindWindowW.restype = wintypes.HWND
+        user.FindWindowExW.argtypes = (wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+        user.FindWindowExW.restype = wintypes.HWND
+        user.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+        user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        user.IsWindowVisible.argtypes = (wintypes.HWND,)
+        self.launch_delta(wait_timeout_ms=6000)
+        (self.cache/'decision.json').write_text(json.dumps({'token':self.prepared.token,'action':'commit'}))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            window = user.FindWindowW("STATIC", "电力工具箱 · 软件更新")
+            pid = wintypes.DWORD()
+            if window and user.IsWindowVisible(window):
+                user.GetWindowThreadProcessId(window, ctypes.byref(pid))
+                if pid.value == self.helper.pid:
+                    break
+            time.sleep(.02)
+        else:
+            self.fail("旧版退出交接期间未找到更新助手的进度窗口")
+        label = user.FindWindowExW(window, None, "STATIC", None)
+        track = user.FindWindowExW(window, label, "STATIC", None)
+        bar = user.FindWindowExW(track, None, "STATIC", None)
+        self.assertTrue(bar)
+        positions = set()
+        for _ in range(4):
+            rect = wintypes.RECT()
+            self.assertTrue(user.GetWindowRect(bar, ctypes.byref(rect)))
+            positions.add(rect.left)
+            time.sleep(.1)
+        self.assertGreater(len(positions), 1, "更新助手的进度条应持续显示活动")
         self.commit_delta()
         self.assertEqual(self.status()['state'],'succeeded',self.status())
         self.assertEqual(self.status()['mode'],'delta')

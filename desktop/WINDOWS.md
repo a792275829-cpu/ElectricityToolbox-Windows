@@ -15,13 +15,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start_windows.ps1 -Source
 
 ## 构建与安装
 
-安装 Node.js 22、Rust Windows 工具链、对应的 C/C++ 链接工具和与 `.python-version` 一致的独立可移植 CPython x64（包括 Tcl/Tk）。运行初始化建立 `.venv` 后：
-
-```powershell
-.\packaging\windows\build.ps1 -PythonRoot C:\path\to\standalone-python
-```
-
-产物位于 `dist/windows/`，包含 NSIS `.exe` 和 `.sha256`。安装包自带 Python、Tcl/Tk、Node、Chromium 和业务依赖；最终用户无需安装开发工具。WebView2 缺失时安装程序会下载微软运行时，需要网络。安装按当前用户执行。
+构建入口、工具链和正式／开发产物见 [Windows 打包说明](../packaging/windows/README.md)。安装包自带 Python、Tcl/Tk、Node、Chromium 和业务依赖；最终用户无需安装开发工具。WebView2 缺失时安装程序会下载微软运行时，需要网络。安装按当前用户执行。
 
 大容量构建缓存可通过 `CARGO_TARGET_DIR` 指向空间充足、路径短且不含空格的目录；`TEMP` 和 `TMP` 也可指向该盘的临时目录。脚本不将本机路径写入发行包。Windows PowerShell 5.1 脚本使用 UTF-8 BOM，以兼容中文路径。
 
@@ -55,4 +49,4 @@ GitHub Actions 的 Windows desktop 工作流对 Windows 核心执行回归，手
 
 Windows 图片标签识别使用系统 OCR，需要安装简体中文 OCR 语言功能。WPS 自动化优先使用已安装的 Chrome/Edge，独立浏览器配置和登录态与其他工具隔离。
 
-业务网站登录、上传和真实日报必须在用户的网络与账号环境验证。打包不包含个人凭据、Cookie 或业务历史；广东电价预测如需要历史工作簿，请选择真实输入，或构建时通过 `-ForecastWorkbook` 显式提供。
+业务网站登录、上传和真实日报必须在用户的网络与账号环境验证。正式包不包含个人凭据、Cookie 或业务历史。广东电价预测需要历史工作簿时，请在运行时选择输入。打包样本的开发用法见 [Windows 打包说明](../packaging/windows/README.md#构建来源与开发验证)。

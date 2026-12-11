@@ -29,8 +29,8 @@ def native_binary():
         candidate = Path(override).expanduser().resolve()
         return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
     name = "toolbox-price-xlsx.exe" if os.name == "nt" else "toolbox-price-xlsx"
-    for path in (ROOT / "500kV断面分析/bin" / name,
-                 ROOT / "native/price-xlsx/target/release" / name):
+    for path in (ROOT / "native/price-xlsx/target/release" / name,
+                 ROOT / "500kV断面分析/bin" / name):
         if path.is_file() and os.access(path, os.X_OK):
             return path
     return None

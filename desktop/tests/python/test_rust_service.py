@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,8 +28,16 @@ class RustServiceTests(unittest.TestCase):
         environment = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
         if self._testMethodName == 'test_wps_login_browser_survives_with_empty_path':
             environment['PATH'] = ''
+        code_root = ROOT
+        if self._testMethodName.startswith("test_wps_"):
+            code_root = self.workspace
+            for path in ROOT.glob("toolbox_*.py"):
+                shutil.copy2(path, code_root)
+            for directory in ("desktop/python", "电力工具箱/toolbox"):
+                shutil.copytree(ROOT / directory, code_root / directory,
+                                ignore=shutil.ignore_patterns("__pycache__"))
         self.process = subprocess.Popen([str(SERVICE), "--workspace", str(self.workspace),
-            "--code-root", str(ROOT), "--python", sys.executable], stdin=subprocess.PIPE,
+            "--code-root", str(code_root), "--python", sys.executable], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
             env=environment,
             **hidden_process_options())
@@ -78,6 +87,31 @@ class RustServiceTests(unittest.TestCase):
             time.sleep(.02)
         self.fail(f"Task did not finish: {task}; events={self.call('events')}")
 
+    def test_business_result_is_independent_of_stdout_copy(self):
+        import openpyxl
+
+        output = self.workspace / "真实结果.xlsx"
+        source = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from openpyxl import Workbook\n"
+            "from toolbox_task_output import record_task_output\n"
+            "print('无数据：这是与业务状态无关的测试文字')\n"
+            "book = Workbook()\nbook.active['A1'] = 0.125\nbook.active['A1'].number_format = '0.0%'\n"
+            f"book.save({str(output)!r})\nbook.close()\n"
+            f"record_task_output(outputs=[{str(output)!r}], warnings=['有一条结构化提示'])\n"
+        )
+        self.script.write_text(source, encoding="utf-8")
+        result = self.finish(self.start())
+        self.assertEqual(result["state"], "succeeded", result)
+        self.assertEqual(result["result"]["outputs"], [str(output.resolve())])
+        self.assertEqual(result["result"]["warnings"], ["有一条结构化提示"])
+        book = openpyxl.load_workbook(output, read_only=True, data_only=True)
+        try:
+            self.assertEqual((book.active["A1"].value, book.active["A1"].number_format), (0.125, "0.0%"))
+        finally:
+            book.close()
+
     def test_wps_save_timeout_releases_operation_and_service_can_exit_and_restart(self):
         from openpyxl import Workbook
         from toolbox.ui_tasks import RemoteTaskRegistry
@@ -89,9 +123,9 @@ class RustServiceTests(unittest.TestCase):
         workbook.active['A1'] = 42
         workbook.save(source_file)
         workbook.close()
-        target = self.workspace / 'wps自动/wps_excel_to_kdocs_gui.py'
+        target = self.workspace / 'wps自动/wps_operations.py'
         target.parent.mkdir()
-        source = (ROOT / 'wps自动/wps_excel_to_kdocs_gui.py').read_text(encoding='utf-8')
+        source = (ROOT / 'wps自动/wps_operations.py').read_text(encoding='utf-8')
         # Use production writing/readback, registry and owned worker processes.
         # Only browser connection and the WPS endpoint use isolated fixtures.
         source += '''
@@ -321,11 +355,11 @@ def open_browser_context(playwright, *args, **kwargs):
             reserved.bind(('127.0.0.1', 0))
             cdp = f'http://127.0.0.1:{reserved.getsockname()[1]}'
         base = f'http://127.0.0.1:{server.server_port}'
-        target = self.workspace / 'wps自动/wps_excel_to_kdocs_gui.py'
+        target = self.workspace / 'wps自动/wps_operations.py'
         target.parent.mkdir()
         # Keep the real browser, workflow, worker and Windows job cleanup. Only
         # the remote login endpoint and executable discovery use local fixtures.
-        source = (ROOT / 'wps自动/wps_excel_to_kdocs_gui.py').read_text(encoding='utf-8')
+        source = (ROOT / 'wps自动/wps_operations.py').read_text(encoding='utf-8')
         source += f'\nWPS_LOGIN_STATUS_URL = {base + "/status"!r}\nfind_windows_browser = lambda: Path({str(browser)!r})\n'
         target.write_text(source, encoding='utf-8')
         config = json.dumps(dict(browser_mode='managed_cdp', cdp_url=cdp))

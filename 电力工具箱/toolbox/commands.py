@@ -51,19 +51,25 @@ def dated_range_script(script: Path, start_date: str, end_date: str) -> list[str
             "--start-date", start_date, "--end-date", end_date]
 
 
-def section_analysis(paths, files, output_root, topology_path, threshold):
+def section_analysis(paths, files, output_root, topology_path, threshold, *, keep_processed=False):
     return [python_executable(), str(paths.section_analysis_runner),
             "--output-root", str(output_root), "--topology", str(topology_path),
-            "--threshold", str(threshold), *(str(p) for p in files)]
+            "--threshold", str(threshold), *(["--keep-processed"] if keep_processed else []),
+            *(str(p) for p in files)]
 
 
-def market_table(paths, run_date, workbook, *, overwrite=True, create_backup=False):
-    command = [python_executable(), str(paths.market_table_update), "--date",
-               run_date.isoformat(), "--workbook", str(workbook)]
+def market_table(paths, run_date, workbook, *, end_date=None, overwrite=True, create_backup=True, dry_run=False):
+    if end_date is None:
+        command = [python_executable(), str(paths.market_table_update), "--date", run_date.isoformat()]
+    else:
+        command = dated_range_script(paths.market_table_update, run_date.isoformat(), end_date.isoformat())
+    command.extend(("--workbook", str(workbook)))
     if not overwrite:
         command.append("--skip-existing")
     if not create_backup:
         command.append("--no-backup")
+    if dry_run:
+        command.append("--dry-run")
     return command
 
 
@@ -79,7 +85,7 @@ def transaction_info(paths, workbook, end_date, *, start_date, create_backup, ov
     return command
 
 
-def power_benefit(paths, workbooks, end_date, *, start_date, create_backup, overwrite=True):
+def power_benefit(paths, workbooks, end_date, *, start_date, create_backup, overwrite=True, dry_run=False):
     command = [python_executable(), str(paths.power_benefit_update),
                "--end-date", end_date.isoformat()]
     for path in workbooks:
@@ -90,6 +96,8 @@ def power_benefit(paths, workbooks, end_date, *, start_date, create_backup, over
         command.append("--skip-existing")
     if not create_backup:
         command.append("--no-backup")
+    if dry_run:
+        command.append("--dry-run")
     return command
 
 

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from toolbox_ui_palette import FORM_PADDING
+from toolbox_log_console import user_error_text
+
 import shlex
 import queue
 import threading
@@ -32,6 +35,12 @@ class SummaryUploadPage(ToolPage):
     tool_id = 'summary-upload'
     MODE_LABELS = {"summary": "仅汇总", "upload": "仅上传", "both": "汇总并上传"}
 
+    def start_login(self) -> None:
+        from .commands import login
+
+        self.run_process(login(self.paths, self.tool_id), cwd=self.paths.private_uploader_dir,
+                         action="login", status="正在打开登录窗口...")
+
     def __init__(
         self,
         parent: tk.Misc,
@@ -45,6 +54,7 @@ class SummaryUploadPage(ToolPage):
             parent,
             registry=registry,
             title="出清结果汇总上传",
+            actions_below_content=True,
         )
         self.paths = paths
         self._file_dialogs: FileDialogState | None = None
@@ -57,7 +67,7 @@ class SummaryUploadPage(ToolPage):
         self.output_file = tk.StringVar(master=self, value=str(self.default_output_for(default_input)))
         self.mode = tk.StringVar(master=self, value="summary")
 
-        form = ttk.LabelFrame(self.content, text="数据与功能", padding=12)
+        form = ttk.LabelFrame(self.content, text="数据与功能", padding=FORM_PADDING)
         form.grid(row=0, column=0, sticky="ew")
         form.columnconfigure(1, weight=1)
         ttk.Label(form, text="执行功能").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 10))
@@ -78,9 +88,11 @@ class SummaryUploadPage(ToolPage):
             *mode_buttons,
             *(widget for widget in form.winfo_children() if isinstance(widget, ttk.Entry)),
         )
+        self.mode_summary = ttk.Label(form, style="Muted.TLabel", justify="left")
         self._previous_default_output = str(self.default_output_for(default_input))
         self.input_dir.trace_add("write", self._input_changed)
         self.mode.trace_add("write", self._update_mode)
+        self.output_file.trace_add("write", self._update_mode_summary)
         self._update_mode()
         self._defaults_thread = threading.Thread(
             target=_resolve_default_input,
@@ -125,8 +137,16 @@ class SummaryUploadPage(ToolPage):
             self.output_file.set(default_output)
         self._previous_default_output = default_output
 
+    def _update_mode_summary(self, *_args) -> None:
+        if self.mode.get() == "upload":
+            self.mode_summary.grid_remove()
+            return
+        self.mode_summary.configure(text=f"汇总表  {Path(self.output_file.get()).name}")
+        self.mode_summary.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
     def _update_mode(self, *_args) -> None:
         mode = self.mode.get()
+        self._update_mode_summary()
         self.preview_button.pack_forget()
         self.open_button.pack_forget()
         if mode != "summary":
@@ -184,6 +204,7 @@ class SummaryUploadPage(ToolPage):
 
         self.run_in_thread(
             worker, action='preview', status="正在归类并预览上传文件...",
+            on_success=lambda _: self.show_results("预览已完成。打开运行日志可检查本次匹配的上传清单。"),
         )
 
     def start_selected(self) -> None:
@@ -216,7 +237,8 @@ class SummaryUploadPage(ToolPage):
         try:
             command = self.build_upload_command("--execute", source) if mode != "summary" else None
         except FileNotFoundError as exc:
-            messagebox.showerror("上传不可用", str(exc), parent=self)
+            self.log_console.append(str(exc), preview=False)
+            messagebox.showerror("上传不可用", user_error_text(exc, fallback="请检查上传设置并查看日志。"), parent=self)
             return
         self.clear_log()
         excluded = (output,) if output is not None else (Path(self.output_file.get()).expanduser(),)
@@ -249,11 +271,11 @@ class SummaryUploadPage(ToolPage):
         def finished(path: Path | None) -> None:
             if path is not None:
                 self.output_file.set(str(path))
-            detail = f"\n汇总文件：\n{path}" if path is not None else ""
+            detail = f"{self.MODE_LABELS[mode]}已完成。"
             completed_missing = getattr(self, "_remote_missing", missing)
             if completed_missing:
                 detail += "\n缺少单元数据：" + "、".join(completed_missing)
-            messagebox.showinfo("完成", f"{self.MODE_LABELS[mode]}已完成。{detail}", parent=self)
+            self.show_results(detail, (path,) if path is not None else ())
 
         self.run_in_thread(
             worker, action='run', status={"summary": "正在汇总...", "upload": "正在上传...", "both": "正在汇总并上传..."}[mode],

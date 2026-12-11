@@ -382,7 +382,8 @@ def analysis_selection(data: dict) -> tuple[list[dict], list[dict]]:
     return [n for n in eligible.values() if n['id'] in connected], edges
 
 
-def materialize_analysis(data: dict, directory: Path) -> tuple[Path, Path, Path]:
+def materialize_analysis(data: dict, directory: Path, *, collect_prices: list | None = None,
+                         export_prices: Path | None = None) -> tuple[Path, Path, Path]:
     """Adapt the editor snapshot to the existing Markdown/XLSX/map pipeline."""
     from openpyxl import Workbook
     nodes, edges = analysis_selection(data)
@@ -397,18 +398,26 @@ def materialize_analysis(data: dict, directory: Path) -> tuple[Path, Path, Path]
     topology.write_text('# 编辑拓扑\n\n## 1. 节点分区\n\n### 人工编辑\n' +
                         '、'.join(names.values()) + '\n\n## 2. 已确认的接线拓扑\n\n### 人工编辑\n' +
                         '\n'.join(names[e['a']]+'-'+names[e['b']] for e in edges) + '\n', encoding='utf-8')
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = '500kV节点电价'
-    sheet.append(['节点名称', '数据项', *data['headers']])
+    rows = [['节点名称', '数据项', *data['headers']]]
     for n in nodes:
         if len(n['curve']) != len(data['headers']):
             raise ValueError('所选节点缺少本次电价曲线，请重新导入电价表')
-        sheet.append([names[n['id']], '节点电价', *n['curve']])
-        sheet.cell(sheet.max_row, 1).data_type = 's'
-    prices = directory / '编辑拓扑电价.xlsx'
-    workbook.save(prices)
-    workbook.close()
+        rows.append([names[n['id']], '节点电价', *n['curve']])
+    prices = export_prices if export_prices is not None else directory / '编辑拓扑电价.xlsx'
+    if collect_prices is not None:
+        collect_prices.extend(rows)
+    if collect_prices is None or export_prices is not None:
+        from toolbox_storage import save_office_atomic
+        workbook = Workbook()
+        try:
+            sheet = workbook.active
+            sheet.title = '500kV节点电价'
+            for row in rows:
+                sheet.append(row)
+                sheet.cell(sheet.max_row, 1).data_type = 's'
+            save_office_atomic(workbook, prices)
+        finally:
+            workbook.close()
     positions = directory / 'data/500kv_node_positions.json'
     positions.parent.mkdir(exist_ok=True)
     positions.write_text(json.dumps(dict(image=data['image'], nodes=[

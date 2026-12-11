@@ -50,7 +50,7 @@ DEFAULT_DAILY_REPORT_TEMPLATE_ID = "e4dccaa498651f38019877e865fe0022"
 REPORT_API_TIMEOUT_MS = 60000
 DAY_REPORT_TENANT_NAMES = ("广东分公司", "中国华能集团有限公司广东分公司", "华能广东分公司")
 
-from toolbox_storage import data_path
+from toolbox_storage import data_path, save_office_atomic, sync_file
 
 PROFILE_DIR = data_path(SCRIPT_DIR / ".browser-profile")
 AUTH_STATE_PATH = data_path(SCRIPT_DIR / "auth_state.json")
@@ -1263,7 +1263,18 @@ def write_formula_result_as_value(workbook_path: Path, sheet_name: str, cell: st
     try:
         worksheet = workbook[sheet_name] if sheet_name in workbook.sheetnames else workbook.active
         worksheet[cell].value = int(round(value)) if abs(value - round(value)) < 0.000001 else value
-        workbook.save(workbook_path)
+        expected = worksheet[cell].value, worksheet[cell].number_format
+
+        def verify(path):
+            result = load_workbook(path, read_only=True, data_only=False)
+            try:
+                actual = result[worksheet.title][cell]
+                if (actual.value, actual.number_format) != expected:
+                    raise RuntimeError(f"省内数据保存后单元格回读不一致：{cell}")
+            finally:
+                result.close()
+
+        save_office_atomic(workbook, workbook_path, verify=verify)
     finally:
         workbook.close()
 
@@ -1293,7 +1304,7 @@ def update_province_excel_for_upload(
         province_upload.path, run_date,
         output_dir=energy_upload.path.parent if province_upload.builtin_template else None,
     )
-    from toolbox_workbook_commit import workbook_fingerprint, assert_workbook_unchanged, workbook_commit_lock
+    from toolbox_workbook_commit import backup_workbook, workbook_fingerprint, assert_workbook_unchanged, workbook_commit_lock
     source_fingerprint = workbook_fingerprint(province_upload.path)
     same_target = target_path.resolve() == province_upload.path.resolve()
     target_fingerprint = (source_fingerprint if same_target else workbook_fingerprint(target_path)) if target_path.exists() else None
@@ -1346,6 +1357,7 @@ def update_province_excel_for_upload(
         with tempfile.NamedTemporaryFile(prefix=".province-", suffix=".xlsx", dir=target_path.parent, delete=False) as stream:
             temporary = Path(stream.name)
         workbook.save(temporary)
+        sync_file(temporary)
         check = load_workbook(temporary, data_only=True)
         try:
             for cell, snapshot in expected.items():
@@ -1366,6 +1378,9 @@ def update_province_excel_for_upload(
             assert_workbook_unchanged(province_upload.path, source_fingerprint)
             if target_fingerprint is not None:
                 assert_workbook_unchanged(target_path, target_fingerprint)
+                backup = backup_workbook(target_path)
+                assert_workbook_unchanged(target_path, target_fingerprint)
+                log(f"省内数据备份：{backup}")
             elif target_path.exists():
                 raise RuntimeError("省内数据输出位置出现了其他文件，停止覆盖，请重新选择输出位置。")
             os.replace(temporary, target_path)
@@ -1580,6 +1595,8 @@ def run_gui() -> None:
         from tkinter import filedialog, messagebox, ttk
     except Exception as exc:
         raise RuntimeError("当前 Python 环境不可用 tkinter，无法打开图形界面。") from exc
+    from toolbox_choices import SettingCheckbutton
+    from toolbox_log_console import LogConsole
 
     root = tk.Tk()
     root.title("集团日报上传")
@@ -1602,10 +1619,7 @@ def run_gui() -> None:
         log_events.put(("log", message))
 
     def append_log(message: str) -> None:
-        log_box.configure(state="normal")
-        log_box.insert("end", message + "\n")
-        log_box.see("end")
-        log_box.configure(state="disabled")
+        log_console.append(message)
 
     def refresh_selection_text() -> None:
         if not selected_paths:
@@ -1654,7 +1668,7 @@ def run_gui() -> None:
             return
 
         set_busy(True)
-        append_log("")
+        log_console.begin()
         append_log("开始处理...")
 
         def worker() -> None:
@@ -1674,7 +1688,7 @@ def run_gui() -> None:
 
     def start_login() -> None:
         set_busy(True)
-        append_log("")
+        log_console.begin()
         append_log("打开浏览器登录窗口...")
 
         def worker() -> None:
@@ -1722,7 +1736,7 @@ def run_gui() -> None:
     header = ttk.Frame(outer)
     header.pack(fill="x")
     ttk.Label(header, text="集团日报上传", font=("Microsoft YaHei UI", 15, "bold")).pack(side="left")
-    ttk.Label(header, text=f"{DEFAULT_PROVINCE_NAME}  接口模式", foreground="#555").pack(side="right")
+    ttk.Label(header, text=DEFAULT_PROVINCE_NAME, foreground="#555").pack(side="right")
 
     file_panel = ttk.LabelFrame(outer, text="文件", padding=12)
     file_panel.pack(fill="x", pady=(14, 10))
@@ -1737,16 +1751,11 @@ def run_gui() -> None:
     upload_button.pack(side="left", padx=(8, 0))
     login_button = ttk.Button(actions, text="登录/刷新登录态", command=start_login)
     login_button.pack(side="left", padx=(8, 0))
-    force_check = ttk.Checkbutton(actions, text="已上传也覆盖", variable=force_var)
+    force_check = SettingCheckbutton(actions, text="已上传也覆盖", variable=force_var)
     force_check.pack(side="right")
 
-    log_panel = ttk.LabelFrame(outer, text="日志", padding=8)
-    log_panel.pack(fill="both", expand=True)
-    log_box = tk.Text(log_panel, height=12, wrap="word", state="disabled", font=("Consolas", 10))
-    log_scroll = ttk.Scrollbar(log_panel, orient="vertical", command=log_box.yview)
-    log_box.configure(yscrollcommand=log_scroll.set)
-    log_box.pack(side="left", fill="both", expand=True)
-    log_scroll.pack(side="right", fill="y")
+    log_console = LogConsole(outer, module="集团日报上传", compact=True, show_status=False)
+    log_console.pack(fill="x")
 
     append_log("操作：选择能销 Excel -> 开始上传。上传完成后会自动新建集团日报。")
     poll_log_events()

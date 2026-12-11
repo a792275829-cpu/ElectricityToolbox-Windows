@@ -14,6 +14,7 @@
 ```powershell
 .venv/Scripts/python.exe tools/run_tests.py
 .venv/Scripts/python.exe tools/run_tests.py --module test_date_inputs
+.venv/Scripts/python.exe -X utf8 tools/check_doc_links.py
 powershell -ExecutionPolicy Bypass -File start_source_test.ps1 -Smoke
 ```
 
@@ -48,16 +49,19 @@ powershell -ExecutionPolicy Bypass -File start_source_test.ps1 -Smoke
 - [ ] 执行版本／说明检查、`full --strict`、Rust 检查及源码 smoke。模块内 skip 审阅为 Windows 不适用才可接受，必需能力缺测即阻塞发行。
 - [ ] 将发行所需修改提交并同步 main，记录提交号；从该提交的干净检出构建。正式构建拒绝未提交／未跟踪改动，不把本地业务工作簿作为种子。
 - [ ] 构建 NSIS、摘要及增量索引；保存 `source-X.Y.Z.json`，核对载荷 `manifest.json` 的来源提交一致。正式与开发构建输出隔离。
-- [ ] 在隔离验收环境完成全新安装、旧版覆盖升级、旧版副本补丁实际还原；核对完整文件、签名、配置与业务数据保留。安装目录不得指向用户日常工作环境。
-- [ ] 回读载荷 `manifest.json`、工作区 `state/installed.json` 的版本；实际启动 Tk 窗口、Rust 服务与内置 Python。失败则修复后重新验收，不公开产物。
+- [ ] 在专用 Windows 测试用户或虚拟机中运行安装包验收入口。核对全新安装、旧版覆盖升级、旧版副本补丁还原及三者的受管文件清单。用隔离工作区检查配置及业务数据保留，记录实测结果。
+- [ ] 静默安装后从安装目录的 `payload/manifest.json` 回读版本。首次初始化隔离工作区后，从该工作区的 `state/installed.json` 核对构建标识。验收入口会从已安装载荷执行 Tk、Rust 服务与内置 Python 冒烟。
+- [ ] 核对发布附件和索引的 SHA-256，并记录主程序及安装包的 Authenticode 签名状态。签名策略启用时验证签名及发布者；当前未配置代码签名，验收记录注明未签名。失败则修复后重新验收。
 - [ ] 验收通过后为构建提交建立 `vX.Y.Z` 标签，并回读远端对应关系；手工创建 Release，上传完整安装包、摘要、`updates-X.Y.Z/` 全部附件及来源记录。
 - [ ] 发布后核对 GitHub 附件集合、摘要与真实下载链路。已公开资产不覆盖；有问题暂停该版本分发，修复使用新版本。
 
 ```powershell
 .venv/Scripts/python.exe packaging/tauri/version.py check --tag vX.Y.Z --require-notes
 .venv/Scripts/python.exe tools/run_tests.py full --strict
+cargo test --manifest-path native/price-xlsx/Cargo.toml --locked
+cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
 powershell -ExecutionPolicy Bypass -File start_source_test.ps1 -Smoke
-powershell -ExecutionPolicy Bypass -File packaging/windows/build.ps1 -PythonRoot <独立CPython目录>
+powershell -ExecutionPolicy Bypass -File packaging/windows/build.ps1 -PythonRoot 'C:/path/to/standalone-python'
 # 跨主／次版本或需要重设补丁基线时添加 -FullOnly。
 ```
 
@@ -66,7 +70,17 @@ PythonRoot 是 `.python-version` 指定的独立 Windows x64 CPython，不能是
 `dist/windows-development/`，不生成正式补丁，禁止发布。`-ForecastWorkbook` 仅允许开发验证。
 生成目录仍由现有构建逻辑归档后重建；依赖与资源准备方式见 [Windows 打包说明](../packaging/windows/README.md)。
 
-CI 的 `maintain-*.yml` 是兼容转发入口，不自动创建 Release。无标签的手动安装包构建只生成开发包；
+在专用验收环境从仓库根目录执行。替换下列路径，使用实际验收基线和本次产物。
+
+```powershell
+.venv/Scripts/python.exe -X utf8 packaging/windows/accept_installer.py `
+  --old 'C:/acceptance/old-setup.exe' --new 'C:/acceptance/new-setup.exe' `
+  --patch 'C:/acceptance/old-to-new.patch.tar.xz'
+```
+
+重设基线时用 `--full-only` 代替 `--patch` 及其路径。入口使用临时安装目录和独立用户工作区，通过模拟数据文件检查基本保留行为。业务配置与样本数据仍按本次变更范围补验。安装程序会暂时写入当前用户的安装注册表项，入口退出时恢复；使用专用测试用户可避免与日常应用及安装任务并发。
+
+常用的手动 Windows 入口为 `.github/workflows/maintain-windows.yml`。旧 `maintain-macos.yml` 继续转发 Windows 检查，供已有调度引用。维护入口不会自动创建 Release。无标签的手动安装包构建只生成开发包；
 带标签构建固定到该标签提交。正式构建与公开发布是两回事，标签不自动触发发布。
 本地可先按提交构建和验收再打标签；CI 可先建标签构建，但仍须验收后才公开 Release。
 

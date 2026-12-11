@@ -118,6 +118,10 @@ class SurfaceCacheTests(unittest.TestCase):
         self.assertEqual(selected, button.cget("style"))
         self.assertEqual(builds, self.cache.build_count)
         self.assertEqual(geometry, (button.winfo_reqwidth(), button.winfo_reqheight()))
+        style = ttk.Style(self.root)
+        for name in ("Nav.TButton", "NavSelected.TButton", selected):
+            with self.subTest(style=name):
+                self.assertNotIn("Button.focus", str(style.layout(name)))
 
     def test_labelframe_keeps_flat_border_and_destroy_cancels_resize(self) -> None:
         # 分组框已改为 clam 自带的 1px 描边（mac 版同一口径），没有圆角贴图，

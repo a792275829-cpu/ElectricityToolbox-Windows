@@ -17,6 +17,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from generate_electricity_report import ReportBuilder, THERMAL_COMPANIES, HAIMEN_UNIT_NAMES, fmt, load_value_workbook, invoke_domain
+from toolbox_storage import save_office_atomic
 
 
 DEFAULT_INPUT_DIR = Path.home() / "Downloads" / "haimen shouxian"
@@ -341,7 +342,7 @@ def write_results(output_path: Path, scores: list[PlantDayScore], excluded: list
             width = min(max(len(str(cell.value)) if cell.value is not None else 0 for cell in column_cells) + 2, 80)
             sheet.column_dimensions[letter].width = width
 
-    wb.save(output_path)
+    save_office_atomic(wb, output_path)
     return output_path
 
 

@@ -18,6 +18,7 @@ from gd_price_forecast.reporting import write_price_workbook
 from gd_price_forecast.paths import DEFAULT_MASTER_WORKBOOK as DEFAULT_INPUT, DEFAULT_OUTPUT_DIR, resolve_paths
 from gd_price_forecast.experiments import MODEL_CONFIG, training_indices
 from gd_price_forecast.future_inputs import (
+    ForecastNotPublished,
     attach_forecast_snapshot, fetch_forecast_snapshot, validate_forecast_snapshot,
 )
 
@@ -126,13 +127,27 @@ def _recursive_prediction(
     dates = prediction_dates or sorted(
         working.loc[working[TARGET].isna(), "日期"].unique()
     )
+    options = feature_options or {}
+    # The production feature schema is explicit. Legacy column selection still
+    # depends on counts over the entire input and keeps its original path.
+    bounded = options.get("exogenous_mode", "legacy") != "legacy"
+    historical_dates = pd.DatetimeIndex(working["日期"].unique()).sort_values()
     outputs = []
-    for day in dates:
+    for index, day in enumerate(dates):
         checkpoint()
-        if len(dates) == 1 and prepared_features is not None:
+        if index == 0 and prepared_features is not None:
             X, identity = prepared_features
         else:
-            X, _, identity = build_features(working, **(feature_options or {}))
+            window = working
+            if bounded and index:
+                start = pd.Timestamp(day) - pd.Timedelta(days=45)
+                # Same-slot rolling features use observations, so retain the
+                # oldest required date even when the input calendar has gaps.
+                position = historical_dates.searchsorted(day)
+                if position:
+                    start = min(start, historical_dates[max(0, position - 14)])
+                window = working.loc[working["日期"].between(start, day)]
+            X, _, identity = build_features(window, **options)
         rows = identity["日期"].eq(day)
         model_prediction = predict_model(model, X.loc[rows])
         baseline = X.loc[rows, "price_lag_1d"].to_numpy(dtype=float)
@@ -186,15 +201,16 @@ def run_pipeline(
     verified_snapshot = None
     if use_future_inputs:
         try:
-            if future_snapshot is None and data_end.date() == datetime.now(ZoneInfo('Asia/Shanghai')).date():
+            if (future_snapshot is None and snapshot_receipt is None
+                    and data_end.date() == datetime.now(ZoneInfo('Asia/Shanghai')).date()):
                 capture = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%dT%H%M%S%f')
                 future_snapshot, snapshot_receipt = fetch_forecast_snapshot(
                     str(target_day.date()), output_dir / '预测日快照' / capture
                 )
             verified_snapshot = validate_forecast_snapshot(future_snapshot, snapshot_receipt, str(target_day.date()))
-        except Exception as exc:
+        except ForecastNotPublished as exc:
             snapshot_error_type = type(exc).__name__
-            fallback_reason = str(exc) if isinstance(exc, ValueError) else f'预测日供需抓取失败（{snapshot_error_type}）'
+            fallback_reason = str(exc)
     else:
         fallback_reason = '已禁用预测日供需抓取'
     published = verified_snapshot is not None
@@ -218,7 +234,7 @@ def run_pipeline(
     ) + horizon
     print(f'采用方案：{strategy}；训练窗口={months}个月；模型权重={weight:.0%}；预测天数={forecast_days}', flush=True)
     if not published:
-        print(f'历史信息回退原因：{fallback_reason}', flush=True)
+        print(f'[降级告警] {fallback_reason}', flush=True)
     if forecast_days > 1:
         print('多日预测：D+2 起没有已发布供需，供需特征由模型填补，误差随天数放大', flush=True)
     X_all, y_all, identity_all = build_features(frame, **feature_options)
@@ -277,6 +293,7 @@ def run_pipeline(
         'snapshot_cutoff': snapshot_receipt['cutoff'] if published else None,
         'snapshot_publications': snapshot_receipt['publications'] if published else [],
         'fallback_reason': None if published else fallback_reason,
+        'fallback_warning': None if published else f'[降级告警] {fallback_reason}',
         'snapshot_error_type': snapshot_error_type,
     }
     name = "D+1日前电价.xlsx" if forecast_days == 1 else f"D+1至D+{forecast_days}日前电价.xlsx"

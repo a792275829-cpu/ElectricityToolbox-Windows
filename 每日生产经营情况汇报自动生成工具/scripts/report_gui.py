@@ -16,7 +16,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 APP_ROOT = SCRIPT_DIR.parent if SCRIPT_DIR.name in {"scripts", "\u811a\u672c"} else SCRIPT_DIR
 if str(APP_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(APP_ROOT.parent))
+from toolbox_choices import SettingCheckbutton
 from toolbox_file_button import FileSelectButton
+from toolbox_log_console import LogConsole
 from toolbox_storage import data_path
 from toolbox_dates import DATE_INPUT_ERROR, clearing_file_date, normalize_date_input, parse_date_input
 from toolbox_date_input import DateInput
@@ -35,7 +37,10 @@ def python_executable() -> str:
 
 class ReportTool(tk.Tk):
     def __init__(self) -> None:
+        from 电力工具箱.toolbox.ui.theme import configure_theme
+
         super().__init__()
+        configure_theme(ttk.Style(self))
         self.title("每日生产经营情况汇报生成工具")
         self.geometry("920x640")
         self.minsize(820, 560)
@@ -58,7 +63,7 @@ class ReportTool(tk.Tk):
         root = ttk.Frame(self, padding=16)
         root.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(root, text="只选择报告日期和三个 Excel 数据源", font=("Microsoft YaHei UI", 14, "bold")).pack(anchor=tk.W)
+        ttk.Label(root, text="只选择报告日期和三个 Excel 数据源", style="PanelTitle.TLabel").pack(anchor=tk.W)
         ttk.Label(
             root,
             text="日期口径：报告日用于现货策略和日前出清段落；前一日预留给上网电量段落；前两日用于日清分表和现货偏差分析。",
@@ -70,7 +75,6 @@ class ReportTool(tk.Tk):
         ttk.Label(form, text="报告日期：").pack(side=tk.LEFT)
         DateInput(form, textvariable=self.report_date, width=16).pack(side=tk.LEFT, padx=(4, 12))
         ttk.Label(form, text="可输入或粘贴日期").pack(side=tk.LEFT)
-        ttk.Button(form, text="按日期自动匹配 Excel", command=self.auto_fill_workbooks).pack(side=tk.LEFT, padx=(16, 0))
 
         workbook_box = ttk.LabelFrame(root, text="Excel 数据源")
         workbook_box.pack(fill=tk.X, pady=(14, 8))
@@ -90,21 +94,22 @@ class ReportTool(tk.Tk):
 
         options = ttk.Frame(root)
         options.pack(fill=tk.X, pady=(8, 8))
-        ttk.Checkbutton(options, text="抓取网站数据并汇总 Excel", variable=self.fetch_data).pack(side=tk.LEFT)
-        ttk.Checkbutton(options, text="生成 Word 报告", variable=self.generate_word).pack(side=tk.LEFT, padx=(18, 0))
+        SettingCheckbutton(options, text="抓取网站数据并汇总 Excel", variable=self.fetch_data).pack(side=tk.LEFT)
+        SettingCheckbutton(options, text="生成 Word 报告", variable=self.generate_word).pack(side=tk.LEFT, padx=(18, 0))
 
         actions = ttk.Frame(root)
         actions.pack(fill=tk.X, pady=(8, 12))
-        self.run_button = ttk.Button(actions, text="开始生成", command=self.start)
+        self.run_button = ttk.Button(actions, text="开始生成", style="Primary.TButton", command=self.start)
         self.run_button.pack(side=tk.LEFT)
         ttk.Button(actions, text="打开输出目录", command=self.open_exports).pack(side=tk.LEFT, padx=(10, 0))
-        ttk.Button(actions, text="清空日志", command=lambda: self.log.delete("1.0", tk.END)).pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Button(actions, text="按日期自动匹配 Excel", command=self.auto_fill_workbooks).pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Button(actions, text="清空日志", command=lambda: self.log.begin()).pack(side=tk.LEFT, padx=(10, 0))
 
         self.progress = ttk.Progressbar(root, mode="indeterminate")
         self.progress.pack(fill=tk.X, pady=(0, 8))
 
-        self.log = tk.Text(root, height=18, wrap=tk.WORD)
-        self.log.pack(fill=tk.BOTH, expand=True)
+        self.log = LogConsole(root, module="每日生产经营情况汇报", compact=True, show_status=False)
+        self.log.pack(fill=tk.X)
         self._write("准备就绪。建议先点“按日期自动匹配 Excel”，确认三个文件后再生成。\n")
 
     def _add_file_row(
@@ -218,6 +223,7 @@ class ReportTool(tk.Tk):
 
         self.run_button.configure(state=tk.DISABLED)
         self.progress.start(10)
+        self.log.begin()
         self._write(f"\n开始处理报告日期：{report_date}\n")
         self.worker = threading.Thread(target=self._run_tasks, args=(report_date,), daemon=True)
         self.worker.start()
@@ -253,6 +259,7 @@ class ReportTool(tk.Tk):
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
         process = subprocess.Popen(
             command,
             cwd=str(SCRIPT_DIR),
@@ -284,8 +291,7 @@ class ReportTool(tk.Tk):
         self.after(100, self._drain_messages)
 
     def _write(self, text: str) -> None:
-        self.log.insert(tk.END, text)
-        self.log.see(tk.END)
+        self.log.append(text)
 
 
 def main() -> int:

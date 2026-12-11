@@ -42,6 +42,16 @@ class RouteTests(unittest.TestCase):
 
 
 class PatchTests(unittest.TestCase):
+    def test_failed_cleanup_preserves_original_prepare_error(self):
+        original = UpdateError("补丁清单不匹配")
+        with patch("windows_delta.inventory", side_effect=original), \
+                patch("windows_delta.cleanup_stage", side_effect=OSError("暂存目录占用")), \
+                self.assertLogs("windows_delta", "ERROR") as log:
+            with self.assertRaises(UpdateError) as raised:
+                self.delta.prepare_update(self.old, [], "1.0.2", self.root)
+        self.assertIs(raised.exception, original)
+        self.assertIn("暂存目录占用", log.output[0])
+
     @unittest.skipUnless(os.name == 'nt', 'Windows extended-length path behavior')
     def test_long_staging_paths_restore_with_links_and_copy_fallback(self):
         padding = 240 - len(str(self.old / 'payload/runtime/library.bin')) - 1

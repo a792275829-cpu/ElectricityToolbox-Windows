@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Iterable
@@ -12,8 +12,9 @@ if __package__ in (None, ""):
 
 from src.analyze_500kv_section_gaps import normalize_price_node_name, _native_invoke, price_node_voltage
 
-from src.price_xlsx_backend import open_price_workbooks
+from src.price_xlsx_backend import PriceWorkbook, open_price_workbooks
 from src.classify_500kv_nodes import topology_inventory
+from toolbox_storage import save_office_atomic
 
 
 TIME_HEADER_RE = re.compile(r"^\d{2}:\d{2}$")
@@ -30,6 +31,7 @@ class ProcessResult:
     kept_rows: int
     removed_rows: int
     processed_sheets: int
+    cleaned: object | None = field(default=None, repr=False, compare=False)
 
 
 def normalize_node_name(name: object) -> str:
@@ -104,12 +106,26 @@ def process_workbook(
     input_path: Path,
     output_path: Path | None = None,
     topology_path: Path | None = None,
+    *, export_workbook: bool = True, return_cleaned: bool = False,
 ) -> ProcessResult:
     input_path = Path(input_path)
     output_path = Path(output_path) if output_path is not None else default_output_path(input_path)
     topology_nodes = load_topology_nodes(topology_path) if topology_path is not None else None
 
     source, output = open_price_workbooks(input_path)
+    if not export_workbook:
+        output.close()
+        output = PriceWorkbook(None)
+
+    def finish(kept, removed, count):
+        if export_workbook:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(output, PriceWorkbook):
+                output.save(output_path)
+            else:
+                save_office_atomic(output, output_path)
+        return ProcessResult(input_path, output_path, kept, removed, count,
+                             output if return_cleaned else None)
 
     try:
         sheets = []
@@ -142,9 +158,7 @@ def process_workbook(
                 target.append(["节点名称", "数据项", *sheet["headers"]])
                 for row in sheet["rows"]:
                     target.append(row)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output.save(output_path)
-            return ProcessResult(input_path, output_path, native["kept"], native["removed"], len(sheets))
+            return finish(native["kept"], native["removed"], len(sheets))
         match_node = _indexed_topology_matcher(topology_nodes) if topology_nodes is not None else None
         kept_rows = 0
         removed_rows = 0
@@ -243,9 +257,7 @@ def process_workbook(
         if kept_rows == 0:
             raise ValueError(f"没有找到可输出的500kV节点行: {input_path}")
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output.save(output_path)
-        return ProcessResult(input_path, output_path, kept_rows, removed_rows, processed_sheets)
+        return finish(kept_rows, removed_rows, processed_sheets)
     finally:
         source.close()
         output.close()
@@ -334,9 +346,10 @@ def _safe_sheet_title(title: str, existing_titles: list[str]) -> str:
 
 def main() -> None:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, scrolledtext
+    from tkinter import filedialog, messagebox
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from toolbox_file_button import FileSelectButton
+    from toolbox_log_console import LogConsole
 
     root = tk.Tk()
     root.title("500kV节点电价去重")
@@ -354,12 +367,11 @@ def main() -> None:
     status_label = tk.Label(frame, textvariable=status, anchor="w")
     status_label.pack(fill=tk.X, pady=(10, 6))
 
-    log = scrolledtext.ScrolledText(frame, height=18, wrap=tk.WORD)
-    log.pack(fill=tk.BOTH, expand=True)
+    log = LogConsole(frame, module="500kV节点电价去重", compact=True, show_status=False)
+    log.pack(fill=tk.X)
 
     def write_log(message: str) -> None:
-        log.insert(tk.END, message + "\n")
-        log.see(tk.END)
+        log.append(message)
         root.update_idletasks()
 
     def choose_files() -> None:
@@ -372,7 +384,7 @@ def main() -> None:
         selected_files.clear()
         selected_files.extend(Path(path) for path in paths)
         status.set(f"已选择 {len(selected_files)} 个文件")
-        log.delete("1.0", tk.END)
+        log.begin()
         for path in selected_files:
             write_log(f"已选择: {path}")
 
@@ -381,7 +393,7 @@ def main() -> None:
             messagebox.showwarning("未选择文件", "请先选择一个或多个 .xlsx 文件。")
             return
 
-        write_log("")
+        log.begin()
         write_log("开始处理...")
         success_count = 0
         for path in selected_files:

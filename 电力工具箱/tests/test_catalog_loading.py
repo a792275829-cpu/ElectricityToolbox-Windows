@@ -84,7 +84,9 @@ with tempfile.TemporaryDirectory() as folder:
         if descriptor.name == "市场表更新":
             assert page.mapping_text.cget("font") == "TkTextFont"
         assert "openpyxl" not in sys.modules
-        app.show_page("今日概览")
+        other = next(item for item in default_catalog() if item.name != descriptor.name)
+        app.show_page(other.name)
+        assert not page.winfo_manager()
         app.show_page(descriptor.name)
         assert app.pages[descriptor.name] is page
         assert page.winfo_manager() == "grid"

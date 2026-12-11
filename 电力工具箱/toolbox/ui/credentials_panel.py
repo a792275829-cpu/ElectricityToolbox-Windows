@@ -12,7 +12,7 @@ from tkinter import ttk
 WORKSPACE = Path(__file__).resolve().parents[3]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
-from toolbox_credentials import CredentialStore
+from toolbox_credentials import CredentialDecryptionError, CredentialStore
 from toolbox_choices import SettingCheckbutton
 from toolbox_qingneng_login import LoginError, verify_credentials
 
@@ -86,7 +86,9 @@ class CredentialsPanel(ttk.Frame):
             self._known_revision = saved.get("revision", "")
             self.username_var.set(saved.get("username", ""))
             self.password_var.set(saved.get("password", ""))
-            self.status_var.set(self._saved_status(saved) if saved else "填写账号密码后自动保存")
+            self.status_var.set(self._saved_status(saved) if saved else "")
+        except CredentialDecryptionError as error:
+            self._set_status(str(error), "error")
         except (ValueError, OSError):
             self._set_status("读取失败，请检查本机账号配置文件", "error")
         self._traces = [
@@ -103,25 +105,23 @@ class CredentialsPanel(ttk.Frame):
     RETRY_COOLDOWN_SECONDS = 10
     VERIFICATION_TIMEOUT_SECONDS = 20
 
-    STATUS_COLORS = {"neutral": "#666666", "pending": "#666666", "valid": "#247a3c",
-                     "error": "#b42318", "manual": "#946200"}
+    STATUS_STYLES = {
+        "neutral": "Muted.TLabel", "pending": "Muted.TLabel",
+        "valid": "Success.DiagnosticStatus.TLabel", "error": "Alert.TLabel",
+        "manual": "Warning.DiagnosticStatus.TLabel",
+    }
 
     def _set_status(self, text: str, kind: str = "neutral", *, retry: bool = False) -> None:
         self.status_kind = kind
         self.status_var.set(text)
-        if retry:
+        if retry or kind == "valid":
+            self.retry_button.configure(text="重新验证" if kind == "valid" else "重试验证")
             self._show_action_button(self.retry_button)
         else:
             self._hide_action_buttons()
 
     def _update_status_style(self, *_args) -> None:
-        # 状态色沿用 mac 完整版的五档颜色（foreground 覆盖样式前景色）；
-        # 同时在同一固定槽位内切换 Alert.TLabel / Muted.TLabel，失败态转醒目色而不撑高面板。
-        alarm = self.status_kind in ("error", "manual")
-        self.status_label.configure(
-            style="Alert.TLabel" if alarm else "Muted.TLabel",
-            foreground=self.STATUS_COLORS[self.status_kind],
-        )
+        self.status_label.configure(style=self.STATUS_STYLES[self.status_kind])
 
     def _hide_action_buttons(self) -> None:
         for button in (self.stop_button, self.retry_button, self.manual_login_button):

@@ -157,6 +157,31 @@ class ServiceTaskTests(unittest.TestCase):
             result = self.service.call('credentials.get', {})
             self.assertEqual(result, dict(username='sample', configured=True))
             self.assertNotIn('private', json.dumps(result))
+    def test_verify_checks_saved_credentials_without_returning_them(self):
+        self.service.call("credentials.save", {"username": "sample-account", "password": "example-test"})
+        with patch("toolbox_qingneng_login.verify_credentials") as verify:
+            self.assertEqual(self.service.call("credentials.verify", {}), {"valid": True})
+            verify.assert_called_once_with("sample-account", "example-test")
+
+    def test_catalog_defaults_are_resolved_at_call_time(self):
+        with patch("toolbox.service.desktop_catalog", side_effect=[[{"id": "older"}], [{"id": "newer"}]]) as catalog:
+            self.assertEqual(self.service.call("catalog", {}), [{"id": "older"}])
+            self.assertEqual(self.service.call("catalog", {}), [{"id": "newer"}])
+            self.assertEqual(catalog.call_count, 2)
+
+    def test_failed_task_can_retry_after_service_restart(self):
+        script = self.root / '上网电量抓取/export_online_energy.py'
+        script.write_text('raise RuntimeError("isolated first failure")\n')
+        first = self.service.start(self.params)
+        self.assertEqual(self.finish(first).state.value, "failed")
+        self.assertIn("isolated first failure", Path(self.service.registry.snapshot(first).log_path).read_text(encoding="utf-8"))
+        self.service.registry.shutdown()
+        self.service = ToolboxService(self.root)
+        script.write_text('print("retry complete")\n')
+        second = self.service.call("retry", {"task_id": first})
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.finish(second).state.value, "succeeded")
+
     def test_nonfinite_threshold_rejected_before_task_creation(self):
         source = self.root / 'source.xlsx'; source.touch()
         topology = self.root / 'topology.md'; topology.touch()
@@ -216,14 +241,13 @@ class ServiceTaskTests(unittest.TestCase):
 
     def test_wps_inspection_forwards_the_original_range_requests(self):
         from toolbox.workflows import execute_wps
-        from unittest.mock import Mock
-        module = Mock()
-        module.read_online_ranges.return_value = [[[1, 2]]]
         requests = [['https://example.invalid/doc', 'Sheet1', 'A1:B1', 1, 2]]
-        with patch('toolbox.workflows.load_module', return_value=module):
-            result = execute_wps(ToolPaths(ROOT), 'inspect', dict(operation=json.dumps(dict(method='read_online_ranges', arguments=dict(requests=requests, browser_mode='cdp', cdp_url='http://127.0.0.1:9222')))), lambda _: None)
+        operation = dict(method='read_online_ranges', arguments=dict(
+            requests=requests, browser_mode='cdp', cdp_url='http://127.0.0.1:9222'))
+        with patch('wps自动.wps_operations.read_online_ranges', return_value=[[[1, 2]]]) as read:
+            result = execute_wps('inspect', dict(operation=json.dumps(operation)), lambda _: None)
         self.assertEqual(result, [[[1, 2]]])
-        self.assertEqual(module.read_online_ranges.call_args.kwargs['requests'], requests)
+        self.assertEqual(read.call_args.kwargs['requests'], requests)
     def test_real_summary_workbook_values_and_formats_are_read_back(self):
         from openpyxl import Workbook, load_workbook
         source = self.root / 'review'

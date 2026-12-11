@@ -59,6 +59,30 @@ class GroupUploadSafetyTests(unittest.TestCase):
     def response(self, payload):
         return mock.Mock(status=200, text=lambda: json.dumps(payload))
 
+    def test_existing_province_workbook_is_backed_up_before_atomic_update(self):
+        module = self.module
+        source = self.folder / "广东-省内数据-20261102.xlsx"
+        book = Workbook()
+        book.active["C2"] = "=100000-20000-100"
+        book.active["C2"].number_format = "0.00"
+        book.save(source)
+        book.close()
+        before = source.read_bytes()
+        energy = self.folder / "广东-能销数据-20261102.xlsx"
+        energy.write_bytes(b"isolated-energy")
+        uploads = [module.UploadFile(source, "省内", "2026-11-02"),
+                   module.UploadFile(energy, "能销", "2026-11-02")]
+        with (mock.patch.object(module, "fetch_startup_max", return_value=20),
+              mock.patch.object(module, "fetch_capacity_average", return_value=50000)):
+            module.update_province_excel_for_upload(object(), "2026-11-02", uploads)
+        [backup] = list(self.folder.glob("*.备份-*.xlsx"))
+        self.assertEqual(backup.read_bytes(), before)
+        saved = load_workbook(source, data_only=True)
+        try:
+            self.assertEqual((saved.active["C2"].value, saved.active["C2"].number_format), (49900, "0.00"))
+        finally:
+            saved.close()
+
     def test_external_save_during_fetch_is_not_overwritten(self):
         module = self.module
         source = self.folder / "广东-省内数据-20261102.xlsx"

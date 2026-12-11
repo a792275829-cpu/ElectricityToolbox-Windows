@@ -125,7 +125,7 @@ class PerformanceBoundaryTests(unittest.TestCase):
             with self.assertRaises(parser.ParseError):
                 parser.extract_quote_chart_image(Path("unused.pdf"))
 
-    def test_forecast_reuses_only_single_day_features_with_identical_predictions(self):
+    def test_forecast_reuses_first_day_features_with_identical_predictions(self):
         sys.path.insert(0, str(ROOT / "广东电价预测"))
         self.addCleanup(sys.path.remove, str(ROOT / "广东电价预测"))
         import train_d1_forecast as forecast
@@ -140,6 +140,7 @@ class PerformanceBoundaryTests(unittest.TestCase):
             with patch.object(forecast, "build_features", side_effect=AssertionError("duplicate features")):
                 reused = forecast._recursive_prediction(frame, object(), .7, [day], options, (X, identity))
             pd.testing.assert_frame_equal(reference, reused, check_exact=True)
+            dates = [day - pd.Timedelta(days=1), day]
             with patch.object(forecast, "build_features", wraps=forecast.build_features) as build:
-                forecast._recursive_prediction(frame, object(), .7, [day - pd.Timedelta(days=1), day], options, (X, identity))
-                self.assertEqual(build.call_count, 2)
+                forecast._recursive_prediction(frame, object(), .7, dates, options, (X, identity))
+                self.assertEqual(build.call_count, 1)

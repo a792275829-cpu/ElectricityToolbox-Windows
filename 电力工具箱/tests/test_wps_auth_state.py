@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def load_writer():
     return load_module(
         "wps_auth_state_test",
-        ROOT / "wps自动" / "wps_excel_to_kdocs_gui.py",
+        ROOT / "wps自动" / "wps_operations.py",
     )
 
 

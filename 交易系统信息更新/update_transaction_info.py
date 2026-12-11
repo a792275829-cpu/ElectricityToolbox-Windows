@@ -33,6 +33,8 @@ from toolbox_auth_loader import load_login_module
 from toolbox_dates import parse_date_input
 from toolbox_credentials import apply_credentials
 from toolbox_excel_read import read_cell_snapshots
+from toolbox_file_dialogs import FileDialogState
+from toolbox_workbook_defaults import annual_workbook
 from toolbox_native_excel import load_value_workbook
 from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_workbook_commit import (
@@ -50,9 +52,6 @@ AUTH_LOCK_PATH = Path(str(AUTH_STATE_PATH) + ".lock")
 CONFIG_PATH = data_path(SCRIPT_DIR / "config.json")
 FALLBACK_CONFIG_PATH = data_path(WORKSPACE_DIR / "上网电量抓取" / "config.json")
 
-DEFAULT_WORKBOOK = (
-    Path.home() / "Desktop" / "日常工作" / "交易系统信息收集20260901.xlsx"
-)
 SHEET_NAME = "Sheet1"
 DEFAULT_PROVINCE_AREA_ID = "044"
 DATE_OFFSET_DAYS = 3
@@ -985,7 +984,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="抓取现货运行日报市场负荷信息并接续更新交易系统信息收集表"
     )
-    parser.add_argument("--workbook", type=Path, default=DEFAULT_WORKBOOK)
+    settings = FileDialogState(data_path(WORKSPACE_DIR / "电力工具箱" / "file_dialog_settings.json"))
+    parser.add_argument("--workbook", type=Path, default=annual_workbook("transaction_info_workbook", settings=settings))
     parser.add_argument("--start-date", help="日前开始日期；留空先补历史空值，再从表尾接续（保留已有值与公式）")
     parser.add_argument(
         "--end-date",

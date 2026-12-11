@@ -20,10 +20,12 @@ def dispatch(workspace, method, params):
         values = validate(ToolPaths(workspace), tool, action, params.get("values", {}))
         cancellable = service.cancellable(tool, action, values)
         return dict(values=values, confirmation=service.confirmation(tool, action, values),
-                    name=service._tools[tool]["name"], cancellable=cancellable,
+                    name=service._tool_names[tool], cancellable=cancellable,
                     cooperative=uses_checkpoints(tool, action),
                     python=python_executable(), worker=str(ROOT / "desktop/python/task_worker.py"))
-    if method in {"start", "tasks", "events", "cancel", "shutdown", "request_close", "installer_close"}:
+    if method == "__prepare_retry":
+        return service.retry_request(str(params.get("task_id", "")), confirmed=params.get("confirmed") is True)
+    if method in {"start", "tasks", "events", "cancel", "retry", "shutdown", "request_close", "installer_close"}:
         raise ValueError("任务控制必须由 Rust 服务执行")
     return service.call(method, params)
 

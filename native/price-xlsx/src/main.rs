@@ -15,6 +15,7 @@ mod forecast;
 mod pdf_chart;
 mod market_payload;
 mod workbook_ops;
+mod wps_ranges;
 
 #[derive(Deserialize)]
 struct Request {
@@ -55,7 +56,7 @@ fn execute(request: Request) -> Result<Value, Box<dyn std::error::Error>> {
     }
     match request.operation.as_str() {
         "capabilities" => Ok(
-            serde_json::json!({"protocol":1,"stream":true,"operations":["unmix","sheet_data","read_frame","write_frame","wps_url_choices","market_manual","sections","trading","forecast","pdf_chart","market_payload","workbook"],"domains":["sections","trading","forecast","pdf_chart","market_payload","workbook"]}),
+            serde_json::json!({"protocol":1,"stream":true,"wps_ranges_decoded":true,"operations":["unmix","sheet_data","read_frame","write_frame","wps_url_choices","wps_ranges","market_manual","sections","trading","forecast","pdf_chart","market_payload","workbook"],"domains":["sections","trading","forecast","pdf_chart","market_payload","workbook"]}),
         ),
         "sections" => Ok(serde_json::json!({"protocol":1,"result":sections::execute(&request.payload)?})),
         "trading" => Ok(serde_json::json!({"protocol":1,"result":trading::execute(&request.payload)?})),
@@ -65,6 +66,7 @@ fn execute(request: Request) -> Result<Value, Box<dyn std::error::Error>> {
         "workbook" | "workbook_ops" => Ok(serde_json::json!({"protocol":1,"result":workbook_ops::execute(&request.payload)?})),
         "market_manual" => market::execute(&request.payload).map_err(Into::into),
         "wps_url_choices" => wps::url_choices(&request.payload),
+        "wps_ranges" => wps_ranges::read(&request.path, request.payload),
         "unmix" => compute::unmix(&request.payload),
         "sheet_data" => compute::sheet_data(&request.payload),
         "write_frame" => frame::write(&request.payload),

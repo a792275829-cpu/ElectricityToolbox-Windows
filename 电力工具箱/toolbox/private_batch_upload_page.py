@@ -4,13 +4,15 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from toolbox_ui_palette import FORM_PADDING
 from toolbox_choices import SegmentedGroup, SettingCheckbutton
-from toolbox_file_button import FileSelectButton
 
 from . import commands
 from .file_dialogs import FileDialogState
 from .runtime import TaskRegistry, ToolPaths
 from .widgets import ToolPage
+from .tasks import TaskState
+from .tool_contracts import POWER_SOURCES
 
 # 与网站一致：单批最多 12 个文件、合计不超过 10MB；超出部分由脚本自动拆批。
 MAX_FILES = 12
@@ -30,6 +32,7 @@ class PrivateBatchUploadPage(ToolPage):
             parent,
             registry=registry,
             title="私有数据批量上传",
+            actions_below_content=True,
         )
         self.paths = paths
         self._file_dialogs: FileDialogState | None = None
@@ -39,10 +42,11 @@ class PrivateBatchUploadPage(ToolPage):
         self.monthly_type = tk.StringVar(master=self, value="formal")
         self.summary_type = tk.StringVar(master=self, value="none")
         self.verify = tk.BooleanVar(master=self, value=True)
+        self.power_source = tk.StringVar(master=self, value=POWER_SOURCES[0])
         self.selection_var = tk.StringVar(master=self, value="未选择文件")
         self.summary_var = tk.StringVar(master=self, value="")
 
-        form = ttk.LabelFrame(self.content, text="上传单元与文件", padding=12)
+        form = ttk.LabelFrame(self.content, text="上传单元与文件", padding=FORM_PADDING)
         form.grid(row=0, column=0, sticky="ew")
         form.columnconfigure(1, weight=1)
 
@@ -57,21 +61,31 @@ class PrivateBatchUploadPage(ToolPage):
         monthly_types = SegmentedGroup(billing, variable=self.monthly_type, choices=self.MONTHLY_TYPES)
         monthly_types.pack(side="left", padx=(12, 0))
 
-        self.summary_label = ttk.Label(form, textvariable=self.summary_var)
-        self.summary_label.grid(row=2, column=0, columnspan=2, sticky="w")
-        ttk.Label(
-            form, textvariable=self.selection_var, justify="left", style="Muted.TLabel",
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(form, text="原始功率预测数据来源").grid(row=4, column=0, sticky="w", pady=5)
+        self.source_picker = ttk.Combobox(form, textvariable=self.power_source, values=POWER_SOURCES, state="readonly")
+        self.source_picker.grid(row=4, column=1, sticky="w", pady=5)
+        self.choose_button = ttk.Button(form, text="选择上传文件", command=self.choose_files)
+        self.choose_button.grid(row=2, column=0, sticky="w")
+        self.summary_label = ttk.Label(form, textvariable=self.summary_var, style="Muted.TLabel")
+        self.summary_label.grid(row=2, column=1, sticky="w")
+        files = ttk.Frame(form)
+        files.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        files.columnconfigure(0, weight=1)
+        self.file_list = tk.Listbox(files, height=1, width=1, exportselection=False)
+        self.file_list.insert("end", "未选择文件")
+        self.file_list.grid(row=0, column=0, sticky="ew")
+        scroll = ttk.Scrollbar(files, orient="vertical", command=self.file_list.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.file_list.configure(yscrollcommand=scroll.set)
         self.summary_var.trace_add("write", lambda *_: self._toggle_summary())
 
         self.monthly_buttons = monthly_types.buttons
-        self.choose_button = FileSelectButton(self.actions, text="选择文件", command=self.choose_files)
-        self.choose_button.pack(side="left")
         self.run_button = ttk.Button(self.actions, text="开始上传", command=self.confirm_upload)
-        self.run_button.pack(side="left", padx=(8, 0))
-        SettingCheckbutton(self.actions, text="上传后回读数据状态", variable=self.verify).pack(side="right")
+        self.run_button.pack(side="left")
+        verify = SettingCheckbutton(self.actions, text="上传后回读数据状态", variable=self.verify)
+        verify.pack(side="left", padx=(12, 0))
         self.register_busy_widgets(
-            self.choose_button, self.run_button, *units.buttons, *monthly_types.buttons,
+            self.choose_button, self.run_button, verify, *units.buttons, *monthly_types.buttons,
         )
         self.monthly.trace_add("write", lambda *_: self.sync_monthly())
         self.monthly_type.trace_add("write", lambda *_: self.sync_monthly())
@@ -117,7 +131,7 @@ class PrivateBatchUploadPage(ToolPage):
         if not selected:
             return
         self.apply_files([Path(item) for item in selected])
-        self.file_dialogs.remember_file("private_batch_upload", selected[0])
+        self.file_dialogs.remember_directory("private_batch_upload", Path(selected[0]).parent)
 
     def apply_files(self, paths: list[Path]) -> None:
         files: list[Path] = []
@@ -130,6 +144,10 @@ class PrivateBatchUploadPage(ToolPage):
         self.selected_paths = files
         total = sum(path.stat().st_size for path in files)
         self.selection_var.set("\n".join(path.name for path in files) if files else "未选择文件")
+        names = self.selection_var.get().splitlines()
+        self.file_list.delete(0, "end")
+        self.file_list.insert("end", *names)
+        self.file_list.configure(height=min(5, len(names)))
         lines = []
         if files:
             batches = self.batch_count(files)
@@ -156,8 +174,12 @@ class PrivateBatchUploadPage(ToolPage):
     def build_upload_command(self) -> list[str]:
         return commands.private_batch(
             self.paths, self.unit.get(), self.selected_paths,
-            summary_type=self.summary_type.get(), verify=self.verify.get(),
+            summary_type=self.summary_type.get(), verify=self.verify.get(), power_source=self.power_source.get(),
         )
+
+    def set_busy(self, busy: bool, status: str = "") -> None:
+        super().set_busy(busy, status)
+        self.source_picker.configure(state="disabled" if busy else "readonly")
 
     def confirm_upload(self) -> None:
         if self.busy:
@@ -173,16 +195,16 @@ class PrivateBatchUploadPage(ToolPage):
             return
         unit = self.unit.get()
         count = self.batch_count(self.selected_paths)
-        monthly_line = ""
-        if self.monthly.get():
-            label = dict(self.MONTHLY_TYPES)[self.monthly_type.get()]
-            monthly_line = f"\n按月度结算单上传：{label}"
+        billing = dict(self.MONTHLY_TYPES)[self.monthly_type.get()] if self.monthly.get() else "常规数据"
+        verification = "上传后回读数据状态" if self.verify.get() else "上传后不回读数据状态"
+        files = "\n".join(path.name for path in self.selected_paths[:6])
+        if len(self.selected_paths) > 6:
+            files += "\n完整文件清单见页面。"
         if not messagebox.askokcancel(
             "确认上传",
             f"确认把 {len(self.selected_paths)} 个文件上传到「{unit}」？\n\n"
-            + "\n".join(path.name for path in self.selected_paths)
-            + monthly_line
-            + f"\n\n将分 {count} 批调用批量上传接口。",
+            + files
+            + f"\n\n账单类型  {billing}\n{verification}\n将分 {count} 批上传。",
             parent=self,
         ):
             return
@@ -190,7 +212,27 @@ class PrivateBatchUploadPage(ToolPage):
         self.run_process(
             self.build_upload_command(), cwd=self.paths.private_uploader_dir,
             status="正在上传私有数据...",
+            on_success=lambda _: self._show_upload_result(),
         )
+
+    def _finish_snapshot(self, snapshot, callback) -> None:
+        super()._finish_snapshot(snapshot, callback)
+        if snapshot.state in {TaskState.FAILED, TaskState.CANCELLED}:
+            self._show_upload_result(incomplete=True)
+
+    def _show_upload_result(self, *, incomplete: bool = False) -> None:
+        lines = [line.strip() for line in self.log_console.contents().splitlines()]
+        progress = next((line for line in reversed(lines) if line.startswith("上传进度：")), "")
+        if incomplete and not progress:
+            return
+        notices = [progress or "私有数据上传完成。"]
+        failed = [line for line in lines if line.startswith("失败：")]
+        notices.extend(failed[:5])
+        if incomplete:
+            notices.append("只重选已核实失败的文件。网站返回的逐项结果及回读明细见运行日志。")
+        else:
+            notices.append("网站返回的逐项结果及回读明细见运行日志。")
+        self.show_results("\n".join(notices))
 
     def start_login(self) -> None:
         self.run_process(

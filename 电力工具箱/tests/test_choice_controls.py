@@ -3,9 +3,12 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 import unittest
+from unittest.mock import patch
 
 from toolbox_choices import OptionCheckbutton, SettingCheckbutton, SegmentedGroup
 from toolbox.ui.theme import configure_theme
+
+TOOLBOX_TEST_TAGS = ("gui",)
 
 
 class ChoiceControlTests(unittest.TestCase):
@@ -75,6 +78,24 @@ class ChoiceControlTests(unittest.TestCase):
         self.assertEqual([True], calls)
         self.assertIn("Toolbox", str(self.style.layout("TCheckbutton")))
         self.assertNotIn("Radiobutton.indicator", str(self.style.layout("Segment.TRadiobutton")))
+
+    def test_standalone_indicator_uses_display_scale_and_survives_parent_destroy(self):
+        self.style.theme_use("vista")
+        temporary = ttk.Frame(self.root)
+        with patch("toolbox_choices.window_scale", return_value=1.5):
+            SettingCheckbutton(temporary, text="翻月联动")
+        temporary.destroy()
+        value = tk.BooleanVar(self.root, True)
+        check = SettingCheckbutton(self.root, text="已上传也覆盖", variable=value)
+        check.pack()
+        self.root.update()
+        indicator_height = sum(
+            check.identify(12, y) == "Toolbox.Check" for y in range(check.winfo_height())
+        )
+        self.assertEqual(33, indicator_height)
+        self.assertTrue(check.instate(["selected"]))
+        for image in self.root._toolbox_checkbutton_images[-5:]:
+            self.assertEqual(33, int(self.root.tk.call("image", "width", str(image))))
 
 
 if __name__ == "__main__":

@@ -8,16 +8,20 @@ import threading
 from collections import deque
 from dataclasses import asdict
 from pathlib import Path
+from uuid import uuid4
 
 from toolbox_credentials import CredentialStore
 from toolbox_redaction import redact
-from toolbox_storage import data_path
+from toolbox_storage import data_path, new_run_log
 from toolbox_cancellation import uses_checkpoints
 from .runtime import ToolPaths, TaskRegistry, python_executable, utf8_environment
 from .service_catalog import desktop_catalog
+from .catalog import default_catalog
 from .tasks import ProcessRunner, ProcessExecutionError, TaskEvent, TaskEventKind
 from .workflows import validate
 from .tasks.errors import RemoteTaskError, error_detail
+from .tasks.engine import safe_replay
+from .tasks.models import TaskState
 
 PROTOCOL_VERSION = 3
 RESULT_PREFIX = "TOOLBOX_RESULT="
@@ -25,9 +29,11 @@ ERROR_PREFIX = "TOOLBOX_ERROR="
 
 
 class ToolboxService:
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, *, registry=None):
         self.paths = ToolPaths(workspace)
-        self.registry = TaskRegistry(event_capacity=2000)
+        self.registry = registry if registry is not None else TaskRegistry(event_capacity=2000)
+        if registry is None:
+            self.registry.configure_history(data_path(self.paths.workspace / ".toolbox" / "task_history.json"))
         self.closed = threading.Event()
         self.maintenance = False
         self._lock = threading.RLock()
@@ -37,7 +43,7 @@ class ToolboxService:
         self._tasks = {}
         self._cooperative_tasks = set()
         self._requests = {}
-        self._tools = {t["id"]: t for t in desktop_catalog(self.paths)}
+        self._tool_names = {tool.tool_id: tool.name for tool in default_catalog()}
 
     def collect_events(self):
         with self._lock:
@@ -52,9 +58,11 @@ class ToolboxService:
                     kind=event.kind.value, message=redact(event.message)[:16000], progress=event.progress))
 
     def snapshots(self):
-        return [dict(id=s.task_id, tool_id=self._tasks.get(s.task_id, ""), name=s.name,
+        return [dict(id=s.task_id, tool_id=self._tasks.get(s.task_id) or (s.replay or {}).get("tool_id", ""), name=s.name,
                      state=s.state.value, cancellable=s.cancellable, message=redact(s.message),
-                     result=s.result, error=redact(str(s.error)) if s.error else None,
+                     result=s.result, outputs=s.outputs, log_path=s.log_path,
+                     can_retry=bool(s.replay and s.state in {TaskState.FAILED, TaskState.CANCELLED}),
+                     error=redact(str(s.error)) if s.error else None,
                      error_detail=error_detail(s.error, tool_id=self._tasks.get(s.task_id, ""), stage="worker") if s.error else None)
                 for s in self.registry.snapshots()]
 
@@ -77,24 +85,26 @@ class ToolboxService:
                     raise ValueError("同一请求标识不能用于不同参数")
                 return task_id
             p = validate(self.paths, tool_id, action, params.get("values", {}))
-            if any(self._tasks.get(s.task_id) == tool_id for s in self.registry.active_snapshots()):
+            if any(self._tasks.get(s.task_id) == tool_id or s.source_page == self._tool_names[tool_id]
+                   for s in self.registry.active_snapshots()):
                 raise ValueError("该工具已有任务运行，请等待完成")
             if self.confirmation(tool_id, action, p) and params.get("confirmed") is not True:
                 raise ValueError("请先确认上传、覆盖或文件归类操作")
             cancellable = self.cancellable(tool_id, action, p)
             cooperative = uses_checkpoints(tool_id, action)
+            log_path = new_run_log(data_path(self.paths.workspace / "logs" / "runs"))
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="toolbox-task-", suffix=".json", delete=False) as stream:
                 request_path = Path(stream.name)
                 json.dump(dict(tool_id=tool_id, action=action, values=p), stream, ensure_ascii=False)
 
             def worker(token, emit):
                 result = None
-                no_data = None
                 first_trace = []
                 trace_size = 0
                 failure_detail = None
+                log_failed = False
                 def output(line):
-                    nonlocal result, no_data, trace_size, failure_detail
+                    nonlocal result, trace_size, failure_detail, log_failed
                     if line.startswith(RESULT_PREFIX):
                         result = json.loads(line[len(RESULT_PREFIX):])
                     elif line.startswith(ERROR_PREFIX):
@@ -103,11 +113,16 @@ class ToolboxService:
                             failure_detail = incoming
                     else:
                         safe_line = redact(line)
+                        if not log_failed:
+                            try:
+                                with log_path.open("a", encoding="utf-8") as log:
+                                    log.write(safe_line.rstrip("\n") + "\n")
+                            except OSError:
+                                log_failed = True
+                                emit(TaskEvent("", TaskEventKind.LOG, message="任务日志无法继续保存到磁盘。"))
                         if (first_trace or "Traceback (most recent call last)" in line) and trace_size < 16000:
                             first_trace.append(safe_line[:16000 - trace_size])
                             trace_size += len(first_trace[-1])
-                        if line.startswith("无数据："):
-                            no_data = line.strip()
                         emit(TaskEvent("", TaskEventKind.LOG, message=safe_line[:16000]))
                 try:
                     ProcessRunner().run([python_executable(), "-u", "-B",
@@ -118,8 +133,6 @@ class ToolboxService:
                         cooperative=cooperative)
                     if result is None:
                         raise RuntimeError("业务进程未返回完成结果，请核对日志")
-                    if no_data:
-                        result = dict(message=no_data, outputs=[])
                     return result
                 except ProcessExecutionError as exc:
                     if getattr(exc, "error_detail", {}).get("login_kind"):
@@ -133,7 +146,8 @@ class ToolboxService:
                 finally:
                     request_path.unlink(missing_ok=True)
             try:
-                task_id = self.registry.start_callable(self._tools[tool_id]["name"], worker, cancellable=cancellable,
+                task_id = self.registry.start_callable(self._tool_names[tool_id], worker, cancellable=cancellable,
+                    source_page=self._tool_names[tool_id], log_path=log_path, replay=safe_replay(tool_id, action, p),
                     on_done=lambda _snapshot: request_path.unlink(missing_ok=True))
             except BaseException:
                 request_path.unlink(missing_ok=True)
@@ -142,7 +156,23 @@ class ToolboxService:
             if cooperative:
                 self._cooperative_tasks.add(task_id)
             self._requests[request_id] = (fingerprint, task_id)
+            retained = {item.task_id for item in self.registry.snapshots()}
+            self._tasks = {key: value for key, value in self._tasks.items() if key in retained}
+            self._cooperative_tasks.intersection_update(retained)
+            self._requests = {key: value for key, value in self._requests.items() if value[1] in retained}
             return task_id
+
+    def retry_request(self, task_id, *, confirmed=False):
+        try:
+            snapshot = self.registry.snapshot(task_id)
+        except KeyError:
+            raise ValueError("找不到该任务的运行记录。") from None
+        if snapshot.state not in {TaskState.FAILED, TaskState.CANCELLED} or not snapshot.replay:
+            raise ValueError("该任务没有可重试的运行参数。")
+        return dict(snapshot.replay, request_id=uuid4().hex, confirmed=confirmed)
+
+    def retry(self, task_id, *, confirmed=False):
+        return self.start(self.retry_request(task_id, confirmed=confirmed))
 
     def cancel_on_disconnect(self):
         for task in self.registry.active_snapshots():
@@ -173,7 +203,7 @@ class ToolboxService:
         if method == "ping":
             return dict(protocol=PROTOCOL_VERSION, ui="headless", workspace=str(self.paths.workspace), pid=os.getpid())
         if method == "catalog":
-            return list(self._tools.values())
+            return desktop_catalog(self.paths)
         if method == "auto_match":
             from datetime import date, timedelta
             from toolbox_dates import parse_date_input
@@ -214,6 +244,8 @@ class ToolboxService:
                             events=[e for e in self._journal if e["sequence"] > cursor])
         if method == "cancel":
             return self.registry.cancel(str(params.get("task_id", "")))
+        if method == "retry":
+            return self.retry(str(params.get("task_id", "")), confirmed=params.get("confirmed") is True)
         if method == "credentials.get":
             saved = CredentialStore(self.paths.workspace).load()
             return dict(username=saved.get("username", ""), configured=bool(saved.get("password")))
@@ -221,6 +253,17 @@ class ToolboxService:
             store = CredentialStore(self.paths.workspace)
             store.save(params.get("username", ""), params.get("password") or store.load().get("password", ""))
             return True
+        if method == "credentials.verify":
+            from toolbox_qingneng_login import LoginError, verify_credentials
+
+            saved = CredentialStore(self.paths.workspace).load()
+            if not saved.get("username") or not saved.get("password"):
+                raise ValueError("请先在右侧凭据区填写账号和密码。")
+            try:
+                verify_credentials(saved["username"], saved["password"])
+            except LoginError as error:
+                return dict(valid=False, kind=error.kind, message=str(error))
+            return dict(valid=True)
         if method == "wps.get":
             path = data_path(self.paths.wps_writer_dir) / "wps_excel_to_kdocs_config.json"
             if not path.is_file():

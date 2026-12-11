@@ -10,7 +10,9 @@ import threading
 import time
 from pathlib import Path
 from uuid import uuid4
+from toolbox_task_output import STRUCTURED_TOOLS, TaskOutput
 from .page_contracts import PAGE_BINDINGS
+from .tool_contracts import TOOL_CONTRACTS
 from .runtime import TaskRegistry
 from .tasks import CancellationToken, TaskCancelled
 from .tasks.errors import RemoteTaskError
@@ -58,6 +60,45 @@ class BusinessClient:
         finally:
             with self._lock:
                 self._pending.pop(request_id, None)
+
+
+def page_request(page, action):
+    tool_id = getattr(page, "tool_id", None)
+    if tool_id not in PAGE_BINDINGS:
+        raise ValueError(f"该页面尚未注册业务服务：{tool_id}")
+    get = lambda key: getattr(page, key).get()
+    # Read every Tk variable here, before the worker thread is started.
+    values = {}
+    for key in PAGE_BINDINGS[tool_id].fields:
+        variable = getattr(page, key, None)
+        if variable is None:
+            continue
+        values[key] = get(key)
+    if tool_id in {"section-analysis", "trade-analysis"}:
+        values["files"] = [str(p) for p in page.files]
+    if tool_id in {"group-upload", "private-batch-upload"}:
+        values["files"] = [str(p) for p in page.selected_paths]
+    if tool_id == "spot-price":
+        for key, label in (("guihu", "归湖"), ("tuolian", "鮀莲"), ("haifeng", "海风")):
+            values[key + "_workbook"] = page.station_workbooks[label].get()
+            values[key + "_selected"] = page.selected_stations[label].get()
+    if tool_id == "power-benefit":
+        for index, key in enumerate(("guihu", "tuolian", "haifeng")):
+            values[key + "_workbook"] = page.workbooks[index].get()
+            values[key + "_selected"] = page.selected[index].get()
+    contract = TOOL_CONTRACTS.get(tool_id)
+    if contract is not None:
+        if action not in {key for key, _ in contract.actions}:
+            raise ValueError(f"未知工具操作：{tool_id}/{action}")
+        contract.normalize(action, values, from_page=True)
+    if tool_id == "guangdong-price" and action in {"update", "predict"}:
+        if action == "predict":
+            values["master_workbook"] = page.prediction_input.get()
+            values["prediction_output_dir"] = str(page.resolve_business_path(values["prediction_output_dir"]))
+        values["master_workbook"] = str(page.resolve_business_path(values["master_workbook"]))
+    if action == "login":
+        values = {}
+    return tool_id, values
 
 
 class RemoteTaskRegistry(TaskRegistry):
@@ -121,45 +162,12 @@ class RemoteTaskRegistry(TaskRegistry):
     def prepare_page_worker(self, page, status, *, command=None, process=False, action="run"):
         # tool_id 由页面类声明，字段清单以 page_contracts.PageBinding 为唯一来源；
         # 这里再抄一份字段表就会在新增开关时静默漏传（服务模式收不到该参数）。
-        tool_id = getattr(page, "tool_id", None)
-        if tool_id not in PAGE_BINDINGS:
-            raise ValueError(f"该页面尚未注册业务服务：{tool_id}")
-        get = lambda key: getattr(page, key).get()
-        # Read every Tk variable here, before the worker thread is started.
-        values = {}
-        for key in PAGE_BINDINGS[tool_id].fields:
-            variable = getattr(page, key, None)
-            if variable is None:
-                continue
-            values[key] = get(key)
-        if tool_id in {"section-analysis", "trade-analysis"}:
-            values["files"] = [str(p) for p in page.files]
-        if tool_id in {"group-upload", "private-batch-upload"}:
-            values["files"] = [str(p) for p in page.selected_paths]
-        if tool_id == "spot-price":
-            for key, label in (("guihu", "归湖"), ("tuolian", "鮀莲"), ("haifeng", "海风")):
-                values[key + "_workbook"] = page.station_workbooks[label].get()
-                values[key + "_selected"] = page.selected_stations[label].get()
-        if tool_id == "power-benefit":
-            for index, key in enumerate(("guihu", "tuolian", "haifeng")):
-                values[key + "_workbook"] = page.workbooks[index].get()
-                values[key + "_selected"] = page.selected[index].get()
-        # 显式 action 优先；仅在调用方没写时才按命令行与文案回推，避免误判成 run。
-        if action == "run" and command and "--login" in command:
-            action = "login"
-        elif action == "run" and tool_id == "summary-upload" and "预览" in status:
-            action = "preview"
-        if tool_id == "guangdong-price" and action in {"update", "predict"}:
-            if action == "predict":
-                values["master_workbook"] = page.prediction_input.get()
-                values["prediction_output_dir"] = str(page.resolve_business_path(values["prediction_output_dir"]))
-            values["master_workbook"] = str(page.resolve_business_path(values["master_workbook"]))
-        if action == "login":
-            values = {}
-
+        tool_id, values = page_request(page, action)
 
         def worker(token):
             result = self.execute_remote(tool_id, action, values, token, page.append_log)
+            if action in {"run", "preview"} and tool_id in STRUCTURED_TOOLS:
+                return TaskOutput.from_result(result)
             if process:
                 return 0
             if tool_id == "trade-analysis":
@@ -169,8 +177,6 @@ class RemoteTaskRegistry(TaskRegistry):
             if tool_id == "summary-upload":
                 page._remote_missing = tuple(result.get("missing", []))
                 return Path(result["outputs"][0]) if result.get("outputs") else None
-            if tool_id == "report":
-                return int(values["fetch_data"]) + int(values["generate_word"])
             return result
         worker._remote_business = True
         return worker

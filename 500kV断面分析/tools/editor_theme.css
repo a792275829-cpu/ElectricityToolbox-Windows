@@ -1,0 +1,108 @@
+/* Shared controls and status colors for the 500/220kV editors. */
+:root {
+  color-scheme: light;
+  accent-color: var(--focus);
+  font: 14px/1.5 "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --bg: #fffcf7;
+  --hover: #f0e8dd;
+  --control-line: #b5a799;
+  --input-line: #9a8b7d;
+  --radius-control: 6px;
+  --font-size-title: 1.375rem;
+  --disabled-bg: #f1ece4;
+  --disabled-ink: #746a60;
+  --panel: #f0ebe2;
+  --line: #dcd2c6;
+  --ink: #2d2823;
+  --muted: #665c52;
+  --focus: #955438;
+  --terracotta: #d77757;
+  --decision-line: #b1b9f9;
+  --selected: #f1e0d4;
+  --pressed: #e9d9cb;
+  --warning: #805522;
+  --success: #43634b;
+  --success-bg: #edf1e8;
+  --error: #923e33;
+  --error-bg: #f6e9e3;
+}
+:where(button, input, select, textarea, summary, dialog) { font: inherit; }
+html body :is(button, input, select, textarea):disabled {
+  background: var(--disabled-bg);
+  color: var(--disabled-ink);
+  border-color: var(--line);
+  cursor: default;
+}
+:where(button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+#viewer:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
+#pointPreview {
+  position: absolute;
+  z-index: 1;
+  width: 20px;
+  height: 20px;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--focus);
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--bg);
+  pointer-events: none;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+#editorConfirm {
+  width: min(450px, calc(100vw - 32px));
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-block-start: 2px solid var(--decision-line);
+  border-radius: 4px;
+  color: var(--ink);
+  background: var(--bg);
+}
+#editorConfirm::backdrop { background: rgb(45 40 35 / 25%); }
+#editorConfirm h2 { margin: 0; font-size: 18px; }
+#editorConfirm p { margin: 10px 0 0; overflow-wrap: anywhere; }
+#editorConfirm .dialogActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+#editorConfirm button {
+  min-block-size: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  color: var(--ink);
+  background: var(--bg);
+  cursor: pointer;
+}
+#editorConfirm button:hover { background: var(--hover); }
+#editorConfirm .primary { border-color: var(--terracotta); background: var(--selected); }
+#editorConfirm .primary:hover { background: var(--pressed); }
+@media (forced-colors: active) {
+  :root {
+    --bg: Canvas;
+    --panel: Canvas;
+    --line: ButtonText;
+    --control-line: ButtonText;
+    --input-line: ButtonText;
+    --disabled-bg: ButtonFace;
+    --disabled-ink: GrayText;
+    --hover: ButtonFace;
+    --ink: CanvasText;
+    --muted: CanvasText;
+    --focus: Highlight;
+    --terracotta: ButtonText;
+    --decision-line: Highlight;
+    --selected: Canvas;
+    --pressed: ButtonFace;
+    --warning: CanvasText;
+    --success: CanvasText;
+    --success-bg: Canvas;
+    --error: CanvasText;
+    --error-bg: Canvas;
+  }
+  #editorConfirm .primary { border-color: ButtonText; }
+}

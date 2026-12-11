@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 TOOL_DIR = Path(__file__).resolve().parents[1]
 ROOT = TOOL_DIR.parent
@@ -14,6 +17,9 @@ for entry in (str(ROOT), str(TOOL_DIR)):
 from gd_power_report.workday_calendar import (  # noqa: E402
     format_date_status, is_workday,
 )
+from toolbox_calendar import load_calendars
+
+TOOLBOX_TEST_TAGS = ()
 
 
 class WorkdayTests(unittest.TestCase):
@@ -39,9 +45,32 @@ class WorkdayTests(unittest.TestCase):
         self.assertFalse(is_workday(date(2026, 10, 17)))
 
     def test_unconfigured_year_falls_back_to_weekday(self):
-        self.assertTrue(is_workday(date(2027, 3, 1)))
-        self.assertFalse(is_workday(date(2027, 3, 6)))
-        self.assertEqual(format_date_status(date(2027, 3, 1)).split("，")[-1], "日历待更新")
+        self.assertTrue(is_workday(date(2028, 3, 1)))
+        self.assertFalse(is_workday(date(2028, 3, 5)))
+        self.assertEqual(format_date_status(date(2028, 3, 1)).split("，")[-1], "日历待更新")
+
+    def test_2027_holidays_and_adjusted_sunday(self):
+        self.assertEqual(format_date_status(date(2027, 1, 1)), "1月1日，周五，节假日")
+        self.assertFalse(is_workday(date(2027, 2, 5)))
+        self.assertTrue(is_workday(date(2027, 1, 31)))
+        self.assertEqual(format_date_status(date(2027, 2, 14)), "2月14日，周日，调休工作日（补班）")
+
+    def test_year_override_and_invalid_year_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = home / ".toolbox" / "calendar" / "holidays.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({
+                "2027": {"holidays": [[8, "2027-01-01", "2027-01-01"]], "adjusted_workdays": []},
+                "2028": {"holidays": [[1, "2028-01-01", "2028-01-03"]], "adjusted_workdays": ["2028-01-08"]},
+            }), encoding="utf-8")
+            with patch("toolbox_calendar.Path.home", return_value=home), self.assertLogs("toolbox_calendar", "WARNING"):
+                self.assertFalse(is_workday(date(2027, 1, 1)))
+                self.assertFalse(is_workday(date(2028, 1, 3)))
+                self.assertTrue(is_workday(date(2028, 1, 8)))
+            path.write_text("[", encoding="utf-8")
+            with self.assertLogs("toolbox_calendar", "WARNING"):
+                self.assertNotIn(2028, load_calendars(path))
 
 
 class DateStatusTextTests(unittest.TestCase):

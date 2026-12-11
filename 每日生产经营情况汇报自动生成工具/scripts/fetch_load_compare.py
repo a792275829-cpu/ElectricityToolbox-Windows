@@ -25,6 +25,7 @@ from export_online_energy import (
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+from toolbox_storage import save_office_atomic
 SUBJECT_MAP_PATH = SCRIPT_DIR / "load_compare_subject_map.json"
 DEFAULT_SUBJECT_MAP = {
     "统调负荷": "1",
@@ -360,12 +361,12 @@ def save_output(payload: dict[str, Any], output_dir: Path) -> Path:
     raw_ws.column_dimensions["A"].width = 120
 
     try:
-        wb.save(path)
+        save_office_atomic(wb, path)
     except PermissionError:
         path = output_dir / (
             f"负荷信息对比_{subject_label}_{selected_start}_{selected_end}_vs_{compare_start}_{compare_end}_{datetime.now().strftime('%H%M%S')}.xlsx"
         )
-        wb.save(path)
+        save_office_atomic(wb, path)
     return path
 
 

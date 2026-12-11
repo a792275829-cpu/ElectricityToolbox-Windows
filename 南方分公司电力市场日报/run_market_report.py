@@ -12,6 +12,7 @@ WORKSPACE = Path(__file__).resolve().parent.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from toolbox_dates import parse_date_input
+from toolbox_task_output import record_task_output
 
 from gd_power_report.company_clearing_xlsx import (
     infer_day_ahead_comparison_date,
@@ -59,6 +60,7 @@ def main() -> int:
         realtime_maintenance_capacity=args.realtime_maintenance,
         manual_market=args.manual_market,
     )
+    record_task_output(artifacts={"preview": result.preview_pdf_path, "print": result.print_pdf_path})
     print(f"手机预览版：{result.preview_pdf_path}")
     print(f"打印版：{result.print_pdf_path}")
     return 0

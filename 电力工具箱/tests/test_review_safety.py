@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class FormulaSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.module = load_module("review_safe_wps", ROOT / "wps自动/wps_excel_to_kdocs_gui.py")
+        cls.module = load_module("review_safe_wps", ROOT / "wps自动/wps_operations.py")
 
     def mapping(self, source, start="A1", end="A1"):
         return self.module.MappingRow("https://example.invalid/target", str(source),

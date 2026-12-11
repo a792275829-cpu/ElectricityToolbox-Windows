@@ -1,5 +1,5 @@
 {
-  "overwrite": false,
+  "overwrite": true,
   "recent_urls": [],
   "browser_mode": "managed_cdp",
   "cdp_url": "http://127.0.0.1:9222",

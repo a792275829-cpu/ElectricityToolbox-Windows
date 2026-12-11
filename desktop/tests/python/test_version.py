@@ -1,6 +1,7 @@
 """Version changes must carry release notes and retain previous history."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -45,6 +46,32 @@ class VersionTests(unittest.TestCase):
         self.assertIn("验证安装包摘要", notes)
         self.assertNotIn("保留原版本说明", notes)
         self.assertIn('version = "0.1.4"', (self.root / "desktop/src-tauri/Cargo.lock").read_text())
+
+    def test_set_preserves_changelog_line_endings(self):
+        changelog = self.root / "CHANGELOG.md"
+        for newline in (b"\n", b"\r\n"):
+            with self.subTest(newline=newline):
+                changelog.write_bytes(self.history.encode("utf-8").replace(b"\n", newline))
+                path, content = version.update_changelog("0.1.4", ["具体变更"], "2026-10-19")
+                # Reset the version files so each case exercises the full write path.
+                for name in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json", "desktop/package-lock.json"):
+                    file = self.root / name
+                    data = json.loads(file.read_text())
+                    data["version"] = "0.1.3"
+                    if "packages" in data:
+                        data["packages"][""]["version"] = "0.1.3"
+                    file.write_text(json.dumps(data))
+                package = self.root / "desktop/package.json"
+                package.write_bytes(b'{\r\n  "version": "0.1.3"\r\n}\r\n')
+                cargo = self.root / "desktop/src-tauri/Cargo.toml"
+                cargo.write_bytes(b'version = "0.1.3"\r\n')
+                version.set_version("0.1.4", ["具体变更"], "2026-10-19")
+                self.assertEqual(path.read_bytes(), content.encode("utf-8").replace(b"\n", newline))
+                if os.linesep == "\r\n":
+                    for file in (package, cargo):
+                        data = file.read_bytes()
+                        self.assertIn(b"\r\n", data)
+                        self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
 
     def test_missing_notes_or_invalid_date_do_not_change_versions(self):
         for notes, date in [([], None), ([" "], None), (["变更\n## 注入标题"], None), (["具体变更"], "2026-02-30")]:

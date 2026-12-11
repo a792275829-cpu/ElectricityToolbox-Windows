@@ -83,6 +83,13 @@ def fetch_asset(release,name,folder):
         raise UpdateError('历史 Windows 附件摘要不匹配')
     return path
 
+def install_into(installer: Path, root: Path) -> None:
+    command = subprocess.list2cmdline([str(installer.resolve()), '/S', '/UPDATE', '/NS'])
+    subprocess.run(command + ' /D=' + str(root), check=True, timeout=900,
+                   creationflags=subprocess.CREATE_NO_WINDOW)
+    inventory(root)
+
+
 @contextmanager
 def installed(installer):
     """Unpack genuine NSIS in isolation, restoring the user's exact registry values."""
@@ -102,9 +109,7 @@ def installed(installer):
     try:
         with tempfile.TemporaryDirectory(prefix='ElectricityToolboxBaseline-') as folder:
             root=Path(folder)/'installation'
-            command=subprocess.list2cmdline([str(Path(installer).resolve()),'/S','/UPDATE','/NS'])+' /D='+str(root)
-            subprocess.run(command,check=True,timeout=900,creationflags=subprocess.CREATE_NO_WINDOW)
-            inventory(root)
+            install_into(Path(installer), root)
             yield root
     finally:
         for view,keypath,exists,values in saved:

@@ -15,11 +15,21 @@ VIEW_HTML = """
     <main class="curve-main">
       <div class="curve-controls">
         <label class="curve-popup-toggle"><input id="curvePopupEnabled" type="checkbox" checked> 显示弹框</label>
+        <button type="button" id="curveShowAll">显示全部曲线</button>
         <button type="button" id="curveExport">导出当前曲线</button></div>
       <div class="curve-content">
+      <div class="curve-time-control">
+        <label for="curveTime">查看时点</label>
+        <input type="range" id="curveTime" min="0" max="0" step="1" value="0" aria-controls="curveCurrentPrices">
+        <output id="curveTimeValue" for="curveTime"></output>
+      </div>
+      <section class="curve-current-prices" id="curveCurrentPrices" aria-labelledby="curveCurrentHeading" hidden>
+        <h2 id="curveCurrentHeading">当前时点电价（元/MWh）</h2>
+        <dl id="curveCurrentList" tabindex="0" aria-labelledby="curveCurrentHeading"></dl>
+      </section>
       <div id="curveLegend" class="curve-legend" aria-label="点击图例显示或隐藏曲线"></div>
       <p id="curveEmpty" role="status" hidden></p>
-      <svg id="regionPriceChart" role="img" aria-label="所选节点分时电价曲线"></svg>
+      <svg id="regionPriceChart" role="group" aria-label="所选节点分时电价曲线" aria-describedby="curveCurrentHeading"></svg>
       <section class="curve-rankings" aria-label="节点日均价排序">
         <div class="curve-rank-heading"><h2 id="curveRankTitle">节点日均价前10（元/MWh）</h2><button type="button" id="curveRankReverse" aria-pressed="false">切换倒序</button></div>
         <div class="curve-rank-scroll"><ol id="curveRankList" aria-label="两排展示，第一排1至5名，第二排6至10名，每排从左到右排列"></ol></div>

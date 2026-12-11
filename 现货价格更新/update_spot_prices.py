@@ -29,6 +29,8 @@ from toolbox_auth_loader import load_login_module
 from toolbox_dates import parse_date_input
 from toolbox_credentials import apply_credentials
 from toolbox_excel_read import read_cell_snapshots
+from toolbox_file_dialogs import FileDialogState
+from toolbox_workbook_defaults import annual_workbook
 import toolbox_native_workbook as native_workbook
 from toolbox_native_domain import with_native_session
 from toolbox_cancellation import TaskCancelled, checkpoint
@@ -47,10 +49,6 @@ AUTH_LOCK_PATH = Path(str(AUTH_STATE_PATH) + ".lock")
 CONFIG_PATH = data_path(SCRIPT_DIR / "config.json")
 FALLBACK_CONFIG_PATH = data_path(WORKSPACE_DIR / "上网电量抓取" / "config.json")
 
-DEFAULT_WORKBOOK_DIR = Path.home() / "Desktop" / "日常工作"
-DEFAULT_GUIHU_WORKBOOK = DEFAULT_WORKBOOK_DIR / "2026年现货价格分析（2026.8.14更新）-归湖.xlsx"
-DEFAULT_TUOLIAN_WORKBOOK = DEFAULT_WORKBOOK_DIR / "2026年现货价格分析（2026.8.14更新）-鮀莲.xlsx"
-DEFAULT_HAIFENG_WORKBOOK = DEFAULT_WORKBOOK_DIR / "2026年现货价格分析-海风.xlsx"
 STATION_KEYS = ("归湖", "鮀莲", "海风")
 DAY_AHEAD_SHEET = "日前价格"
 REAL_TIME_SHEET = "实时价格"
@@ -153,28 +151,30 @@ def date_range(start_date: date, end_date: date) -> tuple[date, ...]:
 
 
 def default_targets(
-    guihu_workbook: Path = DEFAULT_GUIHU_WORKBOOK,
-    tuolian_workbook: Path = DEFAULT_TUOLIAN_WORKBOOK,
-    haifeng_workbook: Path = DEFAULT_HAIFENG_WORKBOOK,
+    guihu_workbook: Path | None = None,
+    tuolian_workbook: Path | None = None,
+    haifeng_workbook: Path | None = None,
     *,
     selected_stations: Iterable[str] | None = None,
 ) -> tuple[TargetSpec, ...]:
+    settings = FileDialogState(data_path(WORKSPACE_DIR / "电力工具箱" / "file_dialog_settings.json"))
+    today = date.today()
     targets = (
         TargetSpec(
             key="归湖",
-            workbook=Path(guihu_workbook).expanduser(),
+            workbook=Path(guihu_workbook or annual_workbook("spot_price_guihu", today=today, settings=settings)).expanduser(),
             tenant_keywords=("潮州潮安",),
             unit_keywords=("华归", "归湖"),
         ),
         TargetSpec(
             key="鮀莲",
-            workbook=Path(tuolian_workbook).expanduser(),
+            workbook=Path(tuolian_workbook or annual_workbook("spot_price_tuolian", today=today, settings=settings)).expanduser(),
             tenant_keywords=("汕头金平",),
             unit_keywords=("鮀莲",),
         ),
         TargetSpec(
             key="海风",
-            workbook=Path(haifeng_workbook).expanduser(),
+            workbook=Path(haifeng_workbook or annual_workbook("spot_price_haifeng", today=today, settings=settings)).expanduser(),
             tenant_keywords=("华能广东汕头海上风电有限责任公司",),
             unit_keywords=("广澳海风",),
         ),
@@ -1115,9 +1115,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="抓取所选场站的日前/实时出清电价并更新分析工作簿")
     parser.add_argument("--start-date", default=yesterday.isoformat(), help="开始日期 YYYY-MM-DD")
     parser.add_argument("--end-date", help="结束日期 YYYY-MM-DD，默认等于开始日期")
-    parser.add_argument("--guihu-workbook", type=Path, default=DEFAULT_GUIHU_WORKBOOK)
-    parser.add_argument("--tuolian-workbook", type=Path, default=DEFAULT_TUOLIAN_WORKBOOK)
-    parser.add_argument("--haifeng-workbook", type=Path, default=DEFAULT_HAIFENG_WORKBOOK)
+    parser.add_argument("--guihu-workbook", type=Path)
+    parser.add_argument("--tuolian-workbook", type=Path)
+    parser.add_argument("--haifeng-workbook", type=Path)
     parser.add_argument(
         "--stations", nargs="+", choices=STATION_KEYS,
         help="选择更新场站，可选一个或多个，默认全部：归湖 鮀莲 海风",

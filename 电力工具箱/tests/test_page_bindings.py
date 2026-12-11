@@ -138,16 +138,67 @@ class RemotePayloadTests(unittest.TestCase):
         from toolbox.pages import MarketTableUpdatePage
 
         page = MarketTableUpdatePage(self.root, self.paths, self.registry)
+        page.start_date.set("2026-11-18")
+        page.end_date.set("2026-11-20")
         page.overwrite.set(False)
         page.create_backup.set(True)
-        captured = self.submit(page, action="update")
+        captured = self.submit(page, action="run")
         self.assertEqual("market-table", captured["tool_id"])
-        self.assertEqual("update", captured["action"])
+        self.assertEqual("run", captured["action"])
+        self.assertEqual("2026-11-18", captured["values"]["start_date"])
+        self.assertEqual("2026-11-20", captured["values"]["end_date"])
         self.assertIs(False, captured["values"]["overwrite"])
         self.assertIs(True, captured["values"]["create_backup"])
 
+    def test_market_table_preview_action_routes_to_the_dry_run(self):
+        from toolbox.pages import MarketTableUpdatePage
+        from toolbox.workflows import plan, validate
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "市场表.xlsx"
+            path.touch()
+            page = MarketTableUpdatePage(self.root, self.paths, self.registry)
+            try:
+                page.workbook.set(str(path))
+                captured = self.submit(page, action="preview")
+                self.assertEqual(captured["action"], "preview")
+                values = validate(self.paths, "market-table", "preview", captured["values"])
+                [(command, _)] = plan(self.paths, "market-table", "preview", values)
+                self.assertIn("--dry-run", command)
+            finally:
+                page.destroy()
+
+    def test_market_table_legacy_single_day_builds_same_command_as_page(self):
+        from datetime import date
+        from toolbox.pages import MarketTableUpdatePage
+        from toolbox.workflows import plan, validate
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "市场表.xlsx"
+            path.touch()
+            page = MarketTableUpdatePage(self.root, self.paths, self.registry)
+            try:
+                page.workbook.set(str(path))
+                page.start_date.set("2026-11-18")
+                page.end_date.set("2026-11-18")
+                page.overwrite.set(False)
+                page.create_backup.set(True)
+                captured = self.submit(page, action="run")["values"]
+                legacy = {k: v for k, v in captured.items() if k not in ("start_date", "end_date")}
+                legacy["run_date"] = "2026-11-18"
+                for request in (captured, legacy):
+                    values = validate(self.paths, "market-table", "run", request)
+                    ((command, _),) = plan(self.paths, "market-table", "run", values)
+                    day = date(2026, 11, 18)
+                    self.assertEqual(command, page.build_update_command(day, path.resolve(), end_date=day))
+                with self.assertRaisesRegex(ValueError, "单日参数不能"):
+                    validate(self.paths, "market-table", "run", dict(captured, run_date="2026-11-18"))
+            finally:
+                page.destroy()
+
     def test_guangdong_predict_sends_forecast_days(self) -> None:
         from toolbox.pages import GuangdongPricePage
+        from toolbox.workflows import plan, validate
 
         with tempfile.TemporaryDirectory() as folder:
             master = Path(folder) / "总表.xlsx"
@@ -155,20 +206,34 @@ class RemotePayloadTests(unittest.TestCase):
             page = GuangdongPricePage(self.root, self.paths, self.registry)
             page.master_workbook.set(str(master))
             page.prediction_output_dir.set(folder)
-            page.forecast_days.set(9)
-            page.training_months.set(1)
-            captured = self.submit(page, action="predict", process=True)
-        self.assertEqual("guangdong-price", captured["tool_id"])
-        self.assertEqual("predict", captured["action"])
-        self.assertEqual(9, captured["values"]["forecast_days"])
-        self.assertEqual(1, captured["values"]["training_months"])
+            for days, months in ((1, 0), (9, 1), (15, 24)):
+                with self.subTest(days=days, months=months):
+                    page.forecast_days.set(str(days))
+                    page.training_months.set(str(months))
+                    captured = self.submit(page, action="predict", process=True)
+                    tool_id, action = captured["tool_id"], captured["action"]
+                    self.assertEqual(("guangdong-price", "predict"), (tool_id, action))
+                    self.assertEqual(days, captured["values"]["forecast_days"])
+                    self.assertEqual(months, captured["values"]["training_months"])
+                    values = validate(self.paths, tool_id, action, captured["values"])
+                    ((command, _),) = plan(self.paths, tool_id, action, values)
+                    self.assertEqual(str(days), command[command.index("--forecast-days") + 1])
+                    self.assertEqual(str(months), command[command.index("--training-months") + 1])
 
-    def test_login_command_is_not_treated_as_a_business_run(self) -> None:
+            page.forecast_days.set("")
+            with self.assertRaisesRegex(ValueError, "预测天数须为整数"):
+                self.submit(page, action="predict", process=True)
+            page.forecast_days.set("9")
+            page.training_months.set("1.5")
+            with self.assertRaisesRegex(ValueError, "滚动训练月数须为整数"):
+                self.submit(page, action="predict", process=True)
+
+    def test_login_uses_explicit_action_independent_of_command_and_copy(self) -> None:
         from toolbox.pages import OnlineEnergyPage
 
         page = OnlineEnergyPage(self.root, self.paths, self.registry)
         captured = self.submit(
-            page, command=["python", "tool.py", "--login"], process=True, status="正在打开登录窗口..."
+            page, action="login", command=["python", "tool.py"], process=True, status="正在执行..."
         )
         self.assertEqual("login", captured["action"])
         self.assertEqual({}, captured["values"])

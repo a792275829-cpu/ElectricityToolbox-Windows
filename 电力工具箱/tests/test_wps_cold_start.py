@@ -12,9 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class WpsColdStartTests(unittest.TestCase):
     def test_cell_addresses_preserve_existing_coordinate_rules(self):
-        from toolbox.runtime import load_module
+        from wps自动 import wps_operations as module
         from openpyxl.utils.cell import coordinate_from_string, column_index_from_string, get_column_letter
-        module = load_module('wps_coordinate_compatibility_test', ROOT / 'wps自动/wps_excel_to_kdocs_gui.py')
         for address in ('a1', '$b$002', ' z99 ', 'AA10', 'AZ7', 'ZZ15', 'AAA1', 'XFD1048576', 'ZZZ9999999'):
             column, row = coordinate_from_string(address.strip().upper())
             with self.subTest(address=address):
@@ -60,11 +59,11 @@ class WpsColdStartTests(unittest.TestCase):
                 assert len(frame.configs) == 3, 'Default document configurations missing'
                 assert sum(len(c.regions) for c in frame.configs) == 39
                 assert len(frame.tree.get_children()) == 3
-                module = sys.modules['toolbox_wps_writer_gui']
+                from wps自动 import wps_operations as module
                 for config in ({}, {'mappings': [{'kdocs_url': 'https://example.invalid/target',
                         'local_file': '', 'source_sheet': 'source', 'source_range': '$a$1:$b$2',
                         'target_sheet': 'target', 'target_start': '$c$3'}]}):
-                    module.CONFIG_PATH.write_text(json.dumps(config), encoding='utf-8')
+                    module.save_config(config)
                     frame.load_initial_config()
                     expected = int(bool(config))
                     assert len(frame.configs) == expected

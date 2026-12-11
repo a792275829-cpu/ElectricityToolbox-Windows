@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from toolbox_platform import windows_powershell_executable
 
@@ -14,6 +15,35 @@ ROOT = Path(__file__).resolve().parents[3]
 
 @unittest.skipUnless(os.name == "nt", "Windows initialization")
 class WindowsSetupTests(unittest.TestCase):
+    def test_payload_finds_uv_in_interpreter_directory_then_scripts_then_path(self):
+        import importlib.util
+
+        source = ROOT / "packaging/windows/prepare_payload.py"
+        spec = importlib.util.spec_from_file_location("windows_payload_uv_test", source)
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(ROOT / "packaging/tauri"))
+            sys.path.remove(str(ROOT / "tools"))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            direct = root / "uv.exe"
+            scripts = root / "Scripts" / "uv.exe"
+            scripts.parent.mkdir()
+            scripts.touch()
+            fallback = root / "bin" / "uv.exe"
+            with patch.object(module.sys, "executable", str(root / "python.exe")), \
+                    patch.object(module.shutil, "which", return_value=str(fallback)) as which:
+                direct.touch()
+                self.assertEqual(module.find_uv(), direct)
+                direct.unlink()
+                self.assertEqual(module.find_uv(), scripts)
+                which.assert_not_called()
+                scripts.unlink()
+                self.assertEqual(module.find_uv(), fallback)
+                which.assert_called_once_with("uv")
+
     def check_version(self, expected):
         with tempfile.TemporaryDirectory(prefix="初始化 版本 ") as directory:
             script = Path(directory) / "check.ps1"

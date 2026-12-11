@@ -35,6 +35,7 @@ class Generate500kVBlockageMapTest(unittest.TestCase):
             build_map_html(topology, raw, cleaned, result.output_path, html)
             reference = html.read_bytes()
             result.output_path.unlink()
+            cleaned.unlink()
             with patch.object(analysis, "write_analysis_workbook", side_effect=AssertionError("intermediate export")), patch.object(
                 analysis, "read_price_workbook", wraps=analysis.read_price_workbook
             ) as read:
@@ -44,6 +45,7 @@ class Generate500kVBlockageMapTest(unittest.TestCase):
             self.assertEqual(optimized.flagged_edges, result.flagged_edges)
             self.assertEqual(optimized.flagged_intervals, result.flagged_intervals)
             self.assertFalse(result.output_path.exists())
+            self.assertFalse(cleaned.exists())
 
     def test_generate_blockage_map_runs_full_pipeline_from_raw_prices(self):
         with TemporaryDirectory() as tmp:
@@ -73,9 +75,8 @@ class Generate500kVBlockageMapTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            wb = Workbook()
-            ws = wb.active
-            ws.title = "实时节点电价查询"
+            wb = Workbook(write_only=True)
+            ws = wb.create_sheet("实时节点电价查询")
             ws.append(["节点名称", "数据项", "00:00", "00:15", "00:30", "00:45", "01:00", "01:15", "01:30", "01:45", "02:00"])
             ws.append(["其他凤城站500kV", "电价(元/MWh)", 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300])
             ws.append(["其他水乡站500kV", "电价(元/MWh)", 500, -100, -200, -300, -400, -500, -600, -700, -800])
@@ -99,6 +100,18 @@ class Generate500kVBlockageMapTest(unittest.TestCase):
             self.assertIn("广东省电网 500kV 节点断面地图", html)
             self.assertIn('"edge": "凤城-水乡"', html)
             self.assertIn('"is_section": true', html)
+            exported = generate_blockage_map(topology, raw_prices, output_dir, threshold=500, keep_processed=True)
+            from openpyxl import load_workbook
+            cleaned = load_workbook(exported.cleaned_path, read_only=True, data_only=True)
+            try:
+                values = list(cleaned.active.values)
+                self.assertEqual(values[0][:3], ("节点名称", "数据项", "00:00"))
+                self.assertEqual(values[1][2:4], (500, 600))
+                self.assertEqual(len(values), 3)
+            finally:
+                cleaned.close()
+            with self.assertRaisesRegex(FileExistsError, "清洗工作簿已存在"):
+                generate_blockage_map(topology, raw_prices, output_dir, keep_processed=True)
 
     def test_generate_blockage_map_preserves_existing_legacy_outputs(self):
         with TemporaryDirectory() as tmp:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import base64
+import logging
 import re
 from math import ceil
 from dataclasses import dataclass
@@ -24,6 +25,11 @@ from toolbox_native_compute import unmix as native_unmix, with_native_session
 from toolbox_native_domain import invoke as _invoke_native_domain
 
 _pdf_inputs = ContextVar("pdf_inputs", default=None)
+_logger = logging.getLogger(__name__)
+
+
+def _log_fallback(stage: str, page: int | None, error: Exception) -> None:
+    _logger.warning("PDF解析回退 stage=%s page=%s error=%s", stage, page, type(error).__name__)
 
 
 @contextmanager
@@ -192,10 +198,15 @@ def extract_report_date(pdf_path: Path) -> str:
     if year_match and md_match:
         return f"{year_match.group(1)}{md_match.group(1)}{md_match.group(2)}"
 
+    page_number = None
     try:
         with _open_pdf(pdf_path) as pdf:
-            text = "\n".join(page.extract_text() or "" for page in pdf.pages[:3])
-    except Exception:
+            texts = []
+            for page_number, page in enumerate(pdf.pages[:3], start=1):
+                texts.append(page.extract_text() or "")
+            text = "\n".join(texts)
+    except Exception as error:
+        _log_fallback("报告日期", page_number, error)
         text = ""
     match = re.search(
         r"(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})",
@@ -209,9 +220,11 @@ def extract_report_date(pdf_path: Path) -> str:
 def extract_declaration_info(pdf_path: Path) -> DeclarationInfo:
     zero_or_below: DeclarationRow | None = None
     above_600: DeclarationRow | None = None
+    page_number = None
+    stage = "申报信息表格"
     try:
         with _open_pdf(pdf_path) as pdf:
-            for page in pdf.pages[: min(3, len(pdf.pages))]:
+            for page_number, page in enumerate(pdf.pages[:3], start=1):
                 parsed = _read_declaration_tables(page.extract_tables() or [])
                 zero_or_below = parsed.zero_or_below or zero_or_below
                 above_600 = parsed.above_600 or above_600
@@ -222,7 +235,8 @@ def extract_declaration_info(pdf_path: Path) -> DeclarationInfo:
             # the same header mapping and native numeric extraction.
             from .image_labels import extract_image_label_tables
 
-            for page in pdf.pages[: min(3, len(pdf.pages))]:
+            stage = "申报信息图片"
+            for page_number, page in enumerate(pdf.pages[:3], start=1):
                 try:
                     tables = extract_image_label_tables(page)
                 except RuntimeError as exc:
@@ -234,8 +248,8 @@ def extract_declaration_info(pdf_path: Path) -> DeclarationInfo:
                     return DeclarationInfo(zero_or_below, above_600, source="image-labels")
     except (ParseError, _NativeBackendError):
         raise
-    except Exception:
-        pass
+    except Exception as error:
+        _log_fallback(stage, page_number, error)
     return DeclarationInfo(zero_or_below, above_600)
 
 
@@ -270,13 +284,14 @@ def extract_baseline_capacity(pdf_path: Path, declaration: DeclarationInfo | Non
     declaration = declaration if declaration is not None else extract_declaration_info(pdf_path)
     if declaration.zero_or_below:
         return declaration.zero_or_below.total
+    page_number = None
     try:
         with _open_pdf(pdf_path) as pdf:
-            texts = [
-                page.extract_text(x_tolerance=1, y_tolerance=3) or ""
-                for page in pdf.pages[: min(3, len(pdf.pages))]
-            ]
-    except Exception:
+            texts = []
+            for page_number, page in enumerate(pdf.pages[:3], start=1):
+                texts.append(page.extract_text(x_tolerance=1, y_tolerance=3) or "")
+    except Exception as error:
+        _log_fallback("基准容量", page_number, error)
         return None
     joined = "\n".join(texts)
     native = _native_domain("pdf_chart", "baseline_text", {"text": joined})
@@ -364,11 +379,12 @@ def extract_quote_chart_image(pdf_path: Path) -> tuple[Image.Image, str]:
                         continue
                     try:
                         chart = Image.open(io.BytesIO(stream.get_data())).convert("RGB")
-                    except Exception:
+                    except Exception as error:
+                        _log_fallback("图表内嵌图片解码", 3, error)
                         continue
                     candidates.append((chart, "embedded-image"))
-    except Exception:
-        pass
+    except Exception as error:
+        _log_fallback("图表内嵌图片提取", 3, error)
 
     scored = sorted(
         ((_score_quote_chart_candidate(image), image, source) for image, source in candidates),
@@ -383,8 +399,8 @@ def extract_quote_chart_image(pdf_path: Path) -> tuple[Image.Image, str]:
     # Render the expensive fallback only when it can affect the selection.
     try:
         crop = render_quote_chart_crop(pdf_path)
-    except Exception:
-        pass
+    except Exception as error:
+        _log_fallback("图表页面渲染", 3, error)
     else:
         scored.append((_score_quote_chart_candidate(crop), crop, "rendered-page-crop"))
     if not scored:

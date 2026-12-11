@@ -48,6 +48,23 @@ class PowerBenefitTests(unittest.TestCase):
         w.close()
         return path
 
+    def test_preview_collects_changes_without_touching_workbook(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.make_template(folder)
+            original = path.read_bytes()
+            day = date(2026, 10, 1)
+            with (
+                patch.object(self.module, "collect_data", return_value={"归湖": {day: {"C": (1.0,) * 24}}}) as collect,
+                patch.object(self.module, "make_writable") as writable,
+                patch.object(self.module, "log") as log,
+            ):
+                self.assertEqual(self.module.run_update((path,), start_date=day, end_date=day, dry_run=True), ())
+                collect.assert_called_once()
+                writable.assert_not_called()
+                self.assertTrue(any("预计写入 24 格" in call.args[0] for call in log.call_args_list))
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_filename_and_exact_company_mapping(self):
         m = self.module
         self.assertEqual(m.station_from_filename(Path("功率预测调整收益统计-鮀莲(2)(2).xlsx")), "鮀莲")

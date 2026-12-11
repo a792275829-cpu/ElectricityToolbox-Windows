@@ -25,6 +25,7 @@ from export_online_energy import (
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+from toolbox_storage import save_office_atomic
 PRICE_DATA_TYPES = {
     "日前": "PRE",
     "实时": "RT",
@@ -201,10 +202,10 @@ def save_output(payload: dict[str, Any], output_dir: Path) -> Path:
     raw_ws.column_dimensions["A"].width = 120
 
     try:
-        wb.save(path)
+        save_office_atomic(wb, path)
     except PermissionError:
         path = output_dir / f"价格看板_全省日均价_{suffix}_{datetime.now().strftime('%H%M%S')}.xlsx"
-        wb.save(path)
+        save_office_atomic(wb, path)
     return path
 
 

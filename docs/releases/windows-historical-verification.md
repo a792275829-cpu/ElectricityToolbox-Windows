@@ -102,7 +102,7 @@ Windows 子进程取消测试故意延迟 Job Object 分配，验证“挂起创
 
 另一个启动优化是 Windows 正常运行时不创建隐藏 WebView2，诊断窗口按需创建。原来的页面懒加载、批量日志刷新、任务范围内 Rust 会话和有界缓存继续保留。
 
-复现命令见 [Windows 使用说明](WINDOWS.md)。`benchmark_excel.py` 还支持 `--baseline-binary <旧版原生助手.exe>`，用于在同一机器交替比较修改前后。
+复现命令见 [Windows 使用说明](../../desktop/WINDOWS.md)。`benchmark_excel.py` 还支持 `--baseline-binary <旧版原生助手.exe>`，用于在同一机器交替比较修改前后。
 
 ## 安装包产物
 

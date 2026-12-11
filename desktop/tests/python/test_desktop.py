@@ -83,6 +83,31 @@ class UpdateWorkspaceTests(unittest.TestCase):
         self.assertEqual((self.root / "tool.py").read_text(), "local edit")
         self.assertEqual((self.root / "second.py").read_text(), "v1")
 
+    def test_unchanged_verified_files_skip_content_reads_on_next_build(self):
+        self.release({"same.py": "same", "changed.py": "v1"})
+        workspace.install(self.payload, self.root)
+        self.release({"same.py": "same", "changed.py": "v2"})
+        digest = workspace.hashlib.file_digest
+        with mock.patch.object(workspace.hashlib, "file_digest", wraps=digest) as hashing:
+            workspace.install(self.payload, self.root)
+        names = [Path(call.args[0].name).name for call in hashing.call_args_list]
+        self.assertEqual(names, ["changed.py", "changed.py", "changed.py"])
+
+    def test_changed_signature_rechecks_local_edit_and_restores_missing_file(self):
+        self.release({"edited.py": "good", "missing.py": "keep", "changed.py": "v1"})
+        workspace.install(self.payload, self.root)
+        edited = self.root / "edited.py"
+        before = edited.stat()
+        edited.write_text("edit")
+        workspace.os.utime(edited, ns=(before.st_atime_ns, before.st_mtime_ns))
+        (self.root / "missing.py").unlink()
+        self.release({"edited.py": "good", "missing.py": "keep", "changed.py": "v2"})
+        backups = self.base / "backups"
+        workspace.install(self.payload, self.root, backup_root=backups, recover_local_edits=True)
+        self.assertEqual((next(backups.iterdir()) / "edited.py").read_text(), "edit")
+        self.assertEqual(edited.read_text(), "good")
+        self.assertEqual((self.root / "missing.py").read_text(), "keep")
+
     def test_managed_recovery_backs_up_edits_and_preserves_data(self):
         self.release({"tool.py": "v1", "second.py": "v1"})
         workspace.install(self.payload, self.root)

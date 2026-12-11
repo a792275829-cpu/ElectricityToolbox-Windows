@@ -38,6 +38,7 @@
   <p class="pending-label">数据待更新</p>
   {% if block.pending_message %}<div class="source-notes"><p>{{ block.pending_message }}</p></div>{% endif %}
   {% else %}
+  <div class="appendix-scroll" role="region" aria-label="{{ block.title }}" tabindex="0">
   <table class="appendix-table" data-source-range="{{ block.range }}">
     <colgroup>{% for width in block.column_widths %}<col style="width:{{ width }}px">{% endfor %}</colgroup>
     <thead>
@@ -51,6 +52,7 @@
       {% endfor %}
     </tbody>
   </table>
+  </div>
   {% if block.notes %}<div class="source-notes">{% for note in block.notes %}<p>{{ note }}</p>{% endfor %}</div>{% endif %}
   {% endif %}
 </section>
@@ -70,12 +72,17 @@
     <h1>南方分公司电力市场日报</h1>
     <div class="report-brand">
       {% include "report_logo.html.j2" %}
-      <p>▣ {{ analysis_date_cn }}（{{ analysis_weekday }}）</p>
+      <p><span class="print-date-mark" aria-hidden="true">▣ </span>{{ analysis_date_cn }}（{{ analysis_weekday }}）</p>
     </div>
   </header>
 
+  <nav class="report-contents" aria-label="报告目录">
+    <a href="#day-ahead">日前市场简析</a>
+    <a href="#realtime">实时市场简析</a>
+  </nav>
+
   <section class="market-section">
-    <h2>一、日前市场简析（{{ analysis_date_meta }}）</h2>
+    <h2 id="day-ahead">一、日前市场简析（{{ analysis_date_meta }}）</h2>
     <h3>1. 市场运行情况</h3>
     {{ metric_cards(report.market.day_ahead, 'metric-grid metric-grid--market') }}
 
@@ -93,7 +100,7 @@
   </section>
 
   <section class="market-section realtime-section">
-    <h2>二、实时市场简析（{{ realtime_date_meta }}）</h2>
+    <h2 id="realtime">二、实时市场简析（{{ realtime_date_meta }}）</h2>
     <h3>1. 市场实时情况</h3>
     {{ metric_cards(report.market.realtime, 'metric-grid metric-grid--market') }}
     <h3>2. 分公司实时情况</h3>

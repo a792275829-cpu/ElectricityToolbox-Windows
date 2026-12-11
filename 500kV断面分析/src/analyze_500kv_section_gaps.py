@@ -99,13 +99,15 @@ def analyze_section_gaps(
     threshold: float = 80.0,
     *,
     export_workbook: bool = True,
+    cleaned_workbook=None,
 ) -> AnalysisResult:
     topology_path = Path(topology_path)
     workbook_path = Path(workbook_path)
     output_dir = Path(output_dir)
 
     edges, skipped_duplicates = parse_topology_edges(topology_path)
-    time_headers, price_rows = read_price_workbook(workbook_path)
+    time_headers, price_rows = (read_price_workbook(workbook_path) if cleaned_workbook is None else
+                                read_price_workbook(workbook_path, cleaned_workbook=cleaned_workbook))
     calculated = _native_invoke("sections", "analyze", dict(
         edges=[dict(group=e.group, a=e.a, b=e.b) for e in edges],
         time_headers=time_headers, price_rows=price_rows, threshold=threshold))
@@ -272,8 +274,8 @@ def _parse_topology_edges_reference(topology_path: Path) -> tuple[list[TopologyE
     return edges, skipped_duplicates
 
 
-def read_price_workbook(workbook_path: Path) -> tuple[list[str], list[dict[str, object]]]:
-    workbook = load_workbook(workbook_path, read_only=True, data_only=True)
+def read_price_workbook(workbook_path: Path, *, cleaned_workbook=None) -> tuple[list[str], list[dict[str, object]]]:
+    workbook = cleaned_workbook if cleaned_workbook is not None else load_workbook(workbook_path, read_only=True, data_only=True)
     try:
         for sheet in workbook.worksheets:
             rows = sheet.iter_rows(values_only=True)
@@ -294,7 +296,10 @@ def read_price_workbook(workbook_path: Path) -> tuple[list[str], list[dict[str, 
 
                 prices = {}
                 for index, time_header in zip(column_map["time_columns"], column_map["time_headers"]):
-                    prices[time_header] = _to_float(_cell(row, index))
+                    value = _cell(row, index)
+                    if cleaned_workbook is not None and type(value) in (int, float):
+                        value = format(value, ".16g")
+                    prices[time_header] = _to_float(value)
 
                 price_rows.append(
                     {

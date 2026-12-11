@@ -73,7 +73,7 @@ class MinimumWindowTests(unittest.TestCase):
             time.sleep(0.01)
 
     def test_minimum_size_contract(self):
-        self.assertEqual((MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), (1280, 802))
+        self.assertEqual((MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), (860, 500))
         self.assertGreaterEqual(DEFAULT_WINDOW_WIDTH, MIN_WINDOW_WIDTH)
         self.assertGreaterEqual(DEFAULT_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT)
         # 常量是 96 DPI 逻辑尺寸；实际窗口按屏幕 DPI 缩放。

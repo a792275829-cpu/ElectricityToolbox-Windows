@@ -4,11 +4,10 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import shutil
 import stat
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy
 from functools import wraps
@@ -28,11 +27,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORKSPACE = SCRIPT_DIR.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
+from toolbox_task_output import record_task_output
 from toolbox_native_domain import invoke as _native_payload
 from toolbox_auth_loader import load_login_module
 from toolbox_excel_read import read_cell_snapshots
-from toolbox_workbook_commit import assert_workbook_unchanged, workbook_commit_lock, workbook_fingerprint
+from toolbox_workbook_commit import assert_workbook_unchanged, workbook_fingerprint
 from toolbox_workbook_commit import commit_workbooks
+from toolbox_storage import save_office_atomic, sync_file
 from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_market_workbook import save_market_workbook
 from toolbox_native_excel import excel_session
@@ -59,8 +60,11 @@ validate_date = online_export_module.validate_date
 from fetch_load_compare import select_load_type  # noqa: E402
 
 
-MARKET_SHEET_NAME = "2026年市场情况"
-COST_SHEET_NAME = "2026年运行方式及成本"
+MARKET_SHEET_SUFFIX = "年市场情况"
+COST_SHEET_SUFFIX = "年运行方式及成本"
+# Names exported for existing callers using the 2026 template.
+MARKET_SHEET_NAME = f"2026{MARKET_SHEET_SUFFIX}"
+COST_SHEET_NAME = f"2026{COST_SHEET_SUFFIX}"
 DAY_AHEAD_LOAD_START_COLUMN = "B"
 DAY_AHEAD_LOAD_END_COLUMN = "U"
 DAY_AHEAD_MARKET_START_COLUMN = "V"
@@ -329,10 +333,12 @@ def load_workbook_checked(workbook_path: Path | str, **kwargs):
 class WorkbookWriteSession:
     """Keep one workbook open for a complete market-table update."""
 
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, *, create_backup: bool = False):
         self.path = Path(path).expanduser().resolve()
         self.workbook = None
         self.source_fingerprint = None
+        self.create_backup = create_backup
+        self.backup = None
         self.date_rows: dict[tuple[str, date], int] = {}
         self.expected_cells: dict[tuple[str, str], tuple[Any, str]] = {}
         self._sheet_date_indexes: dict[Any, _SheetDateIndex] = {}
@@ -369,6 +375,7 @@ class WorkbookWriteSession:
                 temporary_path = Path(temporary_file.name)
             if not save_market_workbook(self.workbook, self.path, temporary_path, self.expected_cells):
                 self.workbook.save(temporary_path)
+            sync_file(temporary_path)
             os.chmod(temporary_path, stat.S_IMODE(self.path.stat().st_mode))
             def verify(path, _prepared):
                 from toolbox_workbook_inspection import load_inspection_pair, UnsupportedInspection
@@ -393,7 +400,7 @@ class WorkbookWriteSession:
             from types import SimpleNamespace
             prepared = SimpleNamespace(original=self.path, temporary=temporary_path,
                                        source_fingerprint=self.source_fingerprint)
-            commit_workbooks((prepared,), verify, create_backup=False)
+            self.backup = commit_workbooks((prepared,), verify, create_backup=self.create_backup)[self.path]
         except PermissionError as exc:
             raise workbook_permission_error(self.path) from exc
         finally:
@@ -407,13 +414,14 @@ _active_write_session: ContextVar[WorkbookWriteSession | None] = ContextVar(
 
 
 @contextmanager
-def workbook_write_session(path: Path | str):
-    session = WorkbookWriteSession(path)
+def workbook_write_session(path: Path | str, *, create_backup: bool = False, dry_run: bool = False):
+    session = WorkbookWriteSession(path, create_backup=create_backup)
     token = _active_write_session.set(session)
     try:
         with excel_session():
             yield session
-            session.commit()
+            if not dry_run:
+                session.commit()
     finally:
         _active_write_session.reset(token)
         if session.workbook is not None:
@@ -440,33 +448,68 @@ def record_written_cell(path: Path, cell) -> None:
 
 def save_written_workbook(path: Path, workbook) -> None:
     if active_session_for(path) is None:
-        workbook.save(path)
+        save_office_atomic(workbook, path)
 
 
-def ensure_workbook_accessible(workbook_path: Path | str) -> None:
+def ensure_workbook_accessible(workbook_path: Path | str, *, years: range = range(0)) -> None:
+    validate_workbook_headers(workbook_path, years)
+
+
+def validate_workbook_headers(workbook_path: Path | str, years: range) -> None:
     workbook = load_workbook_checked(workbook_path, read_only=True, data_only=False)
-    workbook.close()
+    try:
+        for year in years:
+            for suffix, checks in (
+                (MARKET_SHEET_SUFFIX, {
+                    "B": ("日前", "统调负荷"), "V": ("发电侧申报均价", "日前市场"),
+                    "AH": ("实际", "统调负荷"), "BB": ("实时市场", "发电侧成交电量"),
+                    "BF": ("发电侧结算", "市场机组上网电量"), "BR": ("用电侧结算", "市场用户用电量"),
+                }),
+                (COST_SHEET_SUFFIX, {
+                    "B": ("机组运行方式", "汕头"), "N": ("单位变动成本", "单位成本"),
+                    "AA": ("在线机组数",), "AB": ("燃煤", "煤机"), "AC": ("燃气", "气机"),
+                    "AE": ("检修容量",),
+                }),
+            ):
+                sheet = require_worksheet(workbook, f"{year}{suffix}")
+                rows = []
+                for values in sheet.iter_rows(max_row=16, max_col=76, values_only=True):
+                    if isinstance(values[0], (date, datetime, int, float)):
+                        break
+                    rows.append(values)
+                for column, keywords in checks.items():
+                    index = openpyxl.utils.column_index_from_string(column) - 1
+                    header = "".join(re.sub(r"\s+", "", row[index]) for row in rows if isinstance(row[index], str))
+                    if not any(keyword in header for keyword in keywords):
+                        raise RuntimeError(f"市场表列头不符：{sheet.title} 的 {column} 列应含 {' / '.join(keywords)}，请检查模板是否发生列偏移。")
+    finally:
+        workbook.close()
+
+
+def require_worksheet(workbook, name: str):
+    if name not in workbook.sheetnames:
+        raise RuntimeError(f"Excel 中未找到工作表：{name}；实际工作表：{'、'.join(workbook.sheetnames)}")
+    return workbook[name]
 
 
 def find_date_row_in_workbook(
     workbook_path: Path,
     target: date,
-    sheet_name: str = MARKET_SHEET_NAME,
+    sheet_name: str | None = None,
 ) -> int:
+    if sheet_name is None:
+        sheet_name = f"{target.year}{MARKET_SHEET_SUFFIX}"
     session = active_session_for(workbook_path)
     if session is not None:
         workbook = session.get_workbook()
-        if sheet_name not in workbook.sheetnames:
-            raise RuntimeError(f"Excel 中未找到工作表：{sheet_name}")
+        sheet = require_worksheet(workbook, sheet_name)
         key = (sheet_name, target)
         if key not in session.date_rows:
-            session.date_rows[key] = find_date_row(workbook[sheet_name], target, extend=True)
+            session.date_rows[key] = find_date_row(sheet, target, extend=True)
         return session.date_rows[key]
     workbook = load_workbook_checked(workbook_path, read_only=True, data_only=False)
     try:
-        if sheet_name not in workbook.sheetnames:
-            raise RuntimeError(f"Excel 中未找到工作表：{sheet_name}")
-        return find_date_row(workbook[sheet_name], target)
+        return find_date_row(require_worksheet(workbook, sheet_name), target)
     finally:
         workbook.close()
 
@@ -1225,11 +1268,10 @@ def write_market_row_values(
         raise ValueError(f"需要写入 {expected_count} 个{label}数值，实际收到 {len(values)} 个")
 
     path = Path(workbook_path).expanduser()
-    row = find_date_row_in_workbook(path, run_date)
+    sheet_name = f"{run_date.year}{MARKET_SHEET_SUFFIX}"
+    row = find_date_row_in_workbook(path, run_date, sheet_name)
     workbook = workbook_for_write(path)
-    if MARKET_SHEET_NAME not in workbook.sheetnames:
-        raise RuntimeError(f"Excel 中未找到工作表：{MARKET_SHEET_NAME}")
-    sheet = workbook[MARKET_SHEET_NAME]
+    sheet = require_worksheet(workbook, sheet_name)
     style_row = find_style_source_row(sheet, run_date, row)
     start_column_index = openpyxl.utils.column_index_from_string(start_column)
 
@@ -1270,11 +1312,10 @@ def write_unit_cost_price_values(
         raise ValueError(f"需要写入 11 个单位变动成本对应电价，实际收到 {len(values)} 个")
 
     path = Path(workbook_path).expanduser()
-    row = find_date_row_in_workbook(path, run_date, COST_SHEET_NAME)
+    sheet_name = f"{run_date.year}{COST_SHEET_SUFFIX}"
+    row = find_date_row_in_workbook(path, run_date, sheet_name)
     workbook = workbook_for_write(path)
-    if COST_SHEET_NAME not in workbook.sheetnames:
-        raise RuntimeError(f"Excel 中未找到工作表：{COST_SHEET_NAME}")
-    sheet = workbook[COST_SHEET_NAME]
+    sheet = require_worksheet(workbook, sheet_name)
     style_row = find_style_source_row(sheet, run_date, row)
     start_column = openpyxl.utils.column_index_from_string(UNIT_COST_START_COLUMN)
 
@@ -1315,11 +1356,10 @@ def write_market_board_online_unit_values(
         raise ValueError(f"需要写入 2 个在线机组数与检修容量数值，实际收到 {len(values)} 个")
 
     path = Path(workbook_path).expanduser()
-    row = find_date_row_in_workbook(path, run_date, COST_SHEET_NAME)
+    sheet_name = f"{run_date.year}{COST_SHEET_SUFFIX}"
+    row = find_date_row_in_workbook(path, run_date, sheet_name)
     workbook = workbook_for_write(path)
-    if COST_SHEET_NAME not in workbook.sheetnames:
-        raise RuntimeError(f"Excel 中未找到工作表：{COST_SHEET_NAME}")
-    sheet = workbook[COST_SHEET_NAME]
+    sheet = require_worksheet(workbook, sheet_name)
     style_row = find_style_source_row(sheet, run_date, row)
 
     written_count = 0
@@ -1361,11 +1401,10 @@ def write_spot_clearing_unit_count_values(
         raise ValueError(f"需要写入 2 个燃煤和燃气开机台数，实际收到 {len(values)} 个")
 
     path = Path(workbook_path).expanduser()
-    row = find_date_row_in_workbook(path, run_date, COST_SHEET_NAME)
+    sheet_name = f"{run_date.year}{COST_SHEET_SUFFIX}"
+    row = find_date_row_in_workbook(path, run_date, sheet_name)
     workbook = workbook_for_write(path)
-    if COST_SHEET_NAME not in workbook.sheetnames:
-        raise RuntimeError(f"Excel 中未找到工作表：{COST_SHEET_NAME}")
-    sheet = workbook[COST_SHEET_NAME]
+    sheet = require_worksheet(workbook, sheet_name)
     style_row = find_style_source_row(sheet, run_date, row)
     start_column = openpyxl.utils.column_index_from_string(
         SPOT_CLEARING_UNIT_COUNT_START_COLUMN
@@ -1407,20 +1446,24 @@ def copy_previous_day_unit_operation_mode(
 ) -> dict[str, Any]:
     path = Path(workbook_path).expanduser()
     source_date = run_date - timedelta(days=1)
-    target_row = find_date_row_in_workbook(path, run_date, COST_SHEET_NAME)
-    source_row = find_date_row_in_workbook(path, source_date, COST_SHEET_NAME)
-
+    sheet_name = f"{run_date.year}{COST_SHEET_SUFFIX}"
+    target_row = find_date_row_in_workbook(path, run_date, sheet_name)
     workbook = workbook_for_write(path)
-    if COST_SHEET_NAME not in workbook.sheetnames:
-        raise RuntimeError(f"Excel 中未找到工作表：{COST_SHEET_NAME}")
-    sheet = workbook[COST_SHEET_NAME]
+    sheet = require_worksheet(workbook, sheet_name)
+    source_sheet = sheet
+    if source_date.year != run_date.year:
+        # Some annual templates keep a reference row for the previous Dec 31.
+        date_index = active_session_for(path).date_index(sheet)
+        if source_date not in date_index.date_rows:
+            source_sheet = require_worksheet(workbook, f"{source_date.year}{COST_SHEET_SUFFIX}")
+    source_row = find_date_row(source_sheet, source_date)
     start_column = openpyxl.utils.column_index_from_string(OPERATION_MODE_START_COLUMN)
     end_column = openpyxl.utils.column_index_from_string(OPERATION_MODE_END_COLUMN)
 
     written_count = 0
     skipped_count = 0
     for column in range(start_column, end_column + 1):
-        source = sheet.cell(row=source_row, column=column)
+        source = source_sheet.cell(row=source_row, column=column)
         target = sheet.cell(row=target_row, column=column)
         if cell_holds_formula(target) or (cell_is_non_empty(target) and not overwrite):
             skipped_count += 1
@@ -1453,23 +1496,12 @@ def fetch_values_or_skip(label: str, fetcher, *, attempts: int = 3):
                 log(f"{label}读取失败，正在重试 {attempt + 1}/{attempts}：{exc}")
                 continue
             log(f"跳过{label}：连续 {attempts} 次读取失败：{exc}")
+            record_task_output(warnings=(f"{label}未写入",))
             return None
         except (RuntimeError, ValueError) as exc:
             log(f"跳过{label}：{exc}")
+            record_task_output(warnings=(f"{label}未写入",))
             return None
-
-
-def backup_workbook(workbook_path: Path) -> Path:
-    """Copy the workbook before writing; never reuse an existing backup name."""
-    path = Path(workbook_path).expanduser()
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = path.with_name(f"{path.stem}.备份-{timestamp}{path.suffix}")
-    index = 1
-    while backup.exists():
-        backup = path.with_name(f"{path.stem}.备份-{timestamp}-{index}{path.suffix}")
-        index += 1
-    shutil.copy2(path, backup)
-    return backup
 
 
 def run_update(
@@ -1478,265 +1510,314 @@ def run_update(
     *,
     headless: bool,
     overwrite: bool = True,
-    create_backup: bool = False,
+    create_backup: bool = True,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    ensure_workbook_accessible(workbook_path)
-    if create_backup:
-        log(f"备份：{backup_workbook(workbook_path)}")
-    with workbook_write_session(workbook_path):
-        return _run_update_with_session(workbook_path, run_date, headless=headless,
-                                        overwrite=overwrite)
+    return run_update_range(
+        workbook_path, run_date, run_date, headless=headless,
+        overwrite=overwrite, create_backup=create_backup, dry_run=dry_run,
+    )[0]
 
 
-def _run_update_with_session(
+def run_update_range(
     workbook_path: Path,
-    run_date: date,
+    start_date: date,
+    end_date: date,
     *,
     headless: bool,
-    overwrite: bool,
-) -> dict[str, Any]:
+    overwrite: bool = True,
+    create_backup: bool = True,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    if end_date < start_date:
+        raise ValueError("结束日期不能早于开始日期。")
+    checkpoint()
+    ensure_workbook_accessible(workbook_path, years=range(start_date.year, end_date.year + 1))
     config = load_config()
     config.headless = headless
+    total = (end_date - start_date).days + 1
+    results = []
 
-    with AuthStateLock():
-        with sync_playwright() as playwright:
-            context = launch_context(playwright, headless=config.headless)
-            try:
-                ensure_login(context, config)
-                log(
-                    "正在读取现货运行日报市场负荷信息-日前："
-                    f"{run_date.isoformat()}（基准日期 D）"
-                )
-                day_ahead_values = fetch_values_or_skip(
-                    "现货运行日报市场负荷信息-日前",
-                    lambda: fetch_day_ahead_load_values(
-                        context,
-                        run_date,
-                    ),
-                )
-                day_ahead_summary = None
-                if day_ahead_values is not None:
-                    log("已读取 20 个日前市场负荷数值。")
-                    day_ahead_summary = write_day_ahead_load_values(
-                        workbook_path,
-                        run_date,
-                        day_ahead_values,
-                        overwrite=overwrite,
+    preview = workbook_write_session(workbook_path, dry_run=True) if dry_run else nullcontext()
+    with AuthStateLock(), sync_playwright() as playwright, preview as preview_session:
+        context = launch_context(playwright, headless=config.headless)
+        try:
+            ensure_login(context, config)
+            checkpoint()
+            for offset in range(total):
+                checkpoint()
+                run_date = start_date + timedelta(days=offset)
+                action = "预览市场表（不写入）" if dry_run else "更新市场表"
+                log(f"[{offset + 1}/{total}] {action}，基准日期 {run_date}。")
+                try:
+                    session_context = (
+                        nullcontext(preview_session) if dry_run
+                        else workbook_write_session(workbook_path, create_backup=create_backup)
                     )
-                    log(
-                        f"已写入：{day_ahead_summary['sheet']}!{day_ahead_summary['range']} "
-                        f"（{write_count_text(day_ahead_summary)}）"
-                    )
-                market_date = day_ahead_market_source_date(run_date)
-                log(
-                    "正在读取现货运行日报日前市场："
-                    f"{market_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-1）"
-                )
-                day_ahead_market_values = fetch_values_or_skip(
-                    "现货运行日报日前市场",
-                    lambda: fetch_day_ahead_market_values(
-                        context,
-                        market_date,
-                    ),
-                )
-                day_ahead_market_summary = None
-                if day_ahead_market_values is not None:
-                    log("已读取发电侧申报均价起 12 个日前市场数值。")
-                    day_ahead_market_summary = write_day_ahead_market_values(
-                        workbook_path,
-                        market_date,
-                        day_ahead_market_values,
-                        overwrite=overwrite,
-                    )
-                    log(
-                        f"已写入：{day_ahead_market_summary['sheet']}!{day_ahead_market_summary['range']} "
-                        f"（{write_count_text(day_ahead_market_summary)}）"
-                    )
-                realtime_market_date = realtime_market_source_date(run_date)
-                log(
-                    "正在读取现货运行日报实时市场："
-                    f"{realtime_market_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-2）"
-                )
-                realtime_market_values = fetch_values_or_skip(
-                    "现货运行日报实时市场",
-                    lambda: fetch_realtime_market_values(
-                        context,
-                        realtime_market_date,
-                    ),
-                )
-                realtime_market_summary = None
-                if realtime_market_values is not None:
-                    log("已读取发电侧成交电量等 4 个实时市场数值。")
-                    realtime_market_summary = write_realtime_market_values(
-                        workbook_path,
-                        realtime_market_date,
-                        realtime_market_values,
-                        overwrite=overwrite,
-                    )
-                    log(
-                        f"已写入：{realtime_market_summary['sheet']}!{realtime_market_summary['range']} "
-                        f"（{write_count_text(realtime_market_summary)}）"
-                    )
-                generation_settlement_date = generation_settlement_source_date(run_date)
-                log(
-                    "正在读取现货运行日报发电侧结算："
-                    f"{generation_settlement_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-6）"
-                )
-                generation_settlement_values = fetch_values_or_skip(
-                    "现货运行日报发电侧结算",
-                    lambda: fetch_generation_settlement_values(
-                        context,
-                        generation_settlement_date,
-                    ),
-                )
-                generation_settlement_summary = None
-                if generation_settlement_values is not None:
-                    log("已读取 12 个发电侧结算数值。")
-                    generation_settlement_summary = write_generation_settlement_values(
-                        workbook_path,
-                        generation_settlement_date,
-                        generation_settlement_values,
-                        overwrite=overwrite,
-                    )
-                    log(
-                        f"已写入：{generation_settlement_summary['sheet']}!{generation_settlement_summary['range']} "
-                        f"（{write_count_text(generation_settlement_summary)}）"
-                    )
-                user_settlement_date = user_settlement_source_date(run_date)
-                log(
-                    "正在读取现货运行日报用电侧结算："
-                    f"{user_settlement_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-6）"
-                )
-                user_settlement_values = fetch_values_or_skip(
-                    "现货运行日报用电侧结算",
-                    lambda: fetch_user_settlement_values(
-                        context,
-                        user_settlement_date,
-                    ),
-                )
-                user_settlement_summary = None
-                if user_settlement_values is not None:
-                    log("已读取 7 个用电侧结算数值。")
-                    user_settlement_summary = write_user_settlement_values(
-                        workbook_path,
-                        user_settlement_date,
-                        user_settlement_values,
-                        overwrite=overwrite,
-                    )
-                    log(
-                        f"已写入：{user_settlement_summary['sheet']}!{user_settlement_summary['range']} "
-                        f"（{write_count_text(user_settlement_summary)}）"
-                    )
-                load_date = actual_load_source_date(run_date)
-                log(
-                    "正在读取现货运行日报市场负荷信息："
-                    f"{load_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-2）"
-                )
-                values = fetch_values_or_skip(
-                    "现货运行日报市场负荷信息-实际",
-                    lambda: fetch_actual_load_values(
-                        context,
-                        load_date,
-                    ),
-                )
-                summary = None
-                if values is not None:
-                    log("已读取 20 个市场负荷数值。")
-                    summary = write_actual_load_values(workbook_path, load_date, values, overwrite=overwrite)
-                    log(
-                        f"已写入：{summary['sheet']}!{summary['range']} "
-                        f"（{write_count_text(summary)}）"
-                    )
-                log(f"正在读取现货基础信息报送机组成本信息：{run_date.isoformat()}")
-                cost_values = fetch_values_or_skip(
-                    "现货基础信息报送机组成本信息",
-                    lambda: fetch_unit_cost_price_values(
-                        context,
-                        run_date,
-                    ),
-                )
-                cost_summary = None
-                if cost_values is not None:
-                    log("已读取 11 个单位变动成本对应电价。")
-                    cost_summary = write_unit_cost_price_values(
-                        workbook_path,
-                        run_date,
-                        cost_values,
-                        overwrite=overwrite,
-                    )
-                    log(
-                        f"已写入：{cost_summary['sheet']}!{cost_summary['range']} "
-                        f"（{write_count_text(cost_summary)}）"
-                    )
-                log(
-                    "正在读取省内现货交易市场行情看板在线机组数与检修容量："
-                    f"{run_date.isoformat()}（基准日期 D）"
-                )
-                market_board_values = fetch_values_or_skip(
-                    "省内现货交易市场行情看板在线机组数与检修容量",
-                    lambda: fetch_market_board_online_unit_values(context, run_date),
-                )
-                market_board_summary = None
-                if market_board_values is not None:
-                    log("已读取在线机组数与省内机组预测检修容量 2 个数值。")
-                    market_board_summary = write_market_board_online_unit_values(
-                        workbook_path,
-                        run_date,
-                        market_board_values,
-                        overwrite=overwrite,
-                    )
-                    log(
-                        f"已写入：{market_board_summary['sheet']}!{market_board_summary['range']} "
-                        f"（{write_count_text(market_board_summary)}）"
-                    )
-                log(
-                    "正在读取公有数据管理现货分时分类型出清电量日前燃煤和燃气："
-                    f"{run_date.isoformat()}（基准日期 D）"
-                )
-                spot_clearing_values = fetch_values_or_skip(
-                    "公有数据管理现货分时分类型出清电量日前燃煤和燃气",
-                    lambda: fetch_spot_clearing_unit_count_values(context, run_date),
-                )
-                spot_clearing_summary = None
-                if spot_clearing_values is not None:
-                    log("已读取日前燃煤 23:00 和燃气全天最大开机台数 2 个数值。")
-                    spot_clearing_summary = write_spot_clearing_unit_count_values(
-                        workbook_path,
-                        run_date,
-                        spot_clearing_values,
-                        overwrite=overwrite,
-                    )
-                    log(
-                        f"已写入：{spot_clearing_summary['sheet']}!{spot_clearing_summary['range']} "
-                        f"（{write_count_text(spot_clearing_summary)}）"
-                    )
-                log(
-                    "正在复制机组运行方式："
-                    f"{(run_date - timedelta(days=1)).isoformat()} -> {run_date.isoformat()}"
-                )
-                operation_summary = copy_previous_day_unit_operation_mode(
-                    workbook_path,
-                    run_date,
-                    overwrite=overwrite,
-                )
-                log(
-                    f"已写入：{operation_summary['sheet']}!{operation_summary['range']} "
-                    f"（{write_count_text(operation_summary)}，来自第 {operation_summary['sourceRow']} 行）"
-                )
-                return {
-                    "dayAheadLoad": day_ahead_summary,
-                    "dayAheadMarket": day_ahead_market_summary,
-                    "realtimeMarket": realtime_market_summary,
-                    "generationSettlement": generation_settlement_summary,
-                    "userSettlement": user_settlement_summary,
-                    "actualLoad": summary,
-                    "unitCostPrices": cost_summary,
-                    "marketBoardOnlineUnit": market_board_summary,
-                    "spotClearingUnitCounts": spot_clearing_summary,
-                    "unitOperationMode": operation_summary,
-                }
-            finally:
-                context.close()
+                    with session_context as session:
+                        result = _update_for_date(workbook_path, run_date, context,
+                                                  overwrite=overwrite, dry_run=dry_run)
+                except TaskCancelled:
+                    raise
+                except Exception:
+                    log(f"基准日期 {run_date} 更新失败，已停止后续日期。")
+                    raise
+                results.append(result)
+                if dry_run:
+                    cells = sum(item.get("count", 0) for item in result.values() if item)
+                    skipped = sum(item.get("skipped", 0) for item in result.values() if item)
+                    log(f"基准日期 {run_date} 预览完成，预计写入 {cells} 格，跳过 {skipped} 格。")
+                else:
+                    if session.backup:
+                        log(f"备份：{session.backup}")
+                        create_backup = False
+                    log(f"基准日期 {run_date} 更新完成。")
+        finally:
+            context.close()
+    return results
+
+
+def _update_for_date(
+    workbook_path: Path,
+    run_date: date,
+    context,
+    *,
+    overwrite: bool,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    write_status = "预计写入" if dry_run else "已写入"
+    log(
+        "正在读取现货运行日报市场负荷信息-日前："
+        f"{run_date.isoformat()}（基准日期 D）"
+    )
+    day_ahead_values = fetch_values_or_skip(
+        "现货运行日报市场负荷信息-日前",
+        lambda: fetch_day_ahead_load_values(
+            context,
+            run_date,
+        ),
+    )
+    day_ahead_summary = None
+    if day_ahead_values is not None:
+        log("已读取 20 个日前市场负荷数值。")
+        day_ahead_summary = write_day_ahead_load_values(
+            workbook_path,
+            run_date,
+            day_ahead_values,
+            overwrite=overwrite,
+        )
+        log(
+            f"{write_status}：{day_ahead_summary['sheet']}!{day_ahead_summary['range']} "
+            f"（{write_count_text(day_ahead_summary)}）"
+        )
+    market_date = day_ahead_market_source_date(run_date)
+    log(
+        "正在读取现货运行日报日前市场："
+        f"{market_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-1）"
+    )
+    day_ahead_market_values = fetch_values_or_skip(
+        "现货运行日报日前市场",
+        lambda: fetch_day_ahead_market_values(
+            context,
+            market_date,
+        ),
+    )
+    day_ahead_market_summary = None
+    if day_ahead_market_values is not None:
+        log("已读取发电侧申报均价起 12 个日前市场数值。")
+        day_ahead_market_summary = write_day_ahead_market_values(
+            workbook_path,
+            market_date,
+            day_ahead_market_values,
+            overwrite=overwrite,
+        )
+        log(
+            f"{write_status}：{day_ahead_market_summary['sheet']}!{day_ahead_market_summary['range']} "
+            f"（{write_count_text(day_ahead_market_summary)}）"
+        )
+    realtime_market_date = realtime_market_source_date(run_date)
+    log(
+        "正在读取现货运行日报实时市场："
+        f"{realtime_market_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-2）"
+    )
+    realtime_market_values = fetch_values_or_skip(
+        "现货运行日报实时市场",
+        lambda: fetch_realtime_market_values(
+            context,
+            realtime_market_date,
+        ),
+    )
+    realtime_market_summary = None
+    if realtime_market_values is not None:
+        log("已读取发电侧成交电量等 4 个实时市场数值。")
+        realtime_market_summary = write_realtime_market_values(
+            workbook_path,
+            realtime_market_date,
+            realtime_market_values,
+            overwrite=overwrite,
+        )
+        log(
+            f"{write_status}：{realtime_market_summary['sheet']}!{realtime_market_summary['range']} "
+            f"（{write_count_text(realtime_market_summary)}）"
+        )
+    generation_settlement_date = generation_settlement_source_date(run_date)
+    log(
+        "正在读取现货运行日报发电侧结算："
+        f"{generation_settlement_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-6）"
+    )
+    generation_settlement_values = fetch_values_or_skip(
+        "现货运行日报发电侧结算",
+        lambda: fetch_generation_settlement_values(
+            context,
+            generation_settlement_date,
+        ),
+    )
+    generation_settlement_summary = None
+    if generation_settlement_values is not None:
+        log("已读取 12 个发电侧结算数值。")
+        generation_settlement_summary = write_generation_settlement_values(
+            workbook_path,
+            generation_settlement_date,
+            generation_settlement_values,
+            overwrite=overwrite,
+        )
+        log(
+            f"{write_status}：{generation_settlement_summary['sheet']}!{generation_settlement_summary['range']} "
+            f"（{write_count_text(generation_settlement_summary)}）"
+        )
+    user_settlement_date = user_settlement_source_date(run_date)
+    log(
+        "正在读取现货运行日报用电侧结算："
+        f"{user_settlement_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-6）"
+    )
+    user_settlement_values = fetch_values_or_skip(
+        "现货运行日报用电侧结算",
+        lambda: fetch_user_settlement_values(
+            context,
+            user_settlement_date,
+        ),
+    )
+    user_settlement_summary = None
+    if user_settlement_values is not None:
+        log("已读取 7 个用电侧结算数值。")
+        user_settlement_summary = write_user_settlement_values(
+            workbook_path,
+            user_settlement_date,
+            user_settlement_values,
+            overwrite=overwrite,
+        )
+        log(
+            f"{write_status}：{user_settlement_summary['sheet']}!{user_settlement_summary['range']} "
+            f"（{write_count_text(user_settlement_summary)}）"
+        )
+    load_date = actual_load_source_date(run_date)
+    log(
+        "正在读取现货运行日报市场负荷信息："
+        f"{load_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-2）"
+    )
+    values = fetch_values_or_skip(
+        "现货运行日报市场负荷信息-实际",
+        lambda: fetch_actual_load_values(
+            context,
+            load_date,
+        ),
+    )
+    summary = None
+    if values is not None:
+        log("已读取 20 个市场负荷数值。")
+        summary = write_actual_load_values(workbook_path, load_date, values, overwrite=overwrite)
+        log(
+            f"{write_status}：{summary['sheet']}!{summary['range']} "
+            f"（{write_count_text(summary)}）"
+        )
+    log(f"正在读取现货基础信息报送机组成本信息：{run_date.isoformat()}")
+    cost_values = fetch_values_or_skip(
+        "现货基础信息报送机组成本信息",
+        lambda: fetch_unit_cost_price_values(
+            context,
+            run_date,
+        ),
+    )
+    cost_summary = None
+    if cost_values is not None:
+        log("已读取 11 个单位变动成本对应电价。")
+        cost_summary = write_unit_cost_price_values(
+            workbook_path,
+            run_date,
+            cost_values,
+            overwrite=overwrite,
+        )
+        log(
+            f"{write_status}：{cost_summary['sheet']}!{cost_summary['range']} "
+            f"（{write_count_text(cost_summary)}）"
+        )
+    log(
+        "正在读取省内现货交易市场行情看板在线机组数与检修容量："
+        f"{run_date.isoformat()}（基准日期 D）"
+    )
+    market_board_values = fetch_values_or_skip(
+        "省内现货交易市场行情看板在线机组数与检修容量",
+        lambda: fetch_market_board_online_unit_values(context, run_date),
+    )
+    market_board_summary = None
+    if market_board_values is not None:
+        log("已读取在线机组数与省内机组预测检修容量 2 个数值。")
+        market_board_summary = write_market_board_online_unit_values(
+            workbook_path,
+            run_date,
+            market_board_values,
+            overwrite=overwrite,
+        )
+        log(
+            f"{write_status}：{market_board_summary['sheet']}!{market_board_summary['range']} "
+            f"（{write_count_text(market_board_summary)}）"
+        )
+    log(
+        "正在读取公有数据管理现货分时分类型出清电量日前燃煤和燃气："
+        f"{run_date.isoformat()}（基准日期 D）"
+    )
+    spot_clearing_values = fetch_values_or_skip(
+        "公有数据管理现货分时分类型出清电量日前燃煤和燃气",
+        lambda: fetch_spot_clearing_unit_count_values(context, run_date),
+    )
+    spot_clearing_summary = None
+    if spot_clearing_values is not None:
+        log("已读取日前燃煤 23:00 和燃气全天最大开机台数 2 个数值。")
+        spot_clearing_summary = write_spot_clearing_unit_count_values(
+            workbook_path,
+            run_date,
+            spot_clearing_values,
+            overwrite=overwrite,
+        )
+        log(
+            f"{write_status}：{spot_clearing_summary['sheet']}!{spot_clearing_summary['range']} "
+            f"（{write_count_text(spot_clearing_summary)}）"
+        )
+    log(
+        "正在复制机组运行方式："
+        f"{(run_date - timedelta(days=1)).isoformat()} -> {run_date.isoformat()}"
+    )
+    operation_summary = copy_previous_day_unit_operation_mode(
+        workbook_path,
+        run_date,
+        overwrite=overwrite,
+    )
+    log(
+        f"{write_status}：{operation_summary['sheet']}!{operation_summary['range']} "
+        f"（{write_count_text(operation_summary)}，来自第 {operation_summary['sourceRow']} 行）"
+    )
+    return {
+        "dayAheadLoad": day_ahead_summary,
+        "dayAheadMarket": day_ahead_market_summary,
+        "realtimeMarket": realtime_market_summary,
+        "generationSettlement": generation_settlement_summary,
+        "userSettlement": user_settlement_summary,
+        "actualLoad": summary,
+        "unitCostPrices": cost_summary,
+        "marketBoardOnlineUnit": market_board_summary,
+        "spotClearingUnitCounts": spot_clearing_summary,
+        "unitOperationMode": operation_summary,
+    }
 
 
 def login_only(*, headless: bool) -> None:
@@ -1753,12 +1834,15 @@ def login_only(*, headless: bool) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="抓取网页市场数据并更新市场 Excel。")
-    parser.add_argument("--date", required=False, help="基准运行日期，格式 YYYY-MM-DD")
+    parser.add_argument("--date", help="单个基准运行日期，格式 YYYY-MM-DD")
+    parser.add_argument("--start-date", help="首个基准运行日期，格式 YYYY-MM-DD")
+    parser.add_argument("--end-date", help="最后一个基准运行日期，格式 YYYY-MM-DD")
     parser.add_argument("--workbook", type=Path, help="要写入的 Excel 文件")
     parser.add_argument("--login", action="store_true", help="打开登录窗口并保存登录态")
     parser.add_argument("--headed", action="store_true", help="使用可见浏览器窗口")
     parser.add_argument("--skip-existing", action="store_true", help="已有非空单元格时跳过，不覆盖")
     parser.add_argument("--no-backup", action="store_true", help="写入前不生成时间戳备份")
+    parser.add_argument("--dry-run", action="store_true", help="抓取并预览变更，不写入工作簿或创建备份")
     return parser.parse_args()
 
 
@@ -1769,17 +1853,24 @@ def main() -> int:
         login_only(headless=headless)
         return 0
 
-    if not args.date or not args.workbook:
-        raise SystemExit("请同时提供 --date 和 --workbook，或使用 --login。")
+    if args.date and (args.start_date is not None or args.end_date is not None):
+        raise SystemExit("--date 不能与 --start-date 或 --end-date 同时使用。")
+    if not args.workbook or not (args.date or (args.start_date and args.end_date)):
+        raise SystemExit("请提供 --workbook，以及 --date 或完整的 --start-date 和 --end-date。")
 
     try:
-        run_update(
+        results = run_update_range(
             args.workbook,
-            parse_date(args.date),
+            parse_date(args.date or args.start_date),
+            parse_date(args.date or args.end_date),
             headless=headless,
             overwrite=not args.skip_existing,
             create_backup=not args.no_backup,
+            dry_run=args.dry_run,
         )
+        skipped = sum(item.get("skipped", 0) for result in results for item in result.values() if item)
+        warnings = (f"跳过 {skipped} 个非空单元格",) if skipped else ()
+        record_task_output(outputs=() if args.dry_run else (args.workbook,), warnings=warnings)
         return 0
     except TaskCancelled:
         raise

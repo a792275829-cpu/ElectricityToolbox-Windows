@@ -12,6 +12,7 @@ if str(MODULE_ROOT) not in sys.path:
 from src.analyze_500kv_section_gaps import with_topology_cache
 from src.generate_500kv_blockage_map import generate_blockage_map
 from toolbox_trade_batch import plan_batch_outputs
+from toolbox_native_domain import with_native_session
 
 
 DEFAULT_TOPOLOGY = MODULE_ROOT / "500kV节点拓扑.md"
@@ -22,12 +23,14 @@ def result_html_name(source: Path) -> str:
 
 
 @with_topology_cache
+@with_native_session
 def run_many(
     raw_price_paths: list[Path],
     output_root: Path,
     *,
     topology_path: Path = DEFAULT_TOPOLOGY,
     threshold: float = 80.0,
+    keep_processed: bool = False,
 ) -> list[Path]:
     topology_path = Path(topology_path).resolve()
     output_root = Path(output_root).resolve()
@@ -57,6 +60,7 @@ def run_many(
             output_dir=output_root,
             threshold=threshold,
             html_name=output_path.name,
+            keep_processed=keep_processed,
         )
         html_paths.append(result.html_path)
         print(
@@ -65,6 +69,8 @@ def run_many(
             flush=True,
         )
         print(f"分析网页：{result.html_path}", flush=True)
+        if keep_processed and result.cleaned_path is not None:
+            print(f"清洗工作簿：{result.cleaned_path}", flush=True)
 
     print(f"全部完成：共生成 {len(html_paths)} 个分析网页。", flush=True)
     return html_paths
@@ -76,12 +82,14 @@ def main() -> int:
     parser.add_argument("--output-root", required=True, type=Path, help="结果根目录")
     parser.add_argument("--topology", default=DEFAULT_TOPOLOGY, type=Path, help="拓扑 Markdown 或编辑器 JSON")
     parser.add_argument("--threshold", default=80.0, type=float, help="价差阈值，默认80元/MWh")
+    parser.add_argument("--keep-processed", action="store_true", help="交付清洗后的节点电价工作簿")
     args = parser.parse_args()
     run_many(
         args.raw_prices,
         args.output_root,
         topology_path=args.topology,
         threshold=args.threshold,
+        keep_processed=args.keep_processed,
     )
     return 0
 

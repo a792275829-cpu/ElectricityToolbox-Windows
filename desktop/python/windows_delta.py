@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -373,5 +374,8 @@ def prepare_update(root, patches, target, cache, cancel=None, progress=None):
         path.write_text(json.dumps(raw, ensure_ascii=False, sort_keys=True), encoding='utf-8')
         return PreparedUpdate(path, stage, token, **counts)
     except BaseException:
-        cleanup_stage(stage, root, token)
+        try:
+            cleanup_stage(stage, root, token)
+        except BaseException:
+            logging.getLogger(__name__).exception("清理 Windows 更新暂存目录失败")
         raise

@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 from pathlib import Path
 from toolbox_cancellation import CANCEL_EXIT_CODE, checkpoint, uses_checkpoints
 from toolbox_cli_login import script_command
 
 from toolbox_dates import normalize_date_input, parse_date_input
-from toolbox_storage import data_path
+from toolbox_task_output import STRUCTURED_TOOLS, capture_task_output
 from . import commands
 from .file_rules import default_output_for_pdf
 from .runtime import load_module, node_executable, python_executable
 from .service_catalog import desktop_catalog
+from .tool_contracts import TOOL_CONTRACTS
 
 
 def validate(paths, tool_id, action, values):
@@ -22,6 +24,11 @@ def validate(paths, tool_id, action, values):
         raise ValueError("未知工具或操作")
     if not isinstance(values, dict):
         raise ValueError("参数必须是对象")
+    if tool_id == "market-table" and "run_date" in values:
+        if "start_date" in values or "end_date" in values:
+            raise ValueError("单日参数不能与日期范围同时使用")
+        values = values.copy()
+        values["start_date"] = values["end_date"] = values.pop("run_date")
     fields = {f["key"]: f for f in tool["fields"]}
     if set(values) - fields.keys():
         raise ValueError("包含未知参数")
@@ -104,15 +111,17 @@ def plan(paths, tool_id, action, p):
         threshold = number(p["threshold"], "价差阈值")
         from toolbox_trade_batch import plan_batch_outputs
         plan_batch_outputs(files, output, suffix="_500kV分析.html")
-        return [(commands.section_analysis(paths, files, output, topology, threshold), paths.section_analysis_dir)]
+        return [(commands.section_analysis(paths, files, output, topology, threshold,
+                                           keep_processed=p.get("keep_processed", False)), paths.section_analysis_dir)]
     if tool_id == "trade-analysis":
         sources = selected_files(p)
         output = required_path(p, "output_dir", exists=False)
         from toolbox_trade_batch import plan_batch_outputs
         plan_batch_outputs(sources, output)
     elif tool_id == "market-table":
-        return [(commands.market_table(paths, day("run_date"), required_path(p, "workbook"),
-                overwrite=p["overwrite"], create_backup=p["create_backup"]),
+        return [(commands.market_table(paths, day("start_date"), required_path(p, "workbook"),
+                end_date=day("end_date"), overwrite=p["overwrite"], create_backup=p["create_backup"],
+                dry_run=action == "preview"),
                 paths.market_table_update_dir)]
     elif tool_id == "transaction-info":
         return [(commands.transaction_info(paths, required_path(p, "workbook"), day("end_date"),
@@ -128,7 +137,7 @@ def plan(paths, tool_id, action, p):
         if any("海风" in path.name for path in workbooks) and optional_start is None:
             raise ValueError("海风覆盖更新必须填写开始日期")
         return [(commands.power_benefit(paths, workbooks, day("end_date"), start_date=optional_start,
-                create_backup=p["create_backup"], overwrite=p["overwrite"]),
+                create_backup=p["create_backup"], overwrite=p["overwrite"], dry_run=action == "preview"),
                 paths.power_benefit_update_dir)]
     elif tool_id == "spot-price":
         selected = [(k, v) for k, v in [("guihu", "归湖"), ("tuolian", "鮀莲"), ("haifeng", "海风")] if p[k + "_selected"]]
@@ -184,17 +193,9 @@ def plan(paths, tool_id, action, p):
             raise ValueError("数据总表必须是 .xlsx 文件")
         if action == "predict":
             # 首次安装不再内置总表：缺失时由预测流程按账号配置自动生成/补齐。
-            months = number(p["training_months"], "训练月数")
-            if not months.is_integer() or (months != 0 and months < 1):
-                raise ValueError("训练窗口填 0 自动选择，或填写至少 1 个月")
-            days_value = p.get("forecast_days", 1)
-            if days_value in (None, ""):
-                days_value = 1
-            days = number(days_value, "预测天数")
-            if not days.is_integer() or not 1 <= days <= 15:
-                raise ValueError("预测天数必须在 1 至 15 之间")
+            TOOL_CONTRACTS[tool_id].normalize(action, p)
             output = required_path(p, "prediction_output_dir", exists=False) if p["prediction_output_dir"] else paths.guangdong_prediction_output_dir
-            return [(commands.prediction(paths, master, output, int(days), int(months), p["run_date"]), paths.guangdong_price_dir)]
+            return [(commands.prediction(paths, master, output, p["forecast_days"], p["training_months"], p["run_date"]), paths.guangdong_price_dir)]
     elif tool_id == "summary-upload":
         source = required_path(p, "input_dir", directory=True)
         # 与 mac 版一致：汇总输出固定落在复盘目录根，不再由表单指定路径。
@@ -232,11 +233,22 @@ def plan(paths, tool_id, action, p):
 def execute(paths, tool_id, action, p):
     """Run in an owned worker process; its children share its process group."""
     command_list = plan(paths, tool_id, action, p)
-    for command, cwd in command_list:
-        checkpoint()
-        if uses_checkpoints(tool_id, action):
-            command = script_command(command)
-        run_command(command, cwd)
+    def run_commands(env=None):
+        for command, cwd in command_list:
+            checkpoint()
+            if uses_checkpoints(tool_id, action):
+                command = script_command(command)
+            run_command(command, cwd, env=env)
+
+    if action in {"run", "preview"} and tool_id in STRUCTURED_TOOLS:
+        with capture_task_output(os.environ) as (env, read_result):
+            run_commands(env)
+            result = read_result()
+        message = "任务已完成，请核对日志及输出文件"
+        if tool_id == "wind-forecast" and not result.outputs and result.warnings:
+            message = f"无数据：{result.warnings[0]}"
+        return dict(message=message, **result.as_result())
+    run_commands()
     if command_list:
         if action == "login":
             return dict(message="登录已完成", outputs=[])
@@ -247,17 +259,11 @@ def execute(paths, tool_id, action, p):
             outputs = [p["output_path"]]
         if tool_id == "section-analysis":
             outputs = [str(Path(p["output_root"]) / f"{Path(v).stem}_500kV分析.html") for v in p["files"]]
+            if p.get("keep_processed"):
+                outputs.extend(str(Path(p["output_root"]) / f"{Path(v).stem}_500kV去重.xlsx") for v in p["files"])
             if not all(Path(v).is_file() for v in outputs):
                 raise RuntimeError("分析进程已结束，但部分分析网页未生成，请核对日志")
-        directories = {
-            "online-energy": paths.online_energy_output_dir if tool_id == "online-energy" else None,
-            "wind-forecast": paths.wind_forecast_output_dir if tool_id == "wind-forecast" else None,
-            "report": data_path(paths.report_root / "输出"),
-            "market-report": paths.market_report_output_dir,
-        }
-        if tool_id in directories and directories[tool_id].exists():
-            outputs.append(str(directories[tool_id]))
-        if tool_id in {"market-table", "transaction-info"} and action == "run":
+        if tool_id == "transaction-info" and action == "run":
             outputs.append(str(Path(p["workbook"]).expanduser()))
         return dict(message="任务已完成，请核对日志及输出文件", outputs=outputs)
     log = lambda text: print(str(text), flush=True)
@@ -298,21 +304,23 @@ def execute(paths, tool_id, action, p):
                          "--source", str(prepared)], paths.private_uploader_dir)
         return dict(outputs=outputs, missing=list(missing))
     elif tool_id == "wps-writer":
-        return execute_wps(paths, action, p, log)
+        return execute_wps(action, p, log)
     return dict(message="任务已完成")
 
 
-def run_command(command, cwd):
+def run_command(command, cwd, *, env=None):
     try:
-        subprocess.run(command, cwd=cwd, check=True)
+        subprocess.run(command, cwd=cwd, env=env, check=True)
     except subprocess.CalledProcessError as exc:
         if exc.returncode == CANCEL_EXIT_CODE:
             checkpoint()
         raise
 
 
-def execute_wps(paths, action, p, log):
-    module = load_module("toolbox_wps_writer", paths.wps_writer)
+def execute_wps(action, p, log):
+    from wps自动 import wps_operations as module
+    from toolbox_wps_config import normalize_runtime_config
+
     operation = json.loads(p.get("operation", "{}"))
     if action == "inspect":
         method = operation.get("method")
@@ -323,7 +331,7 @@ def execute_wps(paths, action, p, log):
         if not isinstance(arguments, dict) or set(arguments) - allowed:
             raise ValueError("在线文档读取参数无效")
         return getattr(module, method)(**arguments, log=log)
-    config = module.normalize_runtime_config(json.loads(p["config"]) if p.get("config") else module.load_config())
+    config = normalize_runtime_config(json.loads(p["config"]) if p.get("config") else module.load_config())
     mode, cdp = config["browser_mode"], config["cdp_url"]
     if action == "status":
         status = module.check_wps_login_status(mode, cdp, log)
@@ -347,19 +355,5 @@ def execute_wps(paths, action, p, log):
         raise ValueError("所选配置没有写入区域")
     if action == "preview":
         return dict(message=f"共 {len(prepared)} 个写入区域，涉及 {len({v.kdocs_url for v in prepared})} 份目标表格。", regions=[dict(index=v.index, sheet=v.target_sheet, range=v.target_range, values=v.values) for v in prepared])
-    groups = {}
-    for item in prepared:
-        groups.setdefault(item.kdocs_url, []).append(item)
-    for url, group in groups.items():
-        checkpoint()
-        result = module.write_to_wps(url, group, log, browser_mode=mode, cdp_url=cdp, overwrite=config["overwrite"])
-        rows = {entry["index"]: entry for entry in result.get("results", [])}
-        if not result.get("saved"):
-            raise RuntimeError("WPS 未确认保存成功")
-        for entry in rows.values():
-            if entry.get("skipped"):
-                log(f"第 {entry['index']} 个区域已跳过 {entry['skipped']} 个非空单元格。")
-        for item in group:
-            if item.index not in rows or module.compare_matrix(rows[item.index].get("expected", item.values), rows[item.index].get("value"), item.rows, item.cols):
-                raise RuntimeError(f"回读不一致：{item.target_sheet}!{item.target_range}")
-    return dict(message=f"{len(prepared)} 个区域已保存，回读核对一致")
+    warnings = module.run_prepared_writes(prepared, log, browser_mode=mode, cdp_url=cdp, overwrite=config["overwrite"])
+    return dict(message=f"{len(prepared)} 个区域已保存，回读核对一致", warnings=warnings)

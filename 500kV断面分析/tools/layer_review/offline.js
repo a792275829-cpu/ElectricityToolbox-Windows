@@ -13,5 +13,50 @@ window.reviewStore={
  async load(){const stored=localStorage.getItem(STORE_KEY);reviewData=stored?JSON.parse(stored):structuredClone(window.reviewSeed);validateData(reviewData);return mergeEvidence(reviewData)},
  async save(id,patch){validateNode(patch);const node=reviewData.nodes.find(n=>n.id===id);if(!node)throw Error('节点不存在');const updated={...node,...patch,updated_at:new Date().toISOString()};const next={...reviewData,nodes:reviewData.nodes.map(n=>n.id===id?updated:n)};persist(next);reviewData=next;return updated}
 };
-document.querySelector('#export').onclick=()=>{if(state.dirty){alert('请先保存当前项，再导出。');return}const blob=new Blob([JSON.stringify(reviewData,null,2)],{type:'application/json'});const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download='500和220kV节点校对结果.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)};
-document.querySelector('#import').onchange=async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;try{if(state.dirty){alert('请先保存当前项，再导入。');return}const incoming=JSON.parse(await file.text());validateData(incoming);mergeEvidence(incoming);if(!confirm('导入会替换此浏览器中的校对进度。请确认已导出备份。'))return;persist(incoming);reviewData=incoming;state.nodes=incoming.nodes;state.selected=null;renderList();select(state.nodes[0]);document.querySelector('#message').textContent='已导入并保存'}catch(err){alert('导入失败：'+err.message)}};
+document.querySelector('#export').onclick = () => {
+ if (state.dirty || $('#save').disabled) {
+   reviewNotice('请先保存当前项，再导出。', 'error');
+   return;
+ }
+ if (!reviewData) {
+   reviewNotice('校对记录尚未加载，无法导出。', 'error');
+   return;
+ }
+ const blob = new Blob([JSON.stringify(reviewData, null, 2)], {type: 'application/json'});
+ const link = document.createElement('a');
+ link.href = URL.createObjectURL(blob);
+ link.download = '500和220kV节点校对结果.json';
+ link.click();
+ setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+document.querySelector('#import').onchange = async event => {
+ const input = event.target, file = input.files[0];
+ input.value = '';
+ if (!file || input.disabled) return;
+ input.disabled = true;
+ try {
+   if (state.dirty || $('#save').disabled) throw Error('请先保存当前项，再导入。');
+   let incoming;
+   try {
+     incoming = JSON.parse(await file.text());
+   } catch (error) {
+     console.error(error);
+     throw Error('无法读取备份，请选择校对平台导出的 JSON 文件。');
+   }
+   validateData(incoming);
+   mergeEvidence(incoming);
+   if (!await confirmEditorAction('导入会替换此浏览器中的校对进度。请确认已导出备份。', '导入并替换')) return;
+   if (state.dirty || $('#save').disabled) throw Error('请先保存当前项，再导入。');
+   persist(incoming);
+   reviewData = incoming;
+   state.selected = null;
+   setReviewNodes(incoming.nodes);
+   await select(state.nodes[0]);
+   reviewNotice('已导入并保存', 'success');
+ } catch (error) {
+   reviewNotice('导入失败：' + error.message, 'error');
+ } finally {
+   input.disabled = false;
+   input.focus();
+ }
+};

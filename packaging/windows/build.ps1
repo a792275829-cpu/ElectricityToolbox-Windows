@@ -55,11 +55,14 @@ if ($actualPython -ne $expectedPython) {
     throw "PythonRoot runs $actualPython but .python-version pins $expectedPython; use that CPython or update .python-version first."
 }
 Write-Host "Packaging runtime Python $actualPython (matches .python-version)"
-Run-Native "$root/.venv/Scripts/python.exe" @('-m', 'pip', 'install', 'uv')
+Run-Native "$root/.venv/Scripts/python.exe" @('-m', 'pip', 'install', '-r', 'packaging/windows/build-requirements.txt')
 Run-Native "$root/.venv/Scripts/python.exe" $arguments
-# prepare_payload.py rebuilds the Rust helper into the payload. Refuse to package
-# a stale copy (for example a 0.1.34 helper inside a 0.1.35 installer).
-Run-Native "$root/.venv/Scripts/python.exe" @('packaging/windows/verify_payload.py')
+# Verify the assembled payload against the checkout before invoking Tauri.
+$verifyArgs = @('packaging/windows/verify_payload.py')
+if ($DevelopmentBuild) { $verifyArgs += '--development-build' }
+Run-Native "$root/.venv/Scripts/python.exe" $verifyArgs
+Run-Native "$root/.venv/Scripts/python.exe" @("tools/smoke_windows_payload.py", "desktop/src-tauri/payload")
+$env:PATH = "$root/desktop/src-tauri/payload/runtime/node;$env:PATH"
 Archive-Generated (Join-Path $root 'desktop/node_modules') 'node_modules'
 Run-Native 'npm.cmd' @('--prefix', 'desktop', 'ci')
 Push-Location -LiteralPath (Join-Path $root 'desktop')

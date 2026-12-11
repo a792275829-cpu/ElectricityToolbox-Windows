@@ -13,6 +13,44 @@ from toolbox.runtime import load_module
 
 
 class MarketTableBatchWriteTests(unittest.TestCase):
+    def test_year_boundary_writes_to_matching_sheets_and_reads_previous_year(self) -> None:
+        module = load_module("market_table_year_boundary",
+            Path(__file__).resolve().parents[2] / "市场表更新/update_market_table.py")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "market.xlsx"
+            book = Workbook()
+            previous = book.active
+            previous.title = "2026年运行方式及成本"
+            previous["A2"] = date(2026, 12, 31)
+            previous["B2"] = 0.25
+            previous["B2"].number_format = "0.00%"
+            market = book.create_sheet("2027年市场情况")
+            cost = book.create_sheet("2027年运行方式及成本")
+            for sheet in (market, cost):
+                sheet["A2"] = date(2027, 1, 1)
+            book.save(path)
+            book.close()
+            day = date(2027, 1, 1)
+            with module.workbook_write_session(path):
+                module.write_market_row_values(path, day, [3, 4], start_column="B", expected_count=2, label="测试")
+                module.write_unit_cost_price_values(path, day, list(range(11)))
+                module.write_market_board_online_unit_values(path, day, [20, 21])
+                module.write_spot_clearing_unit_count_values(path, day, [22, 23])
+                module.copy_previous_day_unit_operation_mode(path, day)
+            written = load_workbook(path)
+            try:
+                market = written["2027年市场情况"]
+                cost = written["2027年运行方式及成本"]
+                self.assertEqual([market["B2"].value, market["C2"].value], [3, 4])
+                self.assertEqual([cost["N2"].value, cost["X2"].value], [0, 10])
+                self.assertEqual([cost[key].value for key in ("AA2", "AB2", "AC2", "AE2")], [20, 22, 23, 21])
+                self.assertEqual((cost["B2"].value, cost["B2"].number_format), (0.25, "0.00%"))
+                self.assertEqual(written["2026年运行方式及成本"]["B2"].value, 0.25)
+            finally:
+                written.close()
+            with self.assertRaisesRegex(RuntimeError, "2028年运行方式及成本.*实际工作表.*2027年市场情况"):
+                module.write_unit_cost_price_values(path, date(2028, 1, 1), list(range(11)))
+
     def test_external_save_during_session_is_preserved(self) -> None:
         module = load_module("market_table_external_save_test",
             Path(__file__).resolve().parents[2] / "市场表更新/update_market_table.py")

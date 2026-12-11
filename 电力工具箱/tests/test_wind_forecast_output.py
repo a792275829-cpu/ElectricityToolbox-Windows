@@ -88,21 +88,24 @@ class WindForecastOutputTests(unittest.TestCase):
                 self.assertEqual(image.format, "PNG")
                 self.assertEqual(image.size, (1842, 1980))
 
-    def test_desktop_task_returns_configured_output_directory(self):
+    def test_desktop_task_returns_actual_screenshot_from_child(self):
         from toolbox import workflows
+        from toolbox_task_output import record_task_output
 
         with tempfile.TemporaryDirectory() as folder:
             paths = ToolPaths(Path(folder))
             paths.wind_forecast_dir.mkdir()
-            output = Path(folder) / "自定义风力截图"
-            output.mkdir()
-            (paths.wind_forecast_dir / "config.json").write_text(
-                json.dumps({"outputDir": str(output)}), encoding="utf-8",
-            )
-            with mock.patch.object(workflows.subprocess, "run") as run:
+            output = Path(folder) / "自定义风力截图.png"
+            output.touch()
+
+            def run(command, *, cwd, check, env):
+                with mock.patch.dict("os.environ", env):
+                    record_task_output(outputs=(output,))
+
+            with mock.patch.object(workflows.subprocess, "run", side_effect=run) as runner:
                 result = workflows.execute(paths, "wind-forecast", "run", {"run_date": "2026-10-25"})
-            run.assert_called_once()
-            self.assertEqual(result["outputs"], [str(output)])
+            runner.assert_called_once()
+            self.assertEqual(result["outputs"], [str(output.resolve())])
 
 
 if __name__ == "__main__":

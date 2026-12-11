@@ -59,6 +59,19 @@ def sample_chart(heights, *, gray=False, grid_overlay=False):
 
 
 class DailyPdfParserUnitTests(unittest.TestCase):
+    def test_report_date_failure_logs_stage_and_page(self) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from gd_pdf_tool import parser
+
+        pages = [Mock(), Mock()]
+        pages[1].extract_text.side_effect = OSError("sample")
+        with patch.object(parser, "_open_pdf", return_value=nullcontext(SimpleNamespace(pages=pages))), \
+             self.assertLogs(parser.__name__, level="WARNING") as logs:
+            self.assertEqual(parser.extract_report_date(Path("报告.pdf")), "unknown")
+        self.assertIn("stage=报告日期 page=2 error=OSError", logs.output[0])
+
     def test_price_intervals_preserve_report_order(self) -> None:
         self.assertEqual(
             ["(-∞,0]", "(0, 25]", "(25, 50]", "(50, 75]"],

@@ -117,7 +117,7 @@ class NativeLifecycleTests(unittest.TestCase):
                 self.service.call(method, {})
 
     def test_update_badge_belongs_to_sidebar_and_starts_hidden(self):
-        self.assertEqual(self.app.update_button.cget("text"), "new")
+        self.assertEqual(self.app.update_button.cget("text"), "有可用更新")
         self.assertIs(self.app.update_area.master, self.app.sidebar)
         self.app.set_update_available(False)
         self.assertEqual(self.app.update_button.winfo_manager(), "")
@@ -125,8 +125,6 @@ class NativeLifecycleTests(unittest.TestCase):
         try:
             self.app.update_idletasks()
             self.assertTrue(self.app.update_button.winfo_ismapped())
-            self.assertNotIn("今日概览", self.app.nav_buttons)
-            self.assertFalse(hasattr(self.app, "search_entry"))
         finally:
             self.app.set_update_available(False)
 
@@ -206,6 +204,38 @@ class NativeLifecycleTests(unittest.TestCase):
 
 
 class NativeProtocolTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows update readiness event")
+    def test_update_readiness_is_signaled_by_the_visible_tk_window(self):
+        import ctypes
+        from ctypes import wintypes
+        import uuid
+
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel.CreateEventW.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        name = rf"Local\ElectricityToolbox.UpdateReady.{uuid.uuid4()}"
+        event = kernel.CreateEventW(None, True, False, name)
+        self.assertTrue(event)
+        self.addCleanup(kernel.CloseHandle, event)
+        self.assertEqual(kernel.WaitForSingleObject(event, 0), 258)
+        with tempfile.TemporaryDirectory() as folder, subprocess.Popen(
+            [sys.executable, "-B", str(ROOT / "desktop/python/native_bridge.py"), "--workspace", folder],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONUTF8": "1", "TOOLBOX_UPDATE_READY_EVENT": name},
+        ) as proc:
+            try:
+                self.assertEqual(kernel.WaitForSingleObject(event, 15_000), 0)
+                self.assertIsNone(proc.poll())
+            finally:
+                _, errors = proc.communicate('{"id":1,"method":"request_close"}\n', timeout=15)
+            self.assertEqual(proc.returncode, 0, errors)
+
     def test_actual_gui_starts_and_closes_through_json_transport(self):
         with tempfile.TemporaryDirectory() as folder:
             proc = subprocess.run(

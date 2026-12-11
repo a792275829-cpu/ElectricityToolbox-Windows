@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "电力工具箱",
-  "version": "0.1.47",
+  "version": "0.1.48",
   "identifier": "com.electricity.toolbox",
   "build": {
     "beforeDevCommand": "npm run web:dev",
@@ -13,7 +13,8 @@
     "windows": [
       {
         "label": "main",
-        "title": "电力工具箱 · 启动故障",
+        "create": false,
+        "title": "电力工具箱",
         "visible": false,
         "width": 680,
         "height": 480,

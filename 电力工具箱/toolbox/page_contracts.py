@@ -1,6 +1,7 @@
 """Explicit UI-to-service contracts, independent of page names and copy."""
 from dataclasses import dataclass
 from types import MappingProxyType
+from .tool_contracts import TOOL_CONTRACTS
 
 
 def requires_qingneng(tool_id, action="run", values=None):
@@ -24,21 +25,18 @@ class PageBinding:
 
 
 PAGE_BINDINGS = MappingProxyType({
+    **{tool_id: PageBinding(tool_id, contract.page_fields) for tool_id, contract in TOOL_CONTRACTS.items()},
     'online-energy': PageBinding('online-energy', ('start_date', 'end_date')),
     'wind-forecast': PageBinding('wind-forecast', ('run_date',)),
-    # 与 mac 版一致：字段契约登记 threshold（服务表单默认值 80）。页面未提供该输入变量，
-    # 采集端按缺失跳过，实际取值由服务表单/validate 决定。
-    'section-analysis': PageBinding('section-analysis', ('output_root', 'topology_path', 'threshold')),
+    'section-analysis': PageBinding('section-analysis', ('output_root', 'topology_path', 'threshold', 'keep_processed')),
     'trade-analysis': PageBinding('trade-analysis', ('output_dir',)),
-    'market-table': PageBinding('market-table', ('run_date', 'workbook', 'overwrite', 'create_backup')),
     'transaction-info': PageBinding('transaction-info', ('workbook', 'start_date', 'end_date', 'overwrite', 'create_backup')),
     'power-benefit': PageBinding('power-benefit', ('start_date', 'end_date', 'overwrite', 'create_backup')),
     'spot-price': PageBinding('spot-price', ('start_date', 'end_date', 'overwrite', 'create_backup')),
     'daily-pdf-parser': PageBinding('daily-pdf-parser', ('pdf_path', 'output_path', 'mode')),
     'market-report': PageBinding('market-report', ('report_date', 'day_report', 'previous_report', 'd2_report', 'manual_market')),
     'report': PageBinding('report', ('report_date', 'online_workbook', 'day_ahead_workbook', 'daily_workbook', 'template_report', 'fetch_data', 'generate_word')),
-    'guangdong-price': PageBinding('guangdong-price', ('run_date', 'master_workbook', 'prediction_output_dir', 'training_months', 'forecast_days')),
     'group-upload': PageBinding('group-upload', ('force',)),
-    'private-batch-upload': PageBinding('private-batch-upload', ('unit', 'summary_type', 'verify')),
+    'private-batch-upload': PageBinding('private-batch-upload', ('unit', 'summary_type', 'verify', 'power_source')),
     'summary-upload': PageBinding('summary-upload', ('input_dir', 'mode')),
 })

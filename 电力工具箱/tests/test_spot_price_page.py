@@ -66,9 +66,11 @@ class SpotPriceUpdatePageTests(unittest.TestCase):
                         else:
                             page.station_workbooks[label].set(str(Path(folder) / f"{label}.xlsx"))
                     with patch.object(page, "run_process") as run, \
-                            patch("toolbox.spot_price_page.messagebox.showerror") as error:
+                            patch("toolbox.spot_price_page.messagebox.showerror") as error, \
+                            patch.object(page, "confirm_workbook_overwrite", return_value=True) as confirm:
                         page.start_update()
                     error.assert_not_called()
+                    self.assertEqual(tuple(confirm.call_args.args[0]), tuple(Path(folder) / f"{label}.xlsx" for label in selected))
                     command = run.call_args.args[0]
                     self.assertIn("--no-backup", command)
                     self.assertEqual(

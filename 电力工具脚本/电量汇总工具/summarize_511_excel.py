@@ -669,13 +669,10 @@ class SummaryApp(tk.Tk):
             row=3, column=0, columnspan=3, sticky="w", pady=(0, 8)
         )
 
-        self.log_text = tk.Text(container, height=16, wrap="word")
-        self.log_text.grid(row=4, column=0, columnspan=3, sticky="nsew")
-        container.rowconfigure(4, weight=1)
+        from toolbox_log_console import LogConsole
 
-        scrollbar = ttk.Scrollbar(container, orient="vertical", command=self.log_text.yview)
-        scrollbar.grid(row=4, column=3, sticky="ns")
-        self.log_text.configure(yscrollcommand=scrollbar.set)
+        self.log_console = LogConsole(container, module="电量汇总", compact=True, show_status=False)
+        self.log_console.grid(row=4, column=0, columnspan=3, sticky="ew")
 
     def choose_input_dir(self) -> None:
         selected = filedialog.askdirectory(title="选择原始数据文件夹")
@@ -699,8 +696,7 @@ class SummaryApp(tk.Tk):
             self.output_var.set(selected)
 
     def append_log(self, message: str) -> None:
-        self.log_text.insert("end", message + "\n")
-        self.log_text.see("end")
+        self.log_console.append(message)
         self.update_idletasks()
 
     def run_summary_from_ui(self) -> None:
@@ -715,7 +711,7 @@ class SummaryApp(tk.Tk):
         output_path = Path(output_text) if output_text else default_output_path(input_dir)
         self.output_var.set(str(output_path))
 
-        self.log_text.delete("1.0", "end")
+        self.log_console.begin()
         self.status_var.set("正在汇总，请稍等...")
         self.append_log("开始执行汇总任务。")
 

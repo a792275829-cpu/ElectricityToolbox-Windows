@@ -145,14 +145,22 @@ impl DirectoryLock {
                 .trim_start_matches(r"\\?\")
                 .to_lowercase();
             let name = format!(
-                "Global\\ElectricityToolbox.Output.{:x}",
+                "ElectricityToolbox.Output.{:x}",
                 Sha256::digest(resolved.as_bytes())
             );
-            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-            let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr()) };
-            if handle.is_null() {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            let create = |namespace: &str| {
+                let wide: Vec<u16> = namespace.encode_utf16().chain(name.encode_utf16()).chain(Some(0)).collect();
+                let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr()) };
+                if handle.is_null() {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(handle)
+                }
+            };
+            let handle = match create("Global\\") {
+                Err(error) if error.raw_os_error() == Some(5) => create("Local\\")?,
+                result => result?,
+            };
             let status = unsafe { WaitForSingleObject(handle, 0) };
             if status != 0 && status != 128 {
                 unsafe { CloseHandle(handle) };

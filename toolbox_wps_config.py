@@ -1,6 +1,7 @@
 """WPS configuration format shared by desktop and Tk; no browser or GUI imports."""
 from __future__ import annotations
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,7 @@ def normalize_runtime_config(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(documents, list):
         documents = legacy_documents(data)
     config = {
-        "overwrite": data.get("overwrite", True) is not False,
+        "overwrite": True,
         "recent_urls": _string_list(data.get("recent_urls", [])),
         "browser_mode": normalize_browser_mode(data.get("browser_mode")),
         "cdp_url": str(data.get("cdp_url", "http://127.0.0.1:9222") or "http://127.0.0.1:9222"),
@@ -77,22 +78,77 @@ def normalize_runtime_config(data: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
+def parse_start_cell(cell: str) -> tuple[int, int]:
+    # Form validation and saved-region summaries must not initialize NumPy via
+    # openpyxl. Keep the same A..ZZZ, absolute-reference and positive-row rules.
+    match = re.fullmatch(r"\$?([A-Z]{1,3})\$?(\d+)", cell.strip().upper())
+    if match is None or int(match[2]) == 0:
+        raise ValueError(f"无效的单元格地址：{cell}")
+    column = 0
+    for letter in match[1]:
+        column = column * 26 + ord(letter) - ord('A') + 1
+    return int(match[2]), column
+
+
+def get_column_letter(column: int) -> str:
+    if not 1 <= column <= 18278:
+        raise ValueError(f"无效的列编号：{column}")
+    letters = []
+    while column:
+        column, remainder = divmod(column - 1, 26)
+        letters.append(chr(ord('A') + remainder))
+    return ''.join(reversed(letters))
+
+
+def normalize_cell_address(cell: str) -> str:
+    row, col = parse_start_cell(cell)
+    return f"{get_column_letter(col)}{row}"
+
+
+def range_from_cells(start_cell: str, end_cell: str) -> str:
+    start_row, start_col = parse_start_cell(start_cell)
+    end_row, end_col = parse_start_cell(end_cell)
+    if end_row < start_row or end_col < start_col:
+        raise ValueError(f"结束单元格不能位于起始单元格的上方或左侧：{start_cell} → {end_cell}")
+    return f"{get_column_letter(start_col)}{start_row}:{get_column_letter(end_col)}{end_row}"
+
+
+def range_shape(start_cell: str, end_cell: str) -> tuple[int, int]:
+    start_row, start_col = parse_start_cell(start_cell)
+    end_row, end_col = parse_start_cell(end_cell)
+    if end_row < start_row or end_col < start_col:
+        raise ValueError(f"结束单元格不能位于起始单元格的上方或左侧：{start_cell} → {end_cell}")
+    return end_row - start_row + 1, end_col - start_col + 1
+
+
+def split_range(range_text: str) -> tuple[str, str]:
+    text = range_text.strip()
+    if ":" not in text:
+        cell = normalize_cell_address(text)
+        return cell, cell
+    start, end = text.split(":", 1)
+    return normalize_cell_address(start), normalize_cell_address(end)
+
+
+def target_range_from_start(start_cell: str, rows: int, cols: int) -> str:
+    start_row, start_col = parse_start_cell(start_cell)
+    end_row = start_row + rows - 1
+    end_col = start_col + cols - 1
+    return f"{get_column_letter(start_col)}{start_row}:{get_column_letter(end_col)}{end_row}"
+
+
 def legacy_documents(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Migrate the original flat mappings in memory; never rewrite the source."""
-    from openpyxl.utils.cell import range_boundaries, get_column_letter
     grouped = {}
     for mapping in data.get("mappings", []):
         if not isinstance(mapping, dict):
             continue
         region = _region_config_from_dict(mapping)
         if "source_range" in mapping and ("source_start" not in mapping or "source_end" not in mapping):
-            left, top, right, bottom = range_boundaries(mapping["source_range"])
-            region["source_start"] = f"{get_column_letter(left)}{top}"
-            region["source_end"] = f"{get_column_letter(right)}{bottom}"
+            region["source_start"], region["source_end"] = split_range(mapping["source_range"])
         if not region["target_end"] and region["target_start"] and "source_range" in mapping:
-            left, top, right, bottom = range_boundaries(mapping["source_range"])
-            target_left, target_top, _, _ = range_boundaries(region["target_start"])
-            region["target_end"] = f"{get_column_letter(target_left + right - left)}{target_top + bottom - top}"
+            rows, cols = range_shape(*split_range(mapping["source_range"]))
+            _, region["target_end"] = split_range(target_range_from_start(region["target_start"], rows, cols))
         key = (mapping.get("kdocs_url") or data.get("kdocs_url", ""), mapping.get("local_file") or data.get("excel_path", ""),
                mapping.get("source_type", "excel"), mapping.get("source_url", ""))
         if key not in grouped:

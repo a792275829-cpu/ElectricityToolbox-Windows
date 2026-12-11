@@ -13,6 +13,53 @@ sys.path[:0] = [str(ROOT), str(ROOT / '电力工具箱')]
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows kernel integration')
 class WindowsPlatformTests(unittest.TestCase):
+    def test_frame_metrics_include_both_borders(self):
+        import ctypes
+        from toolbox_platform import windows_frame_metrics
+
+        metrics = {4: 22, 32: 5, 33: 6, 92: 2}
+        with patch.object(ctypes.windll.user32, "GetSystemMetrics", side_effect=metrics.__getitem__):
+            self.assertEqual(windows_frame_metrics(), (14, 38))
+
+    def test_output_mutex_falls_back_only_on_access_denied(self):
+        import ctypes
+        from toolbox_platform import directory_lock
+
+        with patch.object(ctypes, "WinDLL") as win_dll:
+            kernel = win_dll.return_value
+            kernel.CreateMutexW.side_effect = [None, 17]
+            kernel.WaitForSingleObject.return_value = 0
+            with patch.object(ctypes, "get_last_error", return_value=5):
+                with directory_lock(ROOT):
+                    pass
+            first, second = [call.args[2] for call in kernel.CreateMutexW.call_args_list]
+            self.assertTrue(first.startswith("Global\\ElectricityToolbox.Output."))
+            self.assertEqual(second, first.replace("Global", "Local", 1))
+            kernel.ReleaseMutex.assert_called_once_with(17)
+            kernel.CloseHandle.assert_called_once_with(17)
+            kernel.CreateMutexW.reset_mock(side_effect=True)
+            kernel.CreateMutexW.return_value = None
+            with patch.object(ctypes, "get_last_error", return_value=87):
+                with self.assertRaises(OSError):
+                    with directory_lock(ROOT):
+                        self.fail("unexpected lock")
+            kernel.CreateMutexW.assert_called_once()
+
+    def test_process_cleanup_stops_retrying_and_reports_pid(self):
+        from toolbox.tasks import CancellationToken, ProcessRunner
+
+        runner = ProcessRunner()
+        messages = []
+        with patch.object(runner, "terminate", side_effect=TimeoutError("清理未确认")) as terminate:
+            result = runner.run(
+                [sys.executable, "-c", "pass"],
+                cwd=ROOT, env=None, token=CancellationToken(), on_output=messages.append,
+            )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(terminate.call_count, 20)
+        self.assertRegex(messages[-1], r"PID \d+.*达到重试上限")
+        self.assertIsNone(runner.active_process)
+
     def test_original_navigation_labels_fit_windows_font_metrics(self):
         import tkinter as tk
         from tkinter import font, ttk

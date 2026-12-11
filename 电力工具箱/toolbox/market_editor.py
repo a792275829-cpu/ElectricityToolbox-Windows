@@ -1,9 +1,13 @@
 """Market input dialog using the toolbox's existing themed Tk widgets."""
 from __future__ import annotations
 
+from toolbox_log_console import user_error_text
+from toolbox_ui_palette import FORM_PADDING
+
 from datetime import timedelta
 import tkinter as tk
 from tkinter import messagebox, ttk
+from .ui.viewport import WheelAccumulator
 
 
 def market_module():
@@ -28,17 +32,20 @@ class MarketEditor(tk.Toplevel):
         self._market_views = []
         self.title("日前及实时市场补录")
         self.geometry("880x650")
-        self.minsize(800, 610)
+        self.minsize(620, 420)
         self.transient(parent.winfo_toplevel())
         self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda _event: self.close())
+        first_entry = None
         body = ttk.Frame(self, padding=18)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(2, weight=1)
-        ttk.Label(body, text="市场情况补录", style="PageTitle.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(body, text="网站有效值优先，手填补齐缺项；增减自动计算。", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(5, 14))
+        body.rowconfigure(1, weight=1)
+        ttk.Label(body, text="市场情况补录", style="PageTitle.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 14)
+        )
         tabs = ttk.Notebook(body)
-        tabs.grid(row=2, column=0, sticky="nsew")
+        tabs.grid(row=1, column=0, sticky="nsew")
         canvases = {}
         for period, name in (("day_ahead", "日前市场"), ("realtime", "实时市场")):
             viewport = ttk.Frame(tabs)
@@ -54,7 +61,7 @@ class MarketEditor(tk.Toplevel):
             horizontal = ttk.Scrollbar(viewport, orient="horizontal", command=canvas.xview)
             horizontal.grid(row=1, column=0, sticky="ew")
             canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-            page = ttk.Frame(canvas, padding=14)
+            page = ttk.Frame(canvas, padding=FORM_PADDING)
             item = canvas.create_window(0, 0, window=page, anchor="nw")
             page.bind("<Configure>", lambda _event, c=canvas: c.configure(scrollregion=c.bbox("all")))
             canvas.bind("<Configure>", lambda event, c=canvas, p=page, i=item:
@@ -76,34 +83,36 @@ class MarketEditor(tk.Toplevel):
                 for col, key in ((2, "value"), (3, "comparison")):
                     var = tk.StringVar(self, value=initial.get(period, {}).get(field.key, {}).get(key, ""))
                     pair[key] = var
-                    ttk.Entry(page, textvariable=var, width=12, justify="right").grid(row=row, column=col, padx=(0, 12))
+                    entry = ttk.Entry(page, textvariable=var, width=10, justify="right")
+                    entry.grid(row=row, column=col, padx=(0, 12))
+                    if first_entry is None:
+                        first_entry = entry
                     var.trace_add("write", self.schedule_refresh)
                 self.values[period][field.key] = pair
                 delta = tk.StringVar(self, value="—")
                 self.deltas[period][field.key] = delta
                 ttk.Label(page, textvariable=delta, width=13, anchor="e").grid(row=row, column=4, sticky="e")
             ttk.Button(page, text="清空本页", command=lambda p=period: self.clear(p)).grid(row=11, column=0, sticky="w", pady=(14, 0))
-        self.status = tk.StringVar(self, value="0 是有效值；煤机、气机填非负整数，均价允许负数。")
-        ttk.Label(body, textvariable=self.status, style="Muted.TLabel", wraplength=800).grid(row=3, column=0, sticky="w", pady=(12, 8))
+        self.status_label = ttk.Label(body, style="Alert.TLabel", wraplength=800)
         actions = ttk.Frame(body)
-        actions.grid(row=4, column=0, sticky="ew")
-        ttk.Button(actions, text="保存并返回", command=self.save).pack(side="right")
+        actions.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(actions, text="保存并返回", command=self.save, style="Primary.TButton").pack(side="right")
         ttk.Button(actions, text="取消", command=self.close).pack(side="right", padx=8)
+        wheel = WheelAccumulator()
         def scroll(event):
-            if event.num in (4, 5):
-                units = -1 if event.num == 4 else 1
-            else:
-                units = -int(event.delta / 120) if abs(event.delta) >= 120 else -int(event.delta)
-            canvases[tabs.select()].yview_scroll(units, "units")
+            units = wheel.units(int(event.delta))
+            if units:
+                canvases[tabs.select()].yview_scroll(units, "units")
             return "break"
-        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.bind(sequence, scroll)
+        self.bind("<MouseWheel>", scroll)
         # Point-sized fonts grow with display scaling; fixed pixel geometry
         # otherwise clips the last rows and the save/cancel controls.
         self._fit_to_content()
         self._fit_id = self.after_idle(self._fit_to_content)
         self.refresh()
         self.grab_set()
+        if first_entry is not None:
+            first_entry.focus_set()
 
     def _fit_to_content(self):
         self._fit_id = None
@@ -114,7 +123,7 @@ class MarketEditor(tk.Toplevel):
         width = min(max(880, self.winfo_reqwidth()), self.winfo_screenwidth() - 80)
         height = min(max(650, self.winfo_reqheight()), self.winfo_screenheight() - 100)
         self.geometry(f"{width}x{height}")
-        self.minsize(min(800, width), min(610, height))
+        self.minsize(min(620, width), min(420, height))
 
     def snapshot(self):
         return {"report_date": self.report_date.isoformat(), **{
@@ -137,14 +146,19 @@ class MarketEditor(tk.Toplevel):
                 for key, var in fields.items():
                     delta = result["deltas"][period][key]
                     var.set("—" if delta is None else f"{delta:+g}" if delta else "0")
-            self.status.set("0 是有效值；煤机、气机填非负整数，均价允许负数。切换报告日期会清空补录。")
+            self.status_label.grid_remove()
         except (ValueError, RuntimeError) as exc:
             for fields in self.deltas.values():
                 for var in fields.values():
                     var.set("—")
-            self.status.set(str(exc))
+            self.status_label.configure(text=str(exc))
+            self.status_label.grid(row=2, column=0, sticky="w", pady=(12, 0))
 
     def clear(self, period):
+        if not any(var.get() for pair in self.values[period].values() for var in pair.values()):
+            return
+        if not messagebox.askyesno("确认清空", "清空本页全部补录字段？", default="no", parent=self):
+            return
         for pair in self.values[period].values():
             for var in pair.values():
                 var.set("")
@@ -153,7 +167,7 @@ class MarketEditor(tk.Toplevel):
         try:
             data = self.kernel.normalize_manual_market(self.snapshot(), self.report_date)
         except (ValueError, RuntimeError) as exc:
-            messagebox.showerror("输入错误", str(exc), parent=self)
+            messagebox.showerror("输入错误", user_error_text(exc, fallback="请检查输入后重试。"), parent=self)
             return
         self.on_save(data)
         self.close()

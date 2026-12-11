@@ -39,6 +39,9 @@ class TopologyPackagingTests(unittest.TestCase):
                 state_root=base / "installed/state",
             )
             self.assertEqual((installed / TOPOLOGY).read_bytes(), (ROOT / TOPOLOGY).read_bytes())
+            for asset in ("editor_theme.css", "editor_dialog.js"):
+                asset_path = TOPOLOGY.parent / "tools" / asset
+                self.assertEqual((installed / asset_path).read_bytes(), (ROOT / asset_path).read_bytes())
             # Resolve the same default path as the GUI, using only installed code.
             # This fixture exports source/assets, not a compiled native runtime.
             environment = {**os.environ, "TOOLBOX_DOMAIN_BACKEND": "auto", "TOOLBOX_XLSX_BACKEND": "auto"}

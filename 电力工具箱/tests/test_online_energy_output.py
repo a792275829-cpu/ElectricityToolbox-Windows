@@ -16,6 +16,7 @@ from toolbox.runtime import ToolPaths, load_module
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLBOX_TEST_TAGS = ()
+HUADU = "广州花都区启帆新能源有限责任公司"
 
 
 class OnlineEnergyOutputTests(unittest.TestCase):
@@ -123,16 +124,17 @@ class OnlineEnergyOutputTests(unittest.TestCase):
             finally:
                 workbook.close()
 
-    def test_qingyuan_is_sorted_after_existing_companies(self):
-        names = [item['name'] for item in self.module.FALLBACK_COMPANIES] + ['清远电厂']
+    def test_get_companies_orders_known_companies_and_keeps_other_authorizations(self):
+        names = [item['name'] for item in self.module.FALLBACK_COMPANIES] + ['清远电厂', HUADU, '其他授权公司']
         companies = [{'tenantId': str(index), 'name': name} for index, name in enumerate(names)]
         context = mock.Mock()
         with mock.patch.object(self.module, 'parse_json_response', return_value={'data': list(reversed(companies))}):
             result = self.module.get_companies(context)
         self.assertEqual([item['name'] for item in result], names)
         self.assertEqual(self.module.display_company_name('清远电厂'), '清远')
+        self.assertEqual(self.module.display_company_name(HUADU), '花都')
 
-    def test_qingyuan_export_preserves_existing_blocks_and_reads_back_all_hours(self):
+    def test_huadu_export_preserves_existing_blocks_and_reads_back_all_hours(self):
         import openpyxl
 
         companies = [item['name'] for item in self.module.FALLBACK_COMPANIES]
@@ -141,6 +143,9 @@ class OnlineEnergyOutputTests(unittest.TestCase):
         for hour in range(24):
             for unit, value in (('#1', hour + 0.125), ('#2', 0.0 if hour == 0 else hour + 0.75)):
                 rows.append({'company': '清远电厂', 'unit': unit, 'time': f'{hour:02d}:00', 'onlineEle': value})
+        rows.extend(self.date_rows('2026-10-28', lambda *a: [
+            {'unitId': 'u', 'runDate': '2026-10-28', 'onlineEle': [1.25] * 24}],
+            companies=[{'tenantId': 'huadu', 'name': HUADU}]))
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)
             path = self.module.save_excel('2026-10-28', rows, output)
@@ -163,6 +168,9 @@ class OnlineEnergyOutputTests(unittest.TestCase):
                         self.assertEqual(cell.value, expected)
                         self.assertEqual(cell.number_format, 'General')
                 self.assertEqual(sheet['A189'].value, None)
+                self.assertEqual(sheet['A190'].value, '花都 实际上网电量（万千瓦时）')
+                self.assertEqual([sheet.cell(row, 1).value for row in range(192, 216)], [12.5] * 24)
+                self.assertEqual(sheet['A192'].number_format, 'General')
             finally:
                 workbook.close()
 
@@ -360,14 +368,66 @@ class OnlineEnergyOutputTests(unittest.TestCase):
 
     # ---- New Mac-aligned validation / empty-value / single-session coverage ----
 
-    def test_collect_date_rows_rejects_bad_unit_inventory(self):
-        with self.assertRaisesRegex(ValueError, "机组列表为空、缺少ID或ID重复"):
-            self.date_rows("2026-10-28", lambda *a: [], units=[])
-        with self.assertRaisesRegex(ValueError, "机组列表为空、缺少ID或ID重复"):
-            self.date_rows("2026-10-28", lambda *a: [], units=[{"unitName": "#1"}])
-        with self.assertRaisesRegex(ValueError, "机组列表为空、缺少ID或ID重复"):
-            self.date_rows("2026-10-28", lambda *a: [],
-                           units=[{"id": "u", "unitName": "#1"}, {"id": "u", "unitName": "#2"}])
+    def test_iter_detail_rows_filters_before_collecting_and_logs_other_companies_once(self):
+        module, context, session, browser, no_sleep = self.range_module(Mock())
+        known = {"tenantId": "huadu", "name": HUADU}
+        session.get_companies.return_value = [{"tenantId": "other", "name": "其他授权公司"}, known]
+        dates = ["2026-10-28", "2026-10-29"]
+        config = module.Config(request_delay_seconds=0)
+        with (browser, no_sleep, mock.patch.object(module, "log") as log,
+              mock.patch.object(module, "record_task_output") as record,
+              mock.patch.object(module, "collect_date_rows", return_value=[]) as collect):
+            self.assertEqual(list(module.iter_detail_rows(dates, config)), [(day, []) for day in dates])
+        self.assertEqual(collect.call_args_list, [mock.call(day, context, [known], config) for day in dates])
+        messages = [call.args[0] for call in log.call_args_list if "其他授权公司" in call.args[0]]
+        self.assertEqual(len(messages), 1)
+        for keyword in ("跳过", "无数据：", "数据缺失"):
+            self.assertNotIn(keyword, messages[0])
+        record.assert_not_called()
+
+    def test_collect_date_rows_warns_for_empty_huadu_and_exports_other_company(self):
+        module = self.module
+        context = Mock()
+        day = "2026-10-28"
+        companies = [
+            {"tenantId": "other", "name": "其他授权公司"},
+            {"tenantId": "huadu", "name": HUADU},
+            {"tenantId": "haimen", "name": "海门电厂"},
+        ]
+        for huadu_units in ([], [{"id": "new", "unitName": "花都光伏", "createTime": "2026-10-29"}]):
+            with (self.subTest(huadu_units=huadu_units),
+                  mock.patch.object(module, "switch_company") as switch,
+                  mock.patch.object(module, "get_units", side_effect=[huadu_units, [{"id": "u"}]]) as units,
+                  mock.patch.object(module, "fetch_fire_rows", return_value=[
+                      {"unitId": "u", "runDate": day, "onlineEle": [1.5] * 24}]) as fire,
+                  mock.patch.object(module, "fetch_energy_rows") as renewable,
+                  mock.patch.object(module, "fetch_qingyuan_rows") as qingyuan,
+                  mock.patch.object(module.time, "sleep"), mock.patch.object(module, "log") as log,
+                  mock.patch.object(module, "record_task_output") as record):
+                rows = module.collect_date_rows(day, context, companies, module.Config(request_delay_seconds=0))
+                self.assertEqual(switch.call_args_list, [mock.call(context, "huadu"), mock.call(context, "haimen")])
+                self.assertEqual(units.call_count, 2)
+                fire.assert_called_once_with(context, day, "haimen")
+                renewable.assert_not_called()
+                qingyuan.assert_not_called()
+                self.assertEqual(len(rows), 24)
+                self.assertEqual({(row["company"], row["onlineEle"]) for row in rows}, {("海门电厂", 1.5)})
+                record.assert_called_once()
+                warning, = record.call_args.kwargs["warnings"]
+                self.assertIn(f"{day} {HUADU}", warning)
+                self.assertIn("跳过", warning)
+                self.assertIn("无数据：", warning)
+                self.assertIn(mock.call(warning), log.call_args_list)
+                self.assertIn(mock.call("其他授权公司 未纳入上网电量导出配置，本次不采集。"), log.call_args_list)
+
+    def test_collect_date_rows_rejects_bad_unit_inventory_before_fetching(self):
+        for units in ([{"unitName": "#1"}], [{"id": "u", "unitName": "#1"}, {"id": "u", "unitName": "#2"}]):
+            with self.subTest(units=units), mock.patch.object(self.module, "record_task_output") as record:
+                fetch = Mock()
+                with self.assertRaisesRegex(ValueError, "机组列表缺少ID或ID重复"):
+                    self.date_rows("2026-10-28", fetch, units=units)
+                fetch.assert_not_called()
+                record.assert_not_called()
 
     def test_collect_date_rows_rejects_unknown_or_duplicate_units(self):
         units = [{"id": "u", "unitName": "#1"}]

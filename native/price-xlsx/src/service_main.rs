@@ -2,6 +2,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod service_process;
 mod windows_update;
+#[cfg(windows)]
+mod windows_update_progress;
 mod windows_delta;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -16,6 +18,7 @@ struct Task { value: Value, cancelled: Arc<AtomicBool>, cooperative: bool }
 struct State {
     tasks: HashMap<String, Task>, order: Vec<String>, requests: HashMap<String, (String, String)>,
     journal: VecDeque<Value>, sequence: u64, maintenance: bool,
+    completed: VecDeque<String>,
 }
 type Shared = Arc<Mutex<State>>;
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -71,7 +74,9 @@ fn transition(shared: &Shared, id: &str, mut phase: &str, mut result: Value, mut
         phase = "cancelled"; result = Value::Null; error = None;
     }
     let redacted_error = error.as_ref().map(|e| redact(e));
+    let mut completed = false;
     if let Some(task) = state.tasks.get_mut(id) {
+        completed = active(&task.value) && matches!(phase, "succeeded" | "failed" | "cancelled");
         task.value["state"] = json!(phase);
         task.value["result"] = result.clone();
         task.value["error"] = json!(redacted_error.clone());
@@ -79,6 +84,16 @@ fn transition(shared: &Shared, id: &str, mut phase: &str, mut result: Value, mut
         task.value["message"] = json!(redacted_error.clone().unwrap_or_else(||
             if phase == "succeeded" { redact(result["message"].as_str().unwrap_or("已完成")) }
             else if phase == "cancelled" { "任务已取消".to_string() } else { String::new() }));
+    }
+    if completed {
+        state.completed.push_back(id.to_owned());
+        if state.completed.len() > 50 {
+            if let Some(old) = state.completed.pop_front() {
+                state.tasks.remove(&old);
+                state.order.retain(|item| item != &old);
+                state.requests.retain(|_, (_, task_id)| task_id != &old);
+            }
+        }
     }
     if let Some(text) = &redacted_error { event_redacted(&mut state, id, "error", text); }
     event(&mut state, id, "state", phase);
@@ -153,7 +168,6 @@ fn run_worker(config: Config, shared: Shared, id: String, prepared: Value, reque
         let mut status = None;
         let mut result = None;
         let mut trace = String::new();
-        let mut no_data = None;
         let mut termination_error = None;
         let mut cancel_sent = false;
         while ended < 2 {
@@ -202,7 +216,6 @@ fn run_worker(config: Config, shared: Shared, id: String, prepared: Value, reque
                         if (!trace.is_empty() || line.contains("Traceback (most recent call last)")) && trace.len() < 16000 {
                             trace.extend(safe.chars().take(16000usize.saturating_sub(trace.chars().count())));
                         }
-                        if line.starts_with("无数据：") { no_data = Some(line.trim().to_string()); }
                         event_redacted(&mut shared.lock().unwrap(), &id, "log", &safe);
                     }
                 }
@@ -224,8 +237,7 @@ fn run_worker(config: Config, shared: Shared, id: String, prepared: Value, reque
             detail["action"] = request.get("action").cloned().unwrap_or(json!("run"));
             return Err(format!("子进程执行失败，退出码 {}{}", status.code().unwrap_or(-1), if trace.is_empty() { String::new() } else { format!("\n{trace}") }));
         }
-        let result = result.filter(|v| !v.is_null()).ok_or("业务进程未返回完成结果，请核对日志")?;
-        Ok(no_data.map(|message| json!({"message":message,"outputs":[]})).unwrap_or(result))
+        result.filter(|v| !v.is_null()).ok_or_else(|| "业务进程未返回完成结果，请核对日志".to_string())
     })();
     if let Some(owned) = owned_child.as_mut() {
         service_process::retry_cleanup(|| owned.cleanup(Duration::from_secs(2)), |error| {
@@ -288,6 +300,10 @@ fn call(config: &Config, shared: &Shared, closed: &AtomicBool, method: &str, par
     match method {
         "ping" => Ok(json!({"protocol":3,"ui":"headless","engine":"rust","workspace":config.workspace,"pid":std::process::id()})),
         "start" => start(config, shared, params, closed),
+        "retry" => {
+            let request = compatibility(config, "__prepare_retry", params)?;
+            start(config, shared, &request, closed)
+        }
         "tasks" => { let state = shared.lock().unwrap(); Ok(Value::Array(state.order.iter().map(|id| state.tasks[id].value.clone()).collect())) },
         "events" => {
             let cursor = match params.get("after") {

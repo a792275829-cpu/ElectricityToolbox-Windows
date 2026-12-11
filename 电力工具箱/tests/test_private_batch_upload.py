@@ -130,7 +130,7 @@ class PrivateBatchRegistrationTests(unittest.TestCase):
         fields = {field["key"]: field for field in tool["fields"]}
         self.assertEqual([c[0] for c in fields["unit"]["choices"]], ["海风", "鮀莲", "归湖", "东莞", "汕头", "海门"])
         self.assertEqual(fields["files"]["kind"], "files")
-        self.assertNotIn("power_source", fields)
+        self.assertIn(["国能日新", "国能日新"], fields["power_source"]["choices"])
         self.assertEqual([c[0] for c in fields["summary_type"]["choices"]], ["none", "formal", "temporary"])
         self.assertEqual([c[1] for c in fields["summary_type"]["choices"]],
                          ["非月度结算单", "正式账单", "临时账单"])
@@ -296,8 +296,12 @@ class PrivateBatchPageTests(unittest.TestCase):
         self.assertEqual("login", runner.call_args.kwargs["action"])
         self.assertIn("--login", runner.call_args.args[0])
 
-    def test_page_has_no_power_source_selector(self) -> None:
-        self.assertFalse(hasattr(self.page, "power_source"))
+    def test_page_passes_selected_power_source_to_uploader(self) -> None:
+        self.assertEqual(self.page.power_source.get(), "不适用")
+        self.page.power_source.set("国能日新")
+        self.page.selected_paths = [self.folder / "样本.xlsx"]
+        command = self.page.build_upload_command()
+        self.assertEqual(command[command.index("--power-source") + 1], "国能日新")
         self.assertFalse(hasattr(self.page, "source_buttons"))
 
 

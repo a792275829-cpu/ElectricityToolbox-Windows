@@ -76,18 +76,19 @@ class ProductionForecastTests(unittest.TestCase):
         self.assertEqual(3,summary['training_months'])
         self.assertEqual(.25,summary['model_weight'])
         self.assertIn('非有限值',summary['fallback_reason'])
+        self.assertIn('[降级告警]',summary['fallback_warning'])
         self.assertIsNone(summary['snapshot_cutoff'])
 
-    def test_fetch_failure_still_exports_historical_forecast(self):
+    def test_fetch_failure_stops_forecast(self):
         frame, _, _ = self.sample()
-        with tempfile.TemporaryDirectory() as folder, mock.patch(
-            'train_d1_forecast.fetch_forecast_snapshot',side_effect=TimeoutError('network timeout')
-        ) as fetch:
-            summary = self.run_forecast(frame,folder)
-            fetch.assert_called_once()
-            self.assertTrue((Path(folder)/'D+1日前电价.xlsx').is_file())
-        self.assertEqual(.25,summary['model_weight'])
-        self.assertEqual('TimeoutError',summary['snapshot_error_type'])
+        for error in (TimeoutError('network timeout'), PermissionError('token expired'), TypeError('bad result')):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as folder, mock.patch(
+                'train_d1_forecast.fetch_forecast_snapshot', side_effect=error
+            ) as fetch:
+                with self.assertRaises(type(error)):
+                    self.run_forecast(frame, folder)
+                fetch.assert_called_once()
+                self.assertFalse((Path(folder) / 'D+1日前电价.xlsx').exists())
 
     def test_historical_only_never_calls_remote_api(self):
         frame, _, _ = self.sample()
@@ -95,6 +96,41 @@ class ProductionForecastTests(unittest.TestCase):
             summary = self.run_forecast(frame,folder,use_future_inputs=False)
             fetch.assert_not_called()
         self.assertEqual(.25,summary['model_weight'])
+
+    def test_recursive_tail_matches_full_features_for_one_and_fifteen_days(self):
+        from gd_price_forecast.data import TARGET
+        from train_d1_forecast import _recursive_prediction, append_prediction_days, build_features
+
+        frame, _, _ = self.sample()
+        frame['日期'] += pd.Timestamp('2026-12-31') - frame['日期'].max()
+        options = dict(exogenous_mode='lagged', holidays=True)
+
+        def predict(_model, features):
+            return (features['price_lag_1d'] * .3 + features['price_lag_14d'] * .2
+                    + features['price_same_slot_mean_14d'] * .4
+                    + features['price_same_slot_std_14d'] * .1).to_numpy()
+
+        for backend in ('python', 'auto'):
+            with mock.patch.dict('os.environ', TOOLBOX_FEATURE_BACKEND=backend):
+                for count in (1, 15):
+                    with self.subTest(backend=backend, count=count):
+                        input_frame = append_prediction_days(frame, count)
+                        dates = list(pd.date_range('2027-01-01', periods=count))
+                        features, _, identity = build_features(input_frame, **options)
+                        working = input_frame.copy()
+                        expected = []
+                        for day in dates:
+                            full, _, keys = build_features(working, **options)
+                            rows = full.loc[keys['日期'].eq(day)]
+                            blended = .25 * predict(None, rows) + .75 * rows['price_lag_1d'].to_numpy()
+                            working.loc[working['日期'].eq(day), TARGET] = blended
+                            expected.extend(blended)
+                        with (mock.patch('train_d1_forecast.predict_model', side_effect=predict),
+                              mock.patch('train_d1_forecast.build_features', wraps=build_features) as rebuild):
+                            actual = _recursive_prediction(input_frame, None, .25, dates, options, (features, identity))
+                        np.testing.assert_allclose(actual['预测日前电价'], expected, rtol=0, atol=1e-12)
+                        self.assertEqual(rebuild.call_count, count - 1)
+                        self.assertTrue(all(len(call.args[0]) <= 46 * 96 for call in rebuild.call_args_list))
 
     def test_snapshot_requires_publications_for_every_field_and_canonical_slots(self):
         from gd_price_forecast.future_inputs import validate_forecast_snapshot

@@ -1,47 +1,30 @@
-"""Offline Chinese date types for report titles; only 2026 is configured."""
+"""Offline Chinese date types for report titles."""
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 
+from toolbox_calendar import BUILTIN_CALENDARS, load_calendars
 
 WEEKDAYS = "一二三四五六日"
 
 
-def _date_range(start: date, end: date) -> set[date]:
-    return {
-        start + timedelta(days=offset)
-        for offset in range((end - start).days + 1)
-    }
-
-
-# 国务院办公厅国办发明电〔2025〕7号：2026年部分节假日安排。
-HOLIDAYS_2026 = set().union(
-    _date_range(date(2026, 1, 1), date(2026, 1, 3)),
-    _date_range(date(2026, 2, 15), date(2026, 2, 23)),
-    _date_range(date(2026, 4, 4), date(2026, 4, 6)),
-    _date_range(date(2026, 5, 1), date(2026, 5, 5)),
-    _date_range(date(2026, 6, 19), date(2026, 6, 21)),
-    _date_range(date(2026, 9, 25), date(2026, 9, 27)),
-    _date_range(date(2026, 10, 1), date(2026, 10, 7)),
-)
-ADJUSTED_WORKDAYS_2026 = {
-    date(2026, 1, 4),
-    date(2026, 2, 14),
-    date(2026, 2, 28),
-    date(2026, 5, 9),
-    date(2026, 9, 20),
-    date(2026, 10, 10),
-}
+HOLIDAYS_2026 = set(BUILTIN_CALENDARS[2026].holidays)
+ADJUSTED_WORKDAYS_2026 = set(BUILTIN_CALENDARS[2026].adjusted_workdays)
 
 
 def _date_type(value: date) -> str | None:
     """Return a confirmed date type, or None when the year's calendar is missing."""
-    if value.year != 2026:
+    calendars = load_calendars()
+    current = calendars.get(value.year)
+    following = calendars.get(value.year + 1)
+    if following is not None and value in following.holidays:
+        return "节假日"
+    if current is None:
         return None
-    if value in ADJUSTED_WORKDAYS_2026:
+    if value in current.adjusted_workdays:
         return "调休工作日（补班）"
-    if value in HOLIDAYS_2026:
+    if value in current.holidays:
         return "节假日"
     if value.weekday() >= 5:
         return "周末休息日"

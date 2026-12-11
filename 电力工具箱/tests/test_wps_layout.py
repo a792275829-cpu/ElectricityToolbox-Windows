@@ -80,13 +80,13 @@ class WpsToolbarLayoutTests(unittest.TestCase):
 
         paths = ToolPaths(Path(__file__).resolve().parents[2])
         module = load_module("wps_responsive_toolbar_test", paths.wps_writer)
-        frame = module.WpsWriterFrame(root)
+        with mock.patch.object(module, "load_config", return_value={}):
+            frame = module.WpsWriterFrame(root)
         frame.pack(fill="both", expand=True)
         root.update()
 
         expected = {
-            "添加配置", "编辑", "复制", "删除", "上移", "下移",
-            "导入", "导出", "预览", "开始写入",
+            "添加配置", "编辑", "删除", "上移", "下移", "预览", "开始写入",
         }
         buttons = {
             str(widget.cget("text")): widget
@@ -95,30 +95,90 @@ class WpsToolbarLayoutTests(unittest.TestCase):
             and str(widget.cget("text")) in expected
         }
         self.assertEqual(expected, set(buttons))
+        more = frame.more_config_button
+        self.assertEqual(more.winfo_height(), buttons["删除"].winfo_height())
         left = frame.winfo_rootx()
         right = left + frame.winfo_width()
-        for text, button in buttons.items():
-            with self.subTest(button=text):
+        for button in (*buttons.values(), more):
+            with self.subTest(button=button.cget("text")):
                 self.assertTrue(button.winfo_ismapped())
                 self.assertGreaterEqual(button.winfo_rootx(), left)
                 self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), right)
 
-        checkbox = next(widget for widget in descendants(frame)
-                        if isinstance(widget, ttk.Checkbutton)
-                        and widget.cget("text") == "覆盖非空单元格")
-        # 随包默认配置为「只填空白单元格」，取消勾选才覆盖。
-        self.assertFalse(frame.overwrite.get())
-        self.assertTrue(checkbox.winfo_ismapped())
-        self.assertGreaterEqual(checkbox.winfo_rootx(), left)
-        self.assertLessEqual(checkbox.winfo_rootx() + checkbox.winfo_width(), right)
-        with mock.patch.object(module, "save_config") as save:
-            checkbox.invoke()
-        self.assertTrue(frame.overwrite.get())
-        self.assertTrue(save.call_args.args[0]["overwrite"])
+        def open_config_menu():
+            more.focus_force()
+            more.event_generate("<Down>")
+            root.update()
+            popup = more.grab_current()
+            self.assertIsInstance(popup, tk.Toplevel)
+            return popup, [widget for widget in descendants(popup) if isinstance(widget, ttk.Button)]
+
+        with mock.patch.object(frame, "import_config") as import_config:
+            popup, items = open_config_menu()
+            self.assertEqual(["复制所选配置", "导入配置", "导出配置"],
+                             [item.cget("text") for item in items])
+            self.assertTrue(all(item.cget("style") == "MenuItem.TButton" for item in items))
+            self.assertEqual(popup.winfo_rootx(), more.winfo_rootx())
+            self.assertIs(root.focus_get(), items[0])
+            items[0].event_generate("<Down>")
+            root.update()
+            self.assertIs(root.focus_get(), items[1])
+            items[1].event_generate("<Return>")
+            root.update()
+            import_config.assert_called_once_with()
+            self.assertFalse(popup.winfo_exists())
+            self.assertIs(root.focus_get(), more)
+
+        popup, items = open_config_menu()
+        items[0].event_generate("<Escape>")
+        root.update()
+        self.assertFalse(popup.winfo_exists())
+        self.assertIsNone(root.grab_current())
+
+        popup, _ = open_config_menu()
+        popup.event_generate("<ButtonPress-1>", x=-6, y=5)
+        root.update()
+        self.assertFalse(popup.winfo_exists())
+
+        self.assertFalse(any(isinstance(widget, ttk.Checkbutton)
+                             for widget in descendants(frame.execution_toolbar)))
+        frame.apply_runtime_config({"overwrite": False, "configs": []})
+        self.assertTrue(frame.current_runtime_config()["overwrite"])
+        region = module.RegionRow("源表", "A1", "B2", "目标表", "C3", "D4")
+        frame.configs = [module.DocumentConfig(f"配置 {index}", "", "", [region]) for index in range(3)]
+        frame.refresh_tree()
+        frame.select_config_indexes([0, 2])
+
+        for remote in (False, True):
+            with (
+                self.subTest(remote=remote),
+                mock.patch.object(frame, "task_registry", mock.Mock(remote_business=remote)),
+                mock.patch.object(frame, "selected_config_indexes", return_value=[0, 2]),
+                mock.patch.object(frame, "_local_operation") as local_operation,
+                mock.patch.object(frame, "_remote_write") as remote_write,
+                mock.patch.object(module.messagebox, "askyesno", side_effect=[False, True]) as confirm,
+            ):
+                operation, other = (remote_write, local_operation) if remote else (local_operation, remote_write)
+                buttons["开始写入"].invoke()
+                operation.assert_not_called()
+                self.assertEqual(confirm.call_args.kwargs["default"], module.messagebox.NO)
+                self.assertIn("公式", confirm.call_args.args[1])
+                self.assertIn("配置 0  目标表!C3:D4", confirm.call_args.args[1])
+                self.assertIn("配置 2  目标表!C3:D4", confirm.call_args.args[1])
+                buttons["预览"].invoke()
+                self.assertEqual(confirm.call_count, 1)
+                operation.assert_called_once_with([0, 2], preview=True)
+                operation.reset_mock()
+                buttons["开始写入"].invoke()
+                self.assertEqual(confirm.call_count, 2)
+                operation.assert_called_once_with([0, 2], preview=False)
+                other.assert_not_called()
 
         tree_top = frame.tree.winfo_rooty()
         tree_bottom = tree_top + frame.tree.winfo_height()
-        for text in ("添加配置", "编辑", "复制", "删除", "上移", "下移", "导入", "导出"):
+        self.assertLess(more.winfo_rooty(), tree_top)
+        self.assertLessEqual(more.winfo_rootx() + more.winfo_width(), right)
+        for text in ("添加配置", "编辑", "删除", "上移", "下移"):
             with self.subTest(toolbar_button=text):
                 self.assertLess(buttons[text].winfo_rooty(), tree_top)
         for text in ("预览", "开始写入"):
@@ -153,7 +213,7 @@ class WpsToolbarLayoutTests(unittest.TestCase):
 
         self.assertEqual(page.footer.winfo_manager(), "")
         self.assertEqual(page.actions.winfo_manager(), "")
-        self.assertIsNot(page.log_text, page.writer_frame.log_text)
+        self.assertIsNot(page.log_console.latest_label, page.writer_frame.log_console.latest_label)
 
         from toolbox_log_console import LogConsole
 

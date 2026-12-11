@@ -12,10 +12,10 @@ from toolbox.runtime import load_module
 TOOLBOX_TEST_TAGS = ("gui",)
 
 
-def load_writer():
+def load_writer(*, gui=False):
     return load_module(
         "wps_login_status_test",
-        Path(__file__).resolve().parents[2] / "wps自动/wps_excel_to_kdocs_gui.py",
+        Path(__file__).resolve().parents[2] / "wps自动" / ("wps_excel_to_kdocs_gui.py" if gui else "wps_operations.py"),
     )
 
 
@@ -192,7 +192,7 @@ class WpsLoginStatusUiTests(unittest.TestCase):
             self.root.withdraw()
         except tk.TclError as exc:
             self.skipTest(str(exc))
-        self.module = load_writer()
+        self.module = load_writer(gui=True)
         selector = mock.patch.object(self.module, "select_managed_cdp_url", side_effect=lambda url: url)
         self.select_endpoint = selector.start()
         self.addCleanup(selector.stop)

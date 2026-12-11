@@ -5,6 +5,19 @@ from tkinter import ttk
 import unittest
 import gc
 from pathlib import Path
+from types import SimpleNamespace
+
+
+class WheelAccumulatorTests(unittest.TestCase):
+    def test_preserves_small_deltas_and_drops_remainder_on_reversal(self):
+        from toolbox.ui.viewport import WheelAccumulator
+
+        wheel = WheelAccumulator()
+        self.assertEqual([wheel.units(30) for _ in range(4)], [0, 0, 0, -1])
+        self.assertEqual(wheel.units(240), -2)
+        self.assertEqual(wheel.units(60), 0)
+        self.assertEqual(wheel.units(-90), 0)
+        self.assertEqual(wheel.units(-30), 1)
 
 
 class CatalogTests(unittest.TestCase):
@@ -264,28 +277,72 @@ class WorkbenchTests(unittest.TestCase):
         self.root.destroy()
         app = ToolboxApp(page_factories={name: (lambda parent, _paths, _registry: tk.Frame(parent)) for name in PAGE_NAMES}, lazy_pages=True)
         self.root = app
-        self.assertFalse(hasattr(app, "search_entry"))
-        self.assertNotIn("今日概览", app.nav_buttons)
         visible_names = [widget.cget("text") for widget in app.navigation.pack_slaves() if isinstance(widget, ttk.Button)]
-        self.assertEqual([item.name for item in default_catalog()], visible_names)
+        self.assertEqual([item.name for item in default_catalog()],
+                         [label.removeprefix("❯ ") for label in visible_names])
+        self.assertEqual([f"❯ {app.current_page}"], [label for label in visible_names if label.startswith("❯ ")])
+        self.assertFalse(app.bind("<Control-f>"))
+        self.assertFalse(any(isinstance(widget, (ttk.Entry, ttk.Button))
+                             for widget in app.sidebar.winfo_children()))
 
     def test_auxiliary_panel_toggle_preserves_panels_and_expands_workspace(self) -> None:
-        from toolbox.app import PAGE_NAMES, ToolboxApp
+        from toolbox.app import DOCKED_RAIL_MIN_WIDTH, PAGE_NAMES, ToolboxApp
+        from toolbox.ui.viewport import RESIZE_SETTLE_MS
 
         self.root.destroy()
         app = ToolboxApp(page_factories={name: (lambda parent, _paths, _registry: tk.Frame(parent)) for name in PAGE_NAMES}, lazy_pages=True)
         self.root = app
-        app.update_idletasks()
+        wide = round(DOCKED_RAIL_MIN_WIDTH * app.window_scale)
+        minimum_width, minimum_height = app.minsize()
+
+        def settle_layout() -> None:
+            app.update()
+            settled = tk.BooleanVar(master=app)
+            app.after(RESIZE_SETTLE_MS + 30, settled.set, True)
+            app.wait_variable(settled)
+            app.update_idletasks()
+
+        app.update()
+        self.assertTrue(app.right_rail.winfo_ismapped())
+        self.assertEqual("隐藏辅助面板", app.rail_toggle.cget("text"))
+        app.geometry(f"{wide}x{minimum_height}")
+        settle_layout()
+        self.assertEqual("grid", app.right_rail.winfo_manager())
         previous_width = app.page_host.winfo_width()
         original_task_center = app.task_center
-        app.toggle_right_rail()
+        app.rail_toggle.invoke()
         app.update_idletasks()
         self.assertEqual("", app.right_rail.winfo_manager())
+        self.assertEqual("显示辅助面板", app.rail_toggle.cget("text"))
         self.assertGreater(app.page_host.winfo_width(), previous_width)
-        app.toggle_right_rail()
+        app.rail_toggle.invoke()
         app.update_idletasks()
         self.assertEqual("grid", app.right_rail.winfo_manager())
+        self.assertEqual("隐藏辅助面板", app.rail_toggle.cget("text"))
         self.assertIs(original_task_center, app.task_center)
+
+        # Briefly crossing the threshold and returning leaves the panel docked.
+        app._on_window_resize(SimpleNamespace(widget=app, width=wide - 1))
+        pending = app._rail_layout_after_id
+        self.assertIsNotNone(pending)
+        self.assertEqual("grid", app.right_rail.winfo_manager())
+        app._on_window_resize(SimpleNamespace(widget=app, width=wide))
+        self.assertIsNone(app._rail_layout_after_id)
+        self.assertNotIn(pending, app.tk.call("after", "info"))
+
+        app.geometry(f"{minimum_width}x{minimum_height}")
+        settle_layout()
+        self.assertEqual("place", app.right_rail.winfo_manager())
+        self.assertIs(original_task_center, app.task_center)
+        width_with_panel = app.page_host.winfo_width()
+        app.toggle_right_rail()
+        app.update()
+        self.assertEqual("", app.right_rail.winfo_manager())
+        self.assertEqual(width_with_panel, app.page_host.winfo_width())
+        app.show_right_rail()
+        app.show_right_rail()
+        app.update_idletasks()
+        self.assertEqual("place", app.right_rail.winfo_manager())
 
     def test_navigation_scroll_keeps_last_module_accessible_in_small_window(self) -> None:
         from toolbox.app import PAGE_NAMES, ToolboxApp
@@ -347,6 +404,31 @@ class TaskCenterTests(unittest.TestCase):
         selected = center.listbox.curselection()
         self.assertTrue(selected)
         self.assertEqual(selected_id, center._task_ids[selected[0]])
+        center.destroy()
+
+    def test_task_opens_its_source_and_cancel_requires_confirmation(self) -> None:
+        from unittest.mock import Mock, patch
+        from toolbox.runtime import TaskRegistry
+        from toolbox.tasks import TaskSnapshot, TaskState
+        from toolbox.ui import TaskCenter
+
+        registry = TaskRegistry()
+        registry._snapshots["source"] = TaskSnapshot(
+            "source", "正在抓取", state=TaskState.RUNNING, source_page="市场表更新",
+        )
+        open_page = Mock()
+        center = TaskCenter(self.root, registry, open_page=open_page)
+        center.listbox.selection_set(0)
+        event = Mock(type=tk.EventType.KeyPress)
+        center._open_selected(event)
+        open_page.assert_called_once_with("市场表更新")
+        with patch.object(registry, "cancel") as cancel, patch(
+            "toolbox.ui.task_center.messagebox.askyesno", side_effect=(False, True)
+        ):
+            center.cancel_selected()
+            cancel.assert_not_called()
+            center.cancel_selected()
+            cancel.assert_called_once_with("source")
         center.destroy()
 
     def test_cancel_button_is_disabled_for_finished_task(self) -> None:
@@ -422,7 +504,7 @@ class ModuleCacheTests(unittest.TestCase):
 
 
 class NavigationTimingTests(unittest.TestCase):
-    """右栏诊断区要能回答「切模块到底慢在哪」，且不能把右栏顶得上下跳。"""
+    """开发计时仍可读取，右栏运行诊断仅显示环境检查。"""
 
     def setUp(self) -> None:
         try:
@@ -463,7 +545,7 @@ class NavigationTimingTests(unittest.TestCase):
         app.request_page("出清结果汇总上传")
         app.after(120, app.quit)
         app.mainloop()
-        app.request_page("今日概览")
+        app.request_page("导出上网电量")
         app.after(120, app.quit)
         app.mainloop()
         self.assertGreaterEqual(len(app.navigation_timings), 2)
@@ -478,20 +560,18 @@ class NavigationTimingTests(unittest.TestCase):
         app = self.build_app()
         self.assertEqual("模块切换：暂无记录", app.navigation_summary())
 
-    def test_diagnostic_panel_height_does_not_move_when_timing_changes(self) -> None:
+    def test_navigation_timing_is_hidden_from_diagnostic_panel(self) -> None:
         app = self.build_app()
-        app.update_idletasks()
-        holder = app.diagnostic_center.nav_holder
-        initial = int(holder.cget("height"))
-        app.navigation_timings.extend(
-            {"module": "南方分公司电力市场日报", "cold": True, "ms": 1234.5, "window": "1920x1203"}
-            for _ in range(8)
-        )
-        app.diagnostic_center.refresh_navigation()
-        for _ in range(4):
-            app.update()
-        self.assertEqual(initial, int(holder.cget("height")))
-        self.assertEqual(initial, holder.winfo_height())
+        panel = app.diagnostic_center
+        before = tuple(panel.winfo_children())
+        app.request_page("出清结果汇总上传")
+        app.after(120, app.quit)
+        app.mainloop()
+        self.assertTrue(app.navigation_timings)
+        self.assertFalse(hasattr(panel, "nav_var"))
+        self.assertEqual(before, tuple(panel.winfo_children()))
+        self.assertNotIn("模块切换", panel.summary_var.get())
+        self.assertNotIn("模块切换", panel.report.summary())
 
 
 if __name__ == "__main__":

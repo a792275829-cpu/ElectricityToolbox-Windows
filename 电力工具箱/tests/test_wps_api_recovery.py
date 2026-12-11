@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -13,7 +14,7 @@ from toolbox.runtime import load_module
 def load_writer():
     return load_module(
         "wps_api_recovery_test",
-        Path(__file__).resolve().parents[2] / "wps自动" / "wps_excel_to_kdocs_gui.py",
+        Path(__file__).resolve().parents[2] / "wps自动" / "wps_operations.py",
     )
 
 
@@ -295,14 +296,11 @@ class WpsBrowserRecoveryTests(unittest.TestCase):
         prepared = self.mappings()
         log = mock.Mock()
         with mock.patch.object(self.page, "evaluate", side_effect=disappearing_api):
-            result = self.module.write_to_wps(self.page.url, prepared, log, browser_mode="cdp")
-        self.assertTrue(result["saved"])
+            warnings = self.module.run_prepared_writes(prepared, log, browser_mode="cdp", cdp_url="")
+        self.assertEqual(warnings, [])
         self.assertEqual(len(operations), 2)
-        self.assertEqual(len(result["results"]), 6)
         self.assertEqual(self.page.evaluate("() => [window.writes, window.saves]"), [6, 1])
         self.assertTrue(any("第 2/3 次" in call.args[0] for call in log.call_args_list))
-        for item, entry in zip(prepared, result["results"]):
-            self.assertEqual(self.module.compare_matrix(item.values, entry["value"], item.rows, item.cols), [])
         self.page.reload()
         for item in prepared:
             actual = self.module.read_online_range_values(
@@ -312,6 +310,45 @@ class WpsBrowserRecoveryTests(unittest.TestCase):
             self.assertEqual(actual, item.values)
         info = self.module.read_online_document_info(self.page.url, "cdp", "", lambda _: None)
         self.assertEqual(info, {"title": "WPS regression fixture", "sheets": ["目标"]})
+
+    def test_explicit_save_failure_is_not_replayed(self):
+        self.page.evaluate("() => { WPSOpenApi.save = async () => { window.saves++; return false; }; }")
+        with self.assertRaisesRegex(RuntimeError, '已确认 0/1.*WPS 未确认保存成功'):
+            self.module.run_prepared_writes(self.mappings()[:1], mock.Mock(), browser_mode="cdp", cdp_url="")
+        self.assertEqual(self.page.evaluate("() => [window.writes, window.saves]"), [1, 1])
+
+    def test_undefined_readback_cannot_confirm_blank_cell(self):
+        self.page.evaluate("""() => {
+            const saved = WPSOpenApi.save;
+            WPSOpenApi.save = async () => {
+                await saved();
+                testApp.Worksheets = () => ({Range: () => ({Value2: null, Text: ''})});
+            };
+        }""")
+        with self.assertRaisesRegex(RuntimeError, '已确认 0/1.*缺少完整回读值'):
+            self.module.run_prepared_writes(self.mappings()[2:3], mock.Mock(), browser_mode="cdp", cdp_url="")
+        self.assertEqual(self.page.evaluate("() => [window.writes, window.saves]"), [1, 1])
+
+    def test_default_overwrite_does_not_wait_for_existing_values(self) -> None:
+        item = self.mappings()[0]
+        self.page.evaluate("""() => {
+          const original = window.testApp.Worksheets;
+          window.testApp.Worksheets = name => ({Range: address => {
+            const range = original(name).Range(address);
+            const value = Object.getOwnPropertyDescriptor(range, 'Value');
+            Object.defineProperty(range, 'Value', {
+              get() { return window.writes ? value.get.call(this) : new Promise(() => {}); },
+              set: value.set,
+            });
+            return range;
+          }});
+        }""")
+        with mock.patch.multiple(self.module, WPS_INTERFACE_TIMEOUT_SECONDS=.1, WPS_OPERATION_TIMEOUT_SECONDS=2):
+            result = self.module.write_to_wps(self.page.url, [item], lambda _: None)
+        self.assertTrue(result['saved'])
+        self.assertEqual(result['results'][0]['value'], item.values[0][0])
+        self.page.reload()
+        self.assertEqual(self.page.evaluate("(address) => window.cells[address]", item.target_range), item.values[0][0])
 
     def test_skip_existing_preserves_values_and_formulas_after_reload(self) -> None:
         self.page.evaluate("""() => {
@@ -431,6 +468,26 @@ class WpsBrowserRecoveryTests(unittest.TestCase):
         self.assertEqual(entry['expected'], [[77, '文本'], [2, False]])
         self.assertEqual(entry['value'], entry['expected'])
 
+    def test_region_value_timeout_does_not_write_into_unchecked_cells(self):
+        self.page.evaluate("""() => {
+          const original = window.testApp.Worksheets;
+          window.testApp.Worksheets = name => ({Range: address => {
+            const range = original(name).Range(address);
+            if (address === 'A18:B19') {
+              Object.defineProperty(range, 'Value', {
+                get: () => new Promise(resolve => { window.finishValueRead = resolve; })
+              });
+            }
+            return range;
+          }});
+        }""")
+        with mock.patch.multiple(self.module, WPS_INTERFACE_TIMEOUT_SECONDS=.1, WPS_OPERATION_TIMEOUT_SECONDS=3):
+            with self.assertRaisesRegex(RuntimeError, '已有值：A18:B19.*结果待核对'):
+                self.module.write_to_wps(self.page.url, [self.mappings()[-1]], lambda _: None, overwrite=False)
+        self.page.evaluate("() => window.finishValueRead([[null, null], [null, null]])")
+        self.page.wait_for_timeout(150)
+        self.assertEqual(self.page.evaluate('() => [window.writes, window.saves]'), [0, 0])
+
     def test_skip_existing_fills_only_empty_cells_in_mixed_rectangle(self) -> None:
         self.page.evaluate("""() => {
           window.cells = {A18: 0, B18: '', A19: null, B19: false};
@@ -492,32 +549,95 @@ class WpsBrowserRecoveryTests(unittest.TestCase):
 
 
 class WpsOverwriteConfigTests(unittest.TestCase):
-    def test_service_forwards_option_and_verifies_preserved_values(self):
+    def test_service_overwrites_even_with_legacy_skip_option(self):
         import json
         from types import SimpleNamespace
         from toolbox.workflows import execute_wps
-        module = load_writer()
+        from wps自动 import wps_operations as module
+
         item = SimpleNamespace(index=1, kdocs_url='https://example.invalid/doc',
                                target_sheet='目标', target_range='A1', rows=1, cols=1, values=[[9]])
         config = {'overwrite': False, 'configs': [{'regions': []}]}
-        result = {'saved': True, 'results': [{'index': 1, 'expected': [[0]], 'value': 0, 'skipped': 1}]}
-        with (mock.patch('toolbox.workflows.load_module', return_value=module),
-              mock.patch.object(module, 'prepare_mappings', return_value=[item]),
+        result = {'saved': True, 'results': [{'index': 1, 'value': 9}]}
+        with (mock.patch.object(module, 'prepare_mappings', return_value=[item]),
               mock.patch.object(module, 'write_to_wps', return_value=result) as write):
-            execute_wps(SimpleNamespace(wps_writer=None), 'run',
+            execute_wps('run',
                         {'config': json.dumps(config), 'selected_indexes': '1'}, lambda _: None)
-            self.assertIs(write.call_args.kwargs['overwrite'], False)
+            self.assertIs(write.call_args.kwargs['overwrite'], True)
             result['results'][0]['value'] = 99
             with self.assertRaisesRegex(RuntimeError, '回读不一致'):
-                execute_wps(SimpleNamespace(wps_writer=None), 'run',
+                execute_wps('run',
                             {'config': json.dumps(config), 'selected_indexes': '1'}, lambda _: None)
 
-    def test_option_defaults_and_export_round_trip(self):
+    def test_legacy_option_cannot_disable_overwrite(self):
         from toolbox_wps_config import normalize_runtime_config, build_config_export, runtime_config_from_export_payload
         self.assertTrue(normalize_runtime_config({})['overwrite'])
-        config = {'overwrite': False, 'configs': [{'name': 'test', 'regions': []}]}
-        restored = runtime_config_from_export_payload(build_config_export(config))
-        self.assertFalse(restored['overwrite'])
+        for overwrite in (False, True):
+            with self.subTest(overwrite=overwrite):
+                config = {'overwrite': overwrite, 'configs': [{'name': 'test', 'regions': []}]}
+                restored = runtime_config_from_export_payload(build_config_export(config))
+                self.assertTrue(restored['overwrite'])
+                self.assertTrue(runtime_config_from_export_payload(
+                    {**build_config_export(config), 'overwrite': overwrite}
+                )['overwrite'])
+
+
+class WpsWriteConfirmationTests(unittest.TestCase):
+    def setUp(self):
+        self.module = load_writer()
+        self.item = self.module.PreparedMapping(1, 'https://example.invalid/1', 'source.xlsx',
+                                                '来源', 'A1', '目标', 'A1', 'A1', 1, 1, [['']])
+        self.log = mock.Mock()
+
+    def run_writes(self, prepared, responses):
+        with mock.patch.object(self.module, 'write_to_wps', side_effect=responses) as write:
+            self.write = write
+            return self.module.run_prepared_writes(prepared, self.log, browser_mode='cdp', cdp_url='')
+
+    def test_rejects_failed_save_and_malformed_results(self):
+        entry = {'index': 1, 'value': None}
+        cases = (
+            (False, [entry], '未确认保存'),
+            ('true', [entry], '未确认保存'),
+            (True, {}, '未返回区域'),
+            (True, [], '缺少回读结果'),
+            (True, [{'index': 1}], '缺少完整回读值'),
+            (True, [dict(entry, value=[])], '缺少完整回读值'),
+            (True, [dict(entry, value=[['', 'extra']])], '缺少完整回读值'),
+            (True, [entry, entry], '回读结果重复'),
+            (True, [entry, dict(entry, index=2)], '未知区域编号'),
+            (True, [dict(entry, index=True)], '未知区域编号'),
+        )
+        for saved, results, reason in cases:
+            with self.subTest(saved=saved, results=results):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self.run_writes([self.item], [{'saved': saved, 'results': results}])
+                self.write.assert_called_once()
+
+    def test_blank_and_complete_row_and_column_readbacks_are_valid(self):
+        row = replace(self.item, index=2, cols=2, values=[[1, '']])
+        column = replace(self.item, index=3, rows=2, values=[[False], [0]])
+        entries = [{'index': 3, 'value': [False, 0]}, {'index': 1, 'value': None},
+                   {'index': 2, 'value': [1, None]}]
+        self.assertEqual(self.run_writes([self.item, row, column], [{'saved': True, 'results': entries}]), [])
+        entries[0]['value'] = [0, 0]
+        with self.assertRaisesRegex(RuntimeError, '已确认 2/3.*第 3 个区域.*回读不一致'):
+            self.run_writes([self.item, row, column], [{'saved': True, 'results': entries}])
+        entries[1]['expected'] = [['other']]
+        entries[1]['value'] = 'other'
+        with self.assertRaisesRegex(RuntimeError, '第 1 个区域.*回读不一致'):
+            self.run_writes([self.item], [{'saved': True, 'results': entries[1:2]}])
+
+    def test_partial_completion_reports_verified_regions_and_stops_next_document(self):
+        second = replace(self.item, index=2, kdocs_url='https://example.invalid/2')
+        last_in_second = replace(second, index=3)
+        third = replace(self.item, index=4, kdocs_url='https://example.invalid/3')
+        verified_first = {'saved': True, 'results': [{'index': 1, 'value': None}]}
+        partial_second = {'saved': True, 'results': [{'index': 2, 'value': None}]}
+        with self.assertRaisesRegex(RuntimeError, '第 2 份目标表格.*已确认 2/4.*第 3 个区域.*缺少回读'):
+            self.run_writes([self.item, second, last_in_second, third], [verified_first, partial_second])
+        self.assertEqual([call.args[0] for call in self.write.call_args_list], [self.item.kdocs_url, second.kdocs_url])
+        self.log.assert_any_call('第 1/3 份目标表格已保存，1 个区域回读核对一致。')
 
 
 if __name__ == "__main__":

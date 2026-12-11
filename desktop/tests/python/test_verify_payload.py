@@ -4,11 +4,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from shutil import copy2
 from unittest import mock
+
+TOOLBOX_TEST_TAGS = ()
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "packaging/windows"))
@@ -36,6 +40,15 @@ class PayloadVerifyTests(unittest.TestCase):
         self.runtime = self.root / "desktop/src-tauri/payload/runtime/python/python.exe"
         self.runtime.parent.mkdir(parents=True)
         self.runtime.write_bytes(b"MZruntime")
+        self.business_source = self.root / "toolbox_sample.py"
+        self.business_source.write_text("VALUE = 1\n", encoding="utf-8")
+        self.app = self.manifest.parent / "app"
+        self.packaged_source = self.app / self.business_source.name
+        copy2(self.business_source, self.packaged_source)
+        (self.root / ".gitignore").write_text("desktop/src-tauri/payload/\n", encoding="utf-8")
+        self.git("init", "--quiet")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Build inputs")
         self.write_manifest("0.1.35", hashlib.sha256(self.helper.read_bytes()).hexdigest())
         patch = mock.patch.object(verify_payload, "runtime_version", return_value=PINNED)
         patch.start()
@@ -44,10 +57,21 @@ class PayloadVerifyTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def write_manifest(self, version, helper_hash):
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Payload Test", "-c", "user.email=payload@example.invalid",
+             "-c", "commit.gpgsign=false", *args], cwd=self.root, text=True,
+        ).strip()
+
+    def write_manifest(self, version, helper_hash, *, development=False):
+        digest = hashlib.sha256(self.packaged_source.read_bytes()).hexdigest()
         self.manifest.write_text(json.dumps({
             "version": version, "layout": 2,
-            "files": {"电力工具箱/bin/toolbox-service.exe": helper_hash},
+            "source": {"commit": self.git("rev-parse", "HEAD"), "development": development,
+                       "dirty": bool(self.git("status", "--porcelain"))},
+            "source_files": {self.business_source.name: digest},
+            "files": {"电力工具箱/bin/toolbox-service.exe": helper_hash,
+                      self.business_source.name: digest},
         }), encoding="utf-8")
 
     def test_freshly_rebuilt_payload_passes(self):
@@ -61,6 +85,41 @@ class PayloadVerifyTests(unittest.TestCase):
     def test_helper_replaced_without_rebuilding_manifest_is_rejected(self):
         self.helper.write_bytes(b"MZtampered")
         with self.assertRaisesRegex(RuntimeError, "哈希不一致"):
+            verify_payload.verify(self.root)
+
+    def test_same_version_payload_from_previous_commit_is_rejected(self):
+        self.business_source.write_text("VALUE = 2\n", encoding="utf-8")
+        self.git("add", self.business_source.name)
+        self.git("commit", "--quiet", "-m", "Update business source")
+        with self.assertRaisesRegex(RuntimeError, "来源提交与当前 Git HEAD 不一致"):
+            verify_payload.verify(self.root)
+
+    def test_development_build_accepts_dirty_checkout_but_rejects_stale_source(self):
+        self.business_source.write_text("VALUE = 2\n", encoding="utf-8")
+        copy2(self.business_source, self.packaged_source)
+        self.write_manifest("0.1.35", hashlib.sha256(self.helper.read_bytes()).hexdigest(), development=True)
+        self.assertIn("PAYLOAD_FRESH=OK", verify_payload.verify(self.root, development_build=True))
+        self.business_source.write_text("VALUE = 3\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "源码内容已变更"):
+            verify_payload.verify(self.root, development_build=True)
+
+    def test_formal_verification_rejects_development_payload(self):
+        self.write_manifest("0.1.35", hashlib.sha256(self.helper.read_bytes()).hexdigest(), development=True)
+        with self.assertRaisesRegex(RuntimeError, "来源构建模式"):
+            verify_payload.verify(self.root)
+
+    def test_incomplete_manifest_is_rejected_even_if_file_is_also_missing(self):
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        del manifest["files"][self.business_source.name]
+        del manifest["source_files"][self.business_source.name]
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        self.packaged_source.unlink()
+        with self.assertRaisesRegex(RuntimeError, "源码文件清单已变更.*toolbox_sample"):
+            verify_payload.verify(self.root)
+
+    def test_managed_business_file_hash_is_verified(self):
+        self.packaged_source.write_text("VALUE = 2\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "哈希不一致.*toolbox_sample"):
             verify_payload.verify(self.root)
 
     def test_helper_older_than_rust_source_is_rejected(self):

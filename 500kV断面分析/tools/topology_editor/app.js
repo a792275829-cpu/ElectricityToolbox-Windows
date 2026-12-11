@@ -6,6 +6,13 @@ let data, selected = null, edge = null, source = null, pending = null, mode = 's
 let step = 'diagram', mapIdentity = null, mapURL = null;
 const skipped = new Set();
 let dirty = false, busy = false, undo = [], redo = [], drag = null, gesture = null;
+let savedState = '已加载保存的拓扑';
+let saveActivity = '';
+function renderSaveState() {
+  const status = $('saveState');
+  const text = saveActivity || (dirty ? '有未保存修改' : savedState);
+  if (status.textContent !== text) status.textContent = text;
+}
 let view = {x: 0, y: 0, k: .12}, fitScale = .12, autoFit = true, drawQueued = false, lastPoint;
 const checked = new Set(), measure = document.createElement('canvas').getContext('2d');
 measure.font = '18px sans-serif';
@@ -21,7 +28,14 @@ const point = event => { const r = svg.getBoundingClientRect(); return {x:event.
 const world = p => ({x:Math.max(0, Math.min(dimensions().width,(p.x-view.x)/view.k)), y:Math.max(0,Math.min(dimensions().height,(p.y-view.y)/view.k))});
 const gesturePoint = event => {const p=point(event);return Number.isFinite(p.x)&&Number.isFinite(p.y)&&p.x>=0&&p.y>=0&&p.x<=svg.clientWidth&&p.y<=svg.clientHeight?p:lastPoint||{x:svg.clientWidth/2,y:svg.clientHeight/2};};
 function scheduleDraw(){if(!drawQueued){drawQueued=true;requestAnimationFrame(()=>{drawQueued=false;draw();});}}
-const notice = text => { $('notice').textContent = text; };
+function notice(text, kind = 'info') {
+  const status = $('notice'), error = $('errorNotice');
+  status.hidden = kind === 'error';
+  error.hidden = kind !== 'error';
+  status.dataset.kind = kind;
+  status.textContent = kind === 'error' ? '' : text;
+  error.textContent = kind === 'error' ? text : '';
+}
 const sEl = (name, attrs) => {const e=document.createElementNS(ns,name);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);return e;};
 const button = (text, action) => {const b=document.createElement('button');b.textContent=text;b.onclick=action;return b;};
 const overlaps = (a,b) => a[0]<b[2]+3 && b[0]<a[2]+3 && a[1]<b[3]+3 && b[1]<a[3]+3;
@@ -33,21 +47,35 @@ async function api(path, body, raw=false, name='') {
   const options={headers:{'X-Editor-Token':token}};
   if(body!==undefined){options.method='POST';options.body=raw?body:JSON.stringify(body);options.headers['Content-Type']=raw?'application/octet-stream':'application/json';}
   if(name)options.headers['X-File-Name']=encodeURIComponent(name);
-  const response=await fetch('/api/'+path,options), result=await response.json();
-  if(!response.ok)throw new Error(result.error || '本机编辑服务不可用');
+  let response;
+  try {
+    response = await fetch('/api/' + path, options);
+  } catch (error) {
+    console.error('本机编辑服务连接失败', path, error);
+    throw new Error('无法连接本机编辑服务。请确认工具箱仍在运行，再重试。');
+  }
+  let result;
+  try {
+    result = await response.json();
+    if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Invalid JSON response');
+  } catch (error) {
+    console.error('本机编辑服务响应异常', path, response.status, error);
+    throw new Error('本机编辑服务返回异常。请保留当前页面，恢复服务后重试。');
+  }
+  if(!response.ok)throw new Error(typeof result.error === 'string' && result.error || '本机编辑服务暂不可用，请重试。');
   return result;
 }
-function markDirty() { dirty=true; api('status',{dirty:true}).catch(()=>{}); }
+function markDirty() { dirty=true; saveActivity=''; renderSaveState(); api('status',{dirty:true}).catch(()=>{}); }
 function remember() {undo.push(clone(data));undo=undo.slice(-40);redo=[];}
 async function transaction(change) {
   if(busy)return false;
   const proposed=clone(data); change(proposed);
   busy=true;renderButtons();
   try {await api('validate',{data:proposed});remember();data=proposed;markDirty();render();return true;}
-  catch(e){notice(e.message);return false;}finally{busy=false;renderButtons();}
+  catch(e){notice(e.message,'error');return false;}finally{busy=false;renderButtons();}
 }
 function renderButtons() {
-  for(const id of ['autoLabel','nextCandidate','acceptCandidate','rejectCandidate','save','apply','importPrices','importJson','reload','importMap','stepMap','stepReview','stepDiagram'])$(id).disabled=busy || !data;
+  for(const id of ['autoLabel','nextCandidate','acceptCandidate','rejectCandidate','save','apply','importPrices','importJson','export','reload','importMap','stepMap','stepReview','stepDiagram'])$(id).disabled=busy || !data;
   $('undo').disabled=busy || !undo.length;$('redo').disabled=busy || !redo.length;
   $('delete').disabled=busy || !(selected || edge);
   const currentEdge=data?.edges.find(e=>key(e)===edge);
@@ -110,6 +138,7 @@ function inspector() {
   }
 }
 function render() {
+  renderSaveState();
   if(!data)return;
   document.querySelector('main').classList.toggle('hasSelection',Boolean(node(selected)||edge));
   $('mapEmpty').hidden=step==='diagram'||Boolean(data.base_map);
@@ -123,6 +152,7 @@ function render() {
 function draw() {
   if(!data)return;
   const focused=document.activeElement?.getAttribute('data-node');
+  const focusedEdge=document.activeElement?.getAttribute('data-edge');
   // Scale glyphs with the diagram, using readable sizes at the full-map view.
   const size=step==='diagram'?view.k/fitScale:Math.max(.7,Math.min(1.4,view.k/fitScale)), radius=8*size, font=18*size, gap=13*size;
   const image=$('baseImage');image.setAttribute('width',dimensions().width*view.k);image.setAttribute('height',dimensions().height*view.k);
@@ -135,9 +165,15 @@ function draw() {
     if(step!=='diagram'&&!data.base_map)continue;
     if(data.base_map&&(step==='map'||step==='diagram'&&!e.reviewed||step==='review'&&key(e)!==edge&&![e.a,e.b].includes(selected)))continue;
     const a=node(e.a),b=node(e.b);if(!visible(a)||!visible(b))continue;
-    const group=sEl('g',{'data-edge':key(e)}),attrs={x1:anchor(a).x*view.k,y1:anchor(a).y*view.k,x2:anchor(b).x*view.k,y2:anchor(b).y*view.k};
+    const group=sEl('g',{'data-edge':key(e),tabindex:0,role:'button','aria-label':`线路：${label(a)} — ${label(b)}`}),attrs={x1:anchor(a).x*view.k,y1:anchor(a).y*view.k,x2:anchor(b).x*view.k,y2:anchor(b).y*view.k};
     group.append(sEl('line',{...attrs,class:'edgeHit'}),sEl('line',{...attrs,'stroke-width':(edge===key(e)?3:2)*size,class:'edge'+(edge===key(e)?' active':'')+(e.kind==='transformer'?' transformer':'')+(data.base_map&&!e.reviewed?' unreviewed':'')}));
-    group.addEventListener('pointerdown',event=>{event.stopPropagation();if(mode==='select')chooseEdge(key(e));});$('edges').append(group);
+    group.addEventListener('pointerdown',event=>{event.stopPropagation();if(mode==='select')chooseEdge(key(e));});
+    group.addEventListener('keydown',event=>{
+      if(event.key==='Enter'||event.key===' '){
+        event.preventDefault();chooseEdge(key(e));
+        [...$('edges').children].find(item=>item.dataset.edge===key(e))?.focus({preventScroll:true});
+      }
+    });$('edges').append(group);
   }
   let values=step!=='diagram'&&!data.base_map?[]:data.nodes.filter(visible);
   if(step!=='diagram'&&data.base_map){
@@ -159,13 +195,14 @@ function draw() {
     g.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();chooseNode(n.id);}});$('nodes').append(g);
   }
   if(focused){const target=[...$('nodes').children].find(e=>e.getAttribute('data-node')===focused);target?.focus({preventScroll:true});}
+  if(focusedEdge){[...$('edges').children].find(e=>e.dataset.edge===focusedEdge)?.focus({preventScroll:true});}
   if(source&&pending){const a=node(source),b=node(pending.b);$('preview').append(sEl('line',{x1:anchor(a).x*view.k,y1:anchor(a).y*view.k,x2:anchor(b).x*view.k,y2:anchor(b).y*view.k,class:'preview','stroke-width':3*size}));}
 }
 function fit() {
-  if(!data||svg.clientWidth<20||svg.clientHeight<20)return;
+  if(!data||!svg.clientWidth||!svg.clientHeight)return;
   const points=step!=='diagram'&&data.base_map?[{x:0,y:0},{x:data.base_map.width,y:data.base_map.height}]:data.nodes.filter(visible).map(anchor);if(!points.length)return;
   const xs=points.map(p=>p.x),ys=points.map(p=>p.y),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
-  view.k=Math.min((svg.clientWidth-100)/Math.max(300,x1-x0),(svg.clientHeight-70)/Math.max(300,y1-y0));
+  view.k=Math.min(Math.max(1, svg.clientWidth-100)/Math.max(300,x1-x0),Math.max(1, svg.clientHeight-70)/Math.max(300,y1-y0));
   fitScale=view.k;view.x=(svg.clientWidth-(x0+x1)*view.k)/2;view.y=(svg.clientHeight-(y0+y1)*view.k)/2;autoFit=true;draw();
 }
 function zoom(factor,x=svg.clientWidth/2,y=svg.clientHeight/2) {
@@ -189,14 +226,45 @@ function chooseEdge(value) {if(step==='map'){step='review';$('filter').value='al
 function validateConnection(){const invalid=pending&&node(pending.a).voltage!==node(pending.b).voltage&&$('connectionKind').value==='line';$('confirmConnection').disabled=invalid;$('connectionHint').textContent=invalid?'两端电压不同，请核对并选择“站内变压器”。':'点击确认才新增线路，取消不会修改拓扑。';}
 async function commitNode(){const n=node(selected);if(!n)return true;const patch={name:$('name').value.trim(),city:$('city').value.trim(),voltage:$('voltage').value?Number($('voltage').value):null};if(Object.entries(patch).every(([k,v])=>n[k]===v))return true;return transaction(d=>{const target=d.nodes.find(o=>o.id===n.id);if(!('source_voltage'in target))target.source_voltage=target.voltage;Object.assign(target,patch,{voltage_override:patch.voltage});if(d.base_map)d.schematic_generated=false;});}
 async function save(apply=false) {
-  if(busy||!await commitNode())return;busy=true;renderButtons();
-  try{const result=await api(apply?'apply':'save',{data});data=result.data;dirty=false;render();notice(apply?`已应用到分析：${result.nodes}个500kV节点、${result.edges}条线路。`:'草稿已保存，可关闭页面。');}
-  catch(e){notice(e.message);}finally{busy=false;renderButtons();}
+  if (busy || !await commitNode() || busy) return;
+  busy = true;
+  saveActivity = apply ? '正在应用到分析…' : '正在保存草稿…';
+  renderSaveState();
+  renderButtons();
+  notice(saveActivity);
+  try {
+    const result = await api(apply ? 'apply' : 'save', {data});
+    data = result.data;
+    dirty = false;
+    saveActivity = '';
+    savedState = apply ? '已应用到分析' : '草稿已保存';
+    render();
+    notice(apply ? `已应用到分析：${result.nodes}个500kV节点、${result.edges}条线路。` : '草稿已保存，可关闭页面。', 'success');
+  } catch (error) {
+    saveActivity = apply ? '应用失败' : '保存失败';
+    notice(`${saveActivity}：${error.message}`, 'error');
+  } finally {
+    busy = false;
+    renderSaveState();
+    renderButtons();
+  }
 }
 svg.addEventListener('wheel',event=>{event.preventDefault();if(!data||gesture)return;const p=point(event),unit=event.deltaMode===1?16:event.deltaMode===2?svg.clientHeight:1;
-  if(event.ctrlKey||event.metaKey)zoom(Math.exp(Math.max(-1,Math.min(1,-event.deltaY*unit*.003))),p.x,p.y);
-  else{view.x-=event.deltaX*unit;view.y-=event.deltaY*unit;autoFit=false;scheduleDraw();}
+  if(event.shiftKey||(!event.deltaY&&event.deltaX)){view.x-=(event.deltaX||event.deltaY)*unit;autoFit=false;scheduleDraw();}
+  else zoom(Math.exp(Math.max(-1,Math.min(1,-event.deltaY*unit*.003))),p.x,p.y);
 },{passive:false});
+svg.addEventListener('keydown', event => {
+  if (!data || event.target !== svg) return;
+  const offsets = {ArrowLeft:[32,0], ArrowRight:[-32,0], ArrowUp:[0,32], ArrowDown:[0,-32]};
+  const offset = offsets[event.key];
+  if (offset) {
+    view.x += offset[0]; view.y += offset[1]; autoFit = false; scheduleDraw();
+  } else if (event.key === '+' || event.key === '=') zoom(1.3);
+  else if (event.key === '-') zoom(1 / 1.3);
+  else if (event.key === 'Home') fit();
+  else return;
+  event.preventDefault();
+});
 svg.addEventListener('gesturestart',event=>{event.preventDefault();gesture={scale:event.scale||1};},{passive:false});
 svg.addEventListener('gesturechange',event=>{event.preventDefault();if(!gesture||!data)return;const p=gesturePoint(event);zoom(event.scale/gesture.scale,p.x,p.y);gesture.scale=event.scale;},{passive:false});
 svg.addEventListener('gestureend',event=>{event.preventDefault();gesture=null;},{passive:false});
@@ -224,7 +292,18 @@ svg.addEventListener('pointerup',async event=>{
 });
 svg.addEventListener('pointercancel',()=>{if(drag?.type==='node'){const n=node(drag.id);if(step==='map'&&!n.map_anchor&&n.map_candidate)n.map_candidate.point=drag.before;else n[step==='diagram'?'anchor':'map_anchor']=drag.before;}drag=null;draw();});
 let previousSize;
-new ResizeObserver(()=>{const size={w:svg.clientWidth,h:svg.clientHeight};if(autoFit)fit();else if(previousSize){view.x+=(size.w-previousSize.w)/2;view.y+=(size.h-previousSize.h)/2;draw();}previousSize=size;}).observe(svg);
+new ResizeObserver(() => {
+  const size = {w: svg.clientWidth, h: svg.clientHeight};
+  if (!size.w || !size.h) return;
+  if (previousSize) {
+    view.x += (size.w - previousSize.w) / 2;
+    view.y += (size.h - previousSize.h) / 2;
+    scheduleDraw();
+  } else {
+    fit();
+  }
+  previousSize = size;
+}).observe(svg);
 $('fit').onclick=fit;$('zoomIn').onclick=()=>zoom(1.3);$('zoomOut').onclick=()=>zoom(1/1.3);
 function locateSelection(){
   const e=data.edges.find(e=>key(e)===edge),values=node(selected)?[node(selected)]:e?[node(e.a),node(e.b)]:[];
@@ -262,11 +341,27 @@ $('unreviewEdge').onclick=()=>transaction(d=>{d.edges.find(e=>key(e)===edge).rev
 $('save').onclick=()=>save();$('apply').onclick=()=>save(true);
 $('undo').onclick=()=>{if(!undo.length||busy)return;const revision=data.revision;redo.push(clone(data));data=undo.pop();data.revision=revision;markDirty();selected=null;edge=null;cancelConnect();render();notice('已撤销。');};
 $('redo').onclick=()=>{if(!redo.length||busy)return;const revision=data.revision;undo.push(clone(data));data=redo.pop();data.revision=revision;markDirty();selected=null;edge=null;render();notice('已重做。');};
-$('delete').onclick=async()=>{if(!confirm('删除所选节点及其相连线路，或删除所选线路？可以撤销。'))return;const id=selected,value=edge;await transaction(d=>{if(id){d.nodes=d.nodes.filter(n=>n.id!==id);d.edges=d.edges.filter(e=>e.a!==id&&e.b!==id);}else d.edges=d.edges.filter(e=>key(e)!==value);});selected=null;edge=null;render();};
+$('delete').onclick = async () => {
+  const id = selected, value = edge;
+  if (!await confirmEditorAction('删除所选节点及其相连线路，或删除所选线路？可以撤销。', '确认删除')) return;
+  if (id !== selected || value !== edge) return;
+  if (await transaction(draft => {
+    if (id) {
+      draft.nodes = draft.nodes.filter(n => n.id !== id);
+      draft.edges = draft.edges.filter(e => e.a !== id && e.b !== id);
+    } else {
+      draft.edges = draft.edges.filter(e => key(e) !== value);
+    }
+  })) {
+    selected = null;
+    edge = null;
+    render();
+  }
+};
 $('cleanMissing').onclick=async()=>{
   const ids=new Set(data.nodes.filter(n=>!n.present).map(n=>n.id));
   const edges=data.edges.filter(e=>ids.has(e.a)||ids.has(e.b)).length;
-  if(!ids.size||!confirm(`清理${ids.size}个缺失节点及其${edges}条关联线路？可撤销；重新导入时作为新增节点处理。`))return;
+  if(!ids.size||!await confirmEditorAction(`清理 ${ids.size} 个缺失节点及其 ${edges} 条关联线路？可以撤销。重新导入时，这些节点会作为新增节点处理。`, '确认清理'))return;
   if(await transaction(d=>{d.nodes=d.nodes.filter(n=>!ids.has(n.id));d.edges=d.edges.filter(e=>!ids.has(e.a)&&!ids.has(e.b));})){
     for(const id of ids)checked.delete(id);if(ids.has(selected))selected=null;edge=null;cancelConnect();render();notice('缺失节点及关联线路已清理，可撤销。');
   }
@@ -287,13 +382,46 @@ $('comparePrices').onclick=()=>{
   $('pricesDialog').showModal();
 };
 $('place').onclick=()=>{const ids=data.nodes.filter(n=>!n.anchor&&(checked.has(n.id)||n.id===selected)).map(n=>n.id);const cols=Math.ceil(Math.sqrt(ids.length*data.image.width/data.image.height)),rows=Math.ceil(ids.length/cols);transaction(d=>{ids.forEach((id,i)=>{d.nodes.find(n=>n.id===id).anchor={x:(i%cols+1)*d.image.width/(cols+1),y:(Math.floor(i/cols)+1)*d.image.height/(rows+1)};});});};
-async function resolve(old){if(!selected||busy)return;busy=true;renderButtons();try{const result=await api('resolve',{data,candidate:selected,old});remember();data=result.data;selected=result.selected;markDirty();render();notice('价格节点已确认。');}catch(e){notice(e.message);}finally{busy=false;renderButtons();}}
+async function resolve(old){if(!selected||busy)return;busy=true;renderButtons();try{const result=await api('resolve',{data,candidate:selected,old});remember();data=result.data;selected=result.selected;markDirty();render();notice('价格节点已确认。');}catch(e){notice(e.message,'error');}finally{busy=false;renderButtons();}}
 $('resolveOld').onclick=()=>resolve($('oldNode').value);$('resolveNew').onclick=()=>resolve(null);
-$('export').onclick=async()=>{if(!data||busy)return;const committed=await commitNode();let backup=data;try{backup=(await api('backup',{data})).data;}catch(e){if(data.base_map)notice('已导出标注数据，但无法附带底图；恢复时需重新导入同一底图。');}
-  const blob=new Blob([JSON.stringify(backup,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='500和220kV拓扑.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);if(!committed)notice('已导出图中已有数据；未应用的属性输入未包含，请另行保留。');};
+$('export').onclick = async () => {
+  if (!data || busy) return;
+  const committed = await commitNode();
+  const control = $('export');
+  busy = true;
+  control.setAttribute('aria-busy', 'true');
+  renderButtons();
+  notice('正在准备拓扑备份…');
+  try {
+    let backup = data;
+    let missingBasemap = false;
+    try {
+      backup = (await api('backup', {data})).data;
+    } catch (error) {
+      missingBasemap = Boolean(data.base_map);
+    }
+    const blob = new Blob([JSON.stringify(backup, null, 2)], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const download = document.createElement('a');
+    download.href = url;
+    download.download = '500和220kV拓扑.json';
+    download.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const notes = [];
+    if (missingBasemap) notes.push('恢复时需重新导入同一底图。');
+    if (!committed) notes.push('备份使用图中数据，请另行保留未应用的属性输入。');
+    notice(['已开始下载拓扑备份。', ...notes].join(' '), notes.length ? 'warning' : 'success');
+  } catch (error) {
+    notice('导出备份失败：' + error.message, 'error');
+  } finally {
+    busy = false;
+    control.removeAttribute('aria-busy');
+    renderButtons();
+  }
+};
 $('importPrices').onclick=()=>$('pricesFile').click();$('importJson').onclick=()=>$('jsonFile').click();
-$('pricesFile').onchange=async()=>{const file=$('pricesFile').files[0];if(!file||busy)return;busy=true;renderButtons();notice('正在读取电价表并同步节点…');try{const imported=await api('read-prices',file,true,file.name),result=await api('sync',{data,imported});remember();data=result.data;if(data.base_map)data.schematic_generated=false;selected=null;edge=null;markDirty();render();const s=data.summary;notice(`同步完成：新增${s.added}，更新${s.updated}，缺失${s.missing}，待对应${s.pending}；已有位置和线路保留。`);}catch(e){notice(e.message);}finally{busy=false;$('pricesFile').value='';renderButtons();}};
-$('jsonFile').onchange=async()=>{const file=$('jsonFile').files[0];if(!file)return;try{let candidate=JSON.parse(await file.text());candidate.revision=data.revision;candidate=(await api('import-backup',{data:candidate})).data;if(dirty&&!confirm('当前有未保存修改，确定用备份替换？可撤销。'))return;remember();data=candidate;mapIdentity=null;selected=null;edge=null;step=data.base_map?'map':'diagram';$('filter').value=data.base_map?'unmarked':'all';markDirty();render();fit();notice('备份已导入，检查后保存草稿。');}catch(e){notice(e.message);}finally{$('jsonFile').value='';}};
+$('pricesFile').onchange=async()=>{const file=$('pricesFile').files[0];if(!file||busy)return;busy=true;renderButtons();notice('正在读取电价表并同步节点…');try{const imported=await api('read-prices',file,true,file.name),result=await api('sync',{data,imported});remember();data=result.data;if(data.base_map)data.schematic_generated=false;selected=null;edge=null;markDirty();render();const s=data.summary;notice(`同步完成：新增${s.added}，更新${s.updated}，缺失${s.missing}，待对应${s.pending}；已有位置和线路保留。`);}catch(e){notice(e.message,'error');}finally{busy=false;$('pricesFile').value='';renderButtons();}};
+$('jsonFile').onchange=async()=>{const file=$('jsonFile').files[0];if(!file)return;try{let candidate=JSON.parse(await file.text());candidate.revision=data.revision;candidate=(await api('import-backup',{data:candidate})).data;if(dirty&&!await confirmEditorAction('当前有未保存修改。用备份替换后可以撤销。', '用备份替换'))return;remember();data=candidate;mapIdentity=null;selected=null;edge=null;step=data.base_map?'map':'diagram';$('filter').value=data.base_map?'unmarked':'all';markDirty();render();fit();notice('备份已导入，检查后保存草稿。');}catch(e){notice(e.message,'error');}finally{$('jsonFile').value='';}};
 
 function markStation(d,id,point){
   const current=d.nodes.find(n=>n.id===id);
@@ -316,7 +444,7 @@ async function updateBasemap(){
     if(!response.ok)throw new Error('底图文件不在本机，请重新导入同一底图或带底图的备份。');
     const blob=await response.blob();if(mapIdentity!==id)return;
     mapURL=URL.createObjectURL(blob);$('baseImage').setAttribute('href',mapURL);
-  }catch(e){notice(e.message);}
+  }catch(e){notice(e.message,'error');}
 }
 async function setStep(value){
   if(busy||!await commitNode())return;cancelConnect();step=value;$('search').value='';
@@ -326,10 +454,10 @@ async function setStep(value){
 async function generate(reset=false){
   if(busy||!await commitNode())return;
   if(!data.base_map){step='diagram';render();fit();notice('当前为已有简图；导入底图后可开始标注。');return;}
-  if(reset&&!confirm('按底图重新排版会替换简图中的手动位置；底图标注不变，可撤销。'))return;
+  if(reset&&!await confirmEditorAction('按底图重新排版会替换简图中的手动位置，保留底图标注。可以撤销。', '重新排版'))return;
   busy=true;renderButtons();
   try{const result=await api('generate',{data,reset_layout:reset});remember();data=result.data;step='diagram';selected=null;edge=null;mode='select';$('search').value='';$('filter').value='all';markDirty();render();fit();notice('简图已生成，仅显示已标注站点及确认连接；可拖动调整简图位置，底图标注不变。');}
-  catch(e){notice(e.message);}finally{busy=false;renderButtons();}
+  catch(e){notice(e.message,'error');}finally{busy=false;renderButtons();}
 }
 $('stepMap').onclick=()=>setStep('map');$('stepReview').onclick=()=>setStep('review');$('stepDiagram').onclick=()=>generate();
 $('resetLayout').onclick=()=>generate(true);
@@ -347,17 +475,26 @@ $('mapFile').onchange=async()=>{
   busy=true;renderButtons();notice('正在读取底图，保留原始清晰度…');
   try{
     const metadata=await api('read-map',file,true,file.name);
-    if(data.base_map&&data.base_map.id!==metadata.id&&!confirm('更换底图会清除原底图标注，保留节点、连接和简图布局；可撤销。继续吗？')){notice('已取消更换底图，原标注保留。');return;}
+    if(data.base_map&&data.base_map.id!==metadata.id&&!await confirmEditorAction('更换底图会清除原底图标注，保留节点、连接和简图布局。可以撤销。', '更换底图')){notice('已取消更换底图，原标注保留。');return;}
     const proposed=clone(data);
     if(proposed.base_map?.id!==metadata.id){for(const n of proposed.nodes){delete n.map_anchor;delete n.map_candidate;}for(const e of proposed.edges)e.reviewed=false;proposed.schematic_generated=false;}
     proposed.base_map=metadata;await api('validate',{data:proposed});remember();data=proposed;selected=null;edge=null;step='map';mode='select';skipped.clear();$('filter').value='unmarked';mapIdentity=null;markDirty();render();fit();notice('底图已载入；请选择左侧站名，再在图中点选位置。');
-  }catch(e){notice(e.message);}finally{busy=false;$('mapFile').value='';renderButtons();}
+  }catch(e){notice(e.message,'error');}finally{busy=false;$('mapFile').value='';renderButtons();}
 };
-async function load(){const result=await api('state');data=result.data;mapIdentity=null;dirty=result.dirty;undo=[];redo=[];selected=null;edge=null;source=null;pending=null;mode='select';step=data.base_map?'map':'diagram';$('filter').value=data.base_map?'unmarked':'all';render();fit();notice(data.base_map?'先选左侧站名，再点底图位置；完成标点后核对连接、生成简图。':'双指捏合可缩放，双指滑动可平移；选两端后需确认才连线。');}
-$('reload').onclick=()=>{if(!dirty||confirm('放弃未保存修改并重新加载？'))load().catch(e=>notice(e.message));};
+async function load(){const result=await api('state');data=result.data;mapIdentity=null;dirty=result.dirty;saveActivity='';savedState="已加载保存的拓扑";undo=[];redo=[];selected=null;edge=null;source=null;pending=null;mode='select';step=data.base_map?'map':'diagram';$('filter').value=data.base_map?'unmarked':'all';render();fit();notice(data.base_map?'先选左侧站名，再点底图位置；完成标点后核对连接、生成简图。':'双指捏合可缩放，双指滑动可平移；选两端后需确认才连线。');}
+$('reload').onclick=async()=>{if(!dirty||await confirmEditorAction('重新加载会放弃未保存的修改。', '放弃并重新加载'))load().catch(e=>notice(e.message,'error'));};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-window.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('connectionDialog').open)cancelConnect();if(/INPUT|SELECT|TEXTAREA/.test(event.target.tagName))return;if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='s'){event.preventDefault();save();}if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='z'){event.preventDefault();$(event.shiftKey?'redo':'undo').click();}});
-load().catch(e=>notice(e.message));
+window.addEventListener('keydown',event=>{if(document.querySelector('dialog[open]'))return;if(event.key==='Escape'){
+  const menu=document.querySelector('.more[open]');
+  if(menu){
+    menu.open=false;
+    menu.querySelector('summary').focus();
+    event.preventDefault();
+    return;
+  }
+  if(mode==='connect')cancelConnect();
+}if(/INPUT|SELECT|TEXTAREA/.test(event.target.tagName))return;if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='s'){event.preventDefault();save();}if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='z'){event.preventDefault();$(event.shiftKey?'redo':'undo').click();}});
+load().catch(e=>notice(e.message,'error'));
 
 $('nextCandidate').onclick=()=>{const values=data.nodes.filter(n=>n.present&&n.map_candidate&&!n.map_anchor),i=values.findIndex(n=>n.id===selected),n=values[(i+1)%values.length];if(n){step='map';$('filter').value='candidate';$('search').value='';chooseNode(n.id);locateSelection();}};
 $('acceptCandidate').onclick=async()=>{const n=node(selected);if(n?.map_candidate){const id=n.id;if(await transaction(d=>markStation(d,id,n.map_candidate.point))){notice('初标已接受，请保存草稿；线路仍需核对。');$('nextCandidate').click();}}};
@@ -365,5 +502,5 @@ $('rejectCandidate').onclick=async()=>{const n=node(selected);if(n&&await transa
 $('autoLabel').onclick=async()=>{
   if(busy||!await commitNode())return;busy=true;renderButtons();notice('正在按原始清晰度分块识别，并生成30站小样；请等待完成…');
   try{const result=await api('auto-label',{data,engine:$('ocrEngine').value,provider:$('visionProvider').value});remember();data=result.data;step='map';$('filter').value='candidate';selected=null;edge=null;markDirty();render();fit();const r=result.report;notice(`小样完成：${r.sampled}站，站名匹配${r.matched}，初标${r.candidates}，未定位${r.sampled-r.candidates}，视觉复核${r.vision_reviewed}${r.ocr_recovered?`，全图文字补检${r.ocr_recovered}处`:""}；匹配数不代表准确率。逐站接受、拖动或拒绝后保存草稿。`);}
-  catch(e){notice(e.message);}finally{busy=false;renderButtons();}
+  catch(e){notice(e.message,'error');}finally{busy=false;renderButtons();}
 };

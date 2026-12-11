@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import sys
 import threading
@@ -133,6 +134,23 @@ def create_updater(client):
     return WindowsUpdater(application_version(), client)
 
 
+def signal_update_window(name):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.OpenEventW.restype = wintypes.HANDLE
+    kernel.SetEvent.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
+    if handle:
+        try:
+            kernel.SetEvent(handle)
+        finally:
+            kernel.CloseHandle(handle)
+
+
 def serve(root: Path = ROOT, *, remote_business: bool = False):
     protocol = sys.stdout
     # Existing modules may print; keep the transport exclusively JSON-lines.
@@ -213,6 +231,14 @@ def serve(root: Path = ROOT, *, remote_business: bool = False):
         raise RuntimeError("界面与业务后台版本不匹配，请重新安装完整发行版。")
     app.after(40, poll)
     send({"event": {"kind": "native-ready"}})
+    ready_event = os.environ.pop("TOOLBOX_UPDATE_READY_EVENT", "")
+    if sys.platform == "win32" and ready_event.startswith(r"Local\ElectricityToolbox.UpdateReady."):
+        def when_visible():
+            if app.winfo_viewable():
+                signal_update_window(ready_event)
+            else:
+                app.after(50, when_visible)
+        app.after_idle(when_visible)
     app.mainloop()
     send({"event": {"kind": "native-closed"}})
 

@@ -14,9 +14,11 @@ sys.path[:0] = [str(ROOT), str(ROOT / '电力工具箱'), str(ROOT / 'packaging/
 import prepare_payload
 import prepare_workspace
 from toolbox.runtime import load_module
+import toolbox_credentials
 
 SEED = Path('wps自动/wps_excel_to_kdocs_config.defaults.json')
 RUNTIME_CONFIG = Path('wps自动/wps_excel_to_kdocs_config.json')
+TOOLBOX_TEST_TAGS = ()
 
 
 class WpsPackagedConfigurationTests(unittest.TestCase):
@@ -52,7 +54,8 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
             self.assertFalse(prepare_payload.runtime_source(Path('wps自动') / name))
         self.assertEqual(len(self.seed['configs']), 3)
         self.assertEqual(sum(len(item['regions']) for item in self.seed['configs']), 39)
-        self.assertFalse(self.seed['overwrite'])
+        self.assertTrue(self.seed['overwrite'])
+        self.assertTrue(prepare_payload.runtime_source(Path('wps自动/wps_operations.py')))
         self.assertEqual(self.seed['recent_urls'], [])
         self.assertEqual(set(self.seed), {'overwrite', 'recent_urls', 'browser_mode', 'cdp_url', 'configs'})
         for config in self.seed['configs']:
@@ -81,7 +84,7 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
         self.assertFalse(any((self.root / 'user').rglob('wps-browser-profile')))
 
     def test_source_mode_uses_defaults_without_writing_over_user_settings(self):
-        module = load_module('wps_defaults_packaging_test', ROOT / 'wps自动/wps_excel_to_kdocs_gui.py')
+        module = load_module('wps_defaults_packaging_test', ROOT / 'wps自动/wps_operations.py')
         runtime = self.root / 'local/wps_excel_to_kdocs_config.json'
         with mock.patch.object(module, 'CONFIG_PATH', runtime):
             self.assertEqual(module.load_config(), self.seed)
@@ -90,8 +93,51 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
             runtime.write_text('{"configs":[]}')
             self.assertEqual(module.load_config(), {'configs': []})
             runtime.write_text('invalid json')
-            self.assertEqual(module.load_config(), {})
+            with self.assertRaises(module.WpsConfigError):
+                module.load_config()
             self.assertEqual(runtime.read_text(), 'invalid json')
+
+    def test_corrupt_configuration_cannot_be_read_or_overwritten(self):
+        from wps自动 import wps_operations as module
+
+        runtime = self.root / 'settings.json'
+        with mock.patch.object(module, 'CONFIG_PATH', runtime):
+            for payload in (b'{"configs":', b'[]', b'\xff', b'{"configs":[null]}',
+                            b'{"configs":[{"regions":null}]}', b'{"mappings":null}'):
+                with self.subTest(payload=payload):
+                    runtime.write_bytes(payload)
+                    with self.assertRaisesRegex(module.WpsConfigError, '损坏|编码无效'):
+                        module.load_config()
+                    with self.assertRaises(module.WpsConfigError):
+                        module.save_config(self.seed)
+                    self.assertEqual(runtime.read_bytes(), payload)
+
+    def test_unreadable_configuration_does_not_fall_back_to_defaults(self):
+        from wps自动 import wps_operations as module
+
+        runtime = self.root / 'settings.json'
+        runtime.mkdir()
+        with mock.patch.object(module, 'CONFIG_PATH', runtime):
+            with self.assertRaisesRegex(module.WpsConfigError, '无法读取'):
+                module.load_config()
+            with self.assertRaisesRegex(module.WpsConfigError, '无法读取'):
+                module.save_config(self.seed)
+        self.assertTrue(runtime.is_dir())
+
+    def test_atomic_replace_failure_preserves_config_and_cleans_up(self):
+        from wps自动 import wps_operations as module
+
+        runtime = self.root / 'settings.json'
+        original = b'{"configs":[]}'
+        runtime.write_bytes(original)
+        with mock.patch.object(module, 'CONFIG_PATH', runtime):
+            with mock.patch.object(toolbox_credentials.Path, 'replace', side_effect=PermissionError('locked')):
+                with self.assertRaisesRegex(module.WpsConfigError, '无法保存'):
+                    module.save_config(self.seed)
+            self.assertEqual(runtime.read_bytes(), original)
+            self.assertEqual(list(self.root.glob('.config-*.tmp')), [])
+            module.save_config(self.seed)
+            self.assertEqual(module.load_config(), self.seed)
 
     def test_missing_default_resource_fails_packaging(self):
         (self.app / SEED).unlink()

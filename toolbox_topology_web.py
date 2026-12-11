@@ -142,7 +142,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         assets = {'/': ('index.html', 'text/html; charset=utf-8'),
                   '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
-                  '/style.css': ('style.css', 'text/css; charset=utf-8')}
+                  '/style.css': ('style.css', 'text/css; charset=utf-8'),
+                  '/editor_theme.css': ('../editor_theme.css', 'text/css; charset=utf-8'),
+                  '/editor_dialog.js': ('../editor_dialog.js', 'text/javascript; charset=utf-8')}
         if path in assets:
             name, mime = assets[path]
             self.respond(200, (WEB / name).read_bytes(), mime)

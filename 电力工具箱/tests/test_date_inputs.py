@@ -210,7 +210,7 @@ class CalendarInputTests(unittest.TestCase):
         )
 
         for page_type, expected_count in (
-            (OnlineEnergyPage, 2), (ReportPage, 1), (MarketTableUpdatePage, 1),
+            (OnlineEnergyPage, 2), (ReportPage, 1), (MarketTableUpdatePage, 2),
             (GuangdongPricePage, 1), (MarketReportPage, 1), (SpotPriceUpdatePage, 2),
             (TransactionInfoUpdatePage, 2), (WindForecastPage, 1),
 
@@ -292,7 +292,7 @@ class CalendarInputTests(unittest.TestCase):
         widget.change_month("right", 3)
         self.assertEqual(widget.left_month, date(2027, 1, 1))
         self.assertEqual(widget.right_month, date(2027, 3, 1))
-        self.assertIn("独立翻页", widget.hint_label.cget("text"))
+        self.assertEqual("已选 2026-11-05 至 2026-11-08，共 4 天", widget.hint_label.cget("text"))
 
     def test_date_range_input_picks_start_then_end_and_keeps_range_valid(self):
         start = tk.StringVar(master=self.root, value="2026-11-05")
@@ -473,7 +473,10 @@ class CalendarInputTests(unittest.TestCase):
         widget.open_calendar("start")
         self.assertEqual(widget.left_month, date.today().replace(day=1))
         self.assertEqual(widget.stage, "start")
+        self.assertEqual("", widget.hint_label.winfo_manager())
+        self.assertIn("选择开始日期", widget.status_label.cget("text"))
         widget.pick(date(2026, 11, 4))
+        self.assertEqual("pack", widget.hint_label.winfo_manager())
         widget.pick(date(2026, 11, 6))
         self.assertEqual((start.get(), end.get()), ("2026-11-04", "2026-11-06"))
         self.assertIsNone(widget.popup)

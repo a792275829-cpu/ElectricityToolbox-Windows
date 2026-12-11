@@ -17,6 +17,22 @@ from update_ui import UpdateController
 
 
 class UpdateUiTests(unittest.TestCase):
+    def test_failed_cancel_keeps_install_lock_until_helper_confirms(self):
+        self.controller.release = self.release
+        self.controller.show()
+        window = self.controller.window
+        window._begin_installing()
+        self.service.maintenance = True
+        self.updater.abort_update.side_effect = [RuntimeError("安装助手仍在运行"), None]
+        window.abort_install(RuntimeError("安装交接失败"))
+        self.pump(lambda: "安装助手仍在运行" in window.status.get())
+        self.assertTrue(window.installing)
+        self.assertTrue(self.service.maintenance)
+        self.assertTrue(window.primary.instate(["disabled"]))
+        window.cancel_button.invoke()
+        self.pump(lambda: not window.installing)
+        self.assertFalse(self.service.maintenance)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.app = ToolboxApp(workspace=Path(self.temp.name), page_factories={
@@ -127,6 +143,9 @@ class UpdateUiTests(unittest.TestCase):
             self.service.emit.assert_not_called()
             window.dismiss()
             self.assertTrue(window.cancel_download.is_set())
+            self.assertIn("disabled", window.cancel_button.state())
+            window.download_progress(.8, None)
+            self.assertIn("正在取消", window.status.get())
             self.assertTrue(window.winfo_exists())
             from github_update import Cancelled
             worker.call_args.args[1](None, Cancelled("已取消下载"))
@@ -143,11 +162,14 @@ class UpdateUiTests(unittest.TestCase):
         self.service.call("prepare_update", {})
         self.service.call("update_progress", {"stage": "installing", "percent": 100})
         self.assertTrue(window.installing)
+        self.assertIn("disabled", window.primary.state())
         self.assertTrue(self.service.maintenance)
+        self.assertIs(window.grab_current(), window)
         window.dismiss()
         self.assertTrue(window.winfo_exists())
         self.service.call("update_failed", {"error": "签名校验失败"})
         self.assertFalse(window.installing)
+        self.assertIsNone(window.grab_current())
         self.assertFalse(self.service.maintenance)
         self.assertFalse(self.service._locked_widgets)
         self.assertEqual(window.status.get(), "签名校验失败")

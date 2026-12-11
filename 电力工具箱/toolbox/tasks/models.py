@@ -44,6 +44,11 @@ class TaskSnapshot:
     result: Any = None
     error: BaseException | None = None
     cancellable: bool = True
+    source_page: str | None = None
+    outputs: tuple[str, ...] = ()
+    log_path: str | None = None
+    replay: dict | None = None
+    finished_at: datetime | None = None
 
     def transition(self, state: TaskState, **changes: Any) -> "TaskSnapshot":
         return replace(self, state=state, **changes)

@@ -46,18 +46,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
+      - name: Check Markdown relative links
+        run: python -X utf8 tools/check_doc_links.py
       - uses: actions/setup-node@v4
         with:
-          node-version: "22.23.3"
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        run: |
+          $channel = python -c "import tomllib;print(tomllib.load(open('rust-toolchain.toml','rb'))['toolchain']['channel'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install $channel --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             native/price-xlsx -> target
             desktop/src-tauri -> target
-      - run: python -m pip install uv -r packaging/windows/requirements.txt
+      - run: python -m pip install -r packaging/windows/build-requirements.txt
+      - run: >-
+          python -m pip install --only-binary :all: --require-hashes
+          -r packaging/windows/runtime-win-x64.lock.txt
       - name: Install Chromium for browser lifecycle regressions
         run: python -m playwright install chromium
       - name: Source launcher dependency and version smoke
@@ -74,12 +85,14 @@ jobs:
           python @versionArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install optional uploader dependencies
-        run: npm ci --prefix 电力工具脚本/private-data-uploader-tool --ignore-scripts --no-audit --no-fund
+        working-directory: 电力工具脚本/private-data-uploader-tool
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: All registered Python and Node regressions
         env:
           TOOLBOX_XLSX_BACKEND: rust
           TOOLBOX_COMPUTE_BACKEND: rust
           TOOLBOX_500KV_BACKEND: rust
+          TOOLBOX_REPORT_PDF_E2E: '1'
         run: python tools/run_tests.py full --strict
       - run: npm ci
         working-directory: desktop
@@ -90,18 +103,32 @@ jobs:
           New-Item -ItemType Directory -Force desktop/src-tauri/payload | Out-Null
           cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build Windows installer
-        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.installer
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Prepare standalone Python for Windows payload
         run: |
-          python -m venv .venv --system-site-packages
           uv python install (Get-Content .python-version) --install-dir .toolbox/standalone-python --no-bin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runtime = Get-ChildItem .toolbox/standalone-python -Directory -Filter '*windows-x86_64-none' | Select-Object -First 1
           if (-not $runtime) { throw 'Pinned standalone Python runtime was not installed.' }
-          $buildArgs = @{ PythonRoot = $runtime.FullName }
-          if (-not '${{ inputs.tag }}') { $buildArgs.DevelopmentBuild = $true }
+          "PAYLOAD_PYTHON_ROOT=$($runtime.FullName)" >> $env:GITHUB_ENV
+      - name: Smoke-test the Windows payload in an isolated workspace
+        if: ${{ !((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.installer) }}
+        run: |
+          $payload = Join-Path $env:RUNNER_TEMP 'toolbox-smoke-payload'
+          python packaging/windows/prepare_payload.py --python-root $env:PAYLOAD_PYTHON_ROOT --payload-dir $payload --development-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/windows/verify_payload.py --payload-dir $payload --development-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/smoke_windows_payload.py $payload
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows installer
+        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python -m venv .venv --system-site-packages
+          $buildArgs = @{ PythonRoot = $env:PAYLOAD_PYTHON_ROOT }
+          if (-not $env:RELEASE_TAG) { $buildArgs.DevelopmentBuild = $true }
           if ('${{ inputs.full_only }}' -eq 'true') { $buildArgs.FullOnly = $true }
           ./packaging/windows/build.ps1 @buildArgs
       - uses: actions/upload-artifact@v4

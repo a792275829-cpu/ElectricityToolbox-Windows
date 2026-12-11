@@ -22,18 +22,14 @@
 ## 历史记录
 
 只用于追溯当时的决策与验证，不要据此判断当前实现。一次性评审、比对、验证记录统一放
-`docs/reviews/` 与 `docs/releases/`，不要放在 `docs/` 根目录。
+`docs/reviews/` 与 `docs/releases/`，不要放在 `docs/` 根目录。已从工作树归档的文件可在 Git 历史中按原路径查阅。
 
 | 位置 | 内容 |
 | --- | --- |
-| [`reviews/code-review-0.1.31.md`](reviews/code-review-0.1.31.md) | 0.1.31 的代码审查记录 |
-| [`reviews/code-review-fixes-2026-11-09.md`](reviews/code-review-fixes-2026-11-09.md) | 2026-11-09 审查问题的修复记录 |
-| [`reviews/repository-conventions-2026-11-10.md`](reviews/repository-conventions-2026-11-10.md) | 本轮仓库约定扫描、整改及验证记录 |
-| [`reviews/maintenance-policy-2026-11-10.md`](reviews/maintenance-policy-2026-11-10.md) | 维护流程分层、版本解耦、构建与回收门禁的调整及验证 |
-| [`reviews/upstream-review-2026-11-05.md`](reviews/upstream-review-2026-11-05.md) | 最新上游比对基线 |
-| [`releases/v0.1.45.md`](releases/v0.1.45.md) | 0.1.45 的发行验收范围、环境与结果 |
+| [`releases/v0.1.48.md`](releases/v0.1.48.md) | 0.1.48 的发行验收范围、环境与结果 |
 | [`releases/v0.1.47.md`](releases/v0.1.47.md) | 0.1.47 的发行验收范围、环境与结果 |
 | [`releases/v0.1.46.md`](releases/v0.1.46.md) | 0.1.46 的发行验收范围、环境与结果 |
+| [`releases/v0.1.45.md`](releases/v0.1.45.md) | 0.1.45 的发行验收范围、环境与结果 |
 | [`releases/v0.1.44.md`](releases/v0.1.44.md) | 0.1.44 的发行验收范围、环境与结果 |
 | [`releases/v0.1.43.md`](releases/v0.1.43.md) | 0.1.43 的发行验收范围、环境与结果 |
 | [`releases/v0.1.42.md`](releases/v0.1.42.md) | 0.1.42 的发行验收范围、环境与结果 |
@@ -46,8 +42,8 @@
 | [`releases/v0.1.35.md`](releases/v0.1.35.md) | 0.1.35 的历史实现与验证细节 |
 | [`releases/windows-historical-verification.md`](releases/windows-historical-verification.md) | 早期 Windows 实机验证原始记录 |
 | [`reviews/`](reviews/) | 历次评审与上游比对快照（按日期命名） |
-| [`releases/windows-0.1.30-verification.md`](releases/windows-0.1.30-verification.md) | 0.1.30 实机验证记录 |
 | [`releases/windows-0.1.31-build-checklist.md`](releases/windows-0.1.31-build-checklist.md) | 0.1.31 构建与发布清单 |
+| [`releases/windows-0.1.30-verification.md`](releases/windows-0.1.30-verification.md) | 0.1.30 实机验证记录 |
 | [`superpowers/plans/`](superpowers/plans/) | 各轮改造的实施计划（自动更新、增量更新、Rust 迁移、0.1.30 发布等） |
 | [`superpowers/specs/`](superpowers/specs/) | 对应的设计说明 |
 

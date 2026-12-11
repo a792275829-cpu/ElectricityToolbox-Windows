@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
+from wps自动 import wps_operations
 
 from toolbox.runtime import ToolPaths, load_module
 
@@ -32,10 +33,10 @@ class WpsLocalFileTests(unittest.TestCase):
         self.root.update_idletasks()
         self.root.destroy()
 
-    def dialog(self, mapping=False):
-        cls = self.module.MappingDialog if mapping else self.module.DocumentConfigDialog
+    def dialog(self, **kwargs):
+        cls = self.module.DocumentConfigDialog
         with mock.patch.object(cls, "wait_visibility"), mock.patch.object(cls, "wait_window"):
-            dialog = cls(self.root, "Local file test")
+            dialog = cls(self.root, "Local file test", **kwargs)
         self.dialogs.append(dialog)
         return dialog
 
@@ -73,7 +74,7 @@ class WpsLocalFileTests(unittest.TestCase):
                 parts.append(name)
                 return original(archive, name, *args, **kwargs)
 
-            with mock.patch.object(self.module, "load_excel_workbook", side_effect=AssertionError("full load")), \
+            with mock.patch.object(wps_operations, "load_excel_workbook", side_effect=AssertionError("full load")), \
                  mock.patch.object(zipfile.ZipFile, "read", new=read):
                 self.assertEqual(self.module.read_excel_sheet_names(path), expected)
             self.assertEqual(parts, ["[Content_Types].xml", "xl/workbook.xml"])
@@ -96,6 +97,19 @@ class WpsLocalFileTests(unittest.TestCase):
             self.release.set()
             self.pump(lambda: dialog.local_sheets == ["Old sheet"])
             self.assertEqual(dialog.source_doc_title.get(), "slow.xlsx")
+
+    def test_new_dialog_restores_last_selected_source_file(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = str(root / "来源.xlsx")
+            with mock.patch.object(self.module, "FILE_DIALOG_SETTINGS", root / "file_dialog_settings.json"):
+                dialog = self.dialog()
+                with mock.patch.object(self.module.filedialog, "askopenfilename", return_value=source), \
+                     mock.patch.object(dialog, "refresh_local_sheets"):
+                    dialog.browse_local_file()
+                dialog.destroy()
+                restored = self.dialog()
+                self.assertEqual(restored.local_file.get(), source)
 
     def test_latest_file_wins_over_slow_old_selection(self):
         dialog = self.dialog()
@@ -160,16 +174,26 @@ class WpsLocalFileTests(unittest.TestCase):
             self.assertIsNone(dialog._local_reader._after)
             self.assertFalse(dialog._local_reader.pending)
 
-    def test_legacy_mapping_dialog_also_reads_in_background(self):
-        dialog = self.dialog(mapping=True)
-        with mock.patch.object(self.module, "read_excel_sheet_names", side_effect=self.slow):
-            dialog.vars["local_file"].set("slow.xlsx")
-            start = time.monotonic()
-            dialog.refresh_local_sheets()
-            self.assertLess(time.monotonic() - start, .2)
-            self.release.set()
-            self.pump(lambda: dialog.vars["source_sheet"].get() == "Old sheet")
-            self.assertEqual(tuple(dialog.local_sheet_combo["values"]), ("Old sheet",))
+    def test_region_changes_apply_only_on_save(self):
+        config = self.module.DocumentConfig(
+            name="原配置", kdocs_url="https://example.test/sheet", local_file="input.xlsx",
+            regions=[self.module.RegionRow("来源", "A1", "A1", "目标", "B1", "B1")],
+        )
+        on_save = mock.Mock(return_value=True)
+        dialog = self.dialog(initial=config, on_save=on_save)
+        dialog.region_tree.selection_set(dialog.region_tree.get_children()[0])
+        dialog.copy_region()
+        self.assertEqual(len(dialog.regions), 2)
+        self.assertEqual(len(config.regions), 1)
+        dialog.destroy()
+        on_save.assert_not_called()
+
+        dialog = self.dialog(initial=config, on_save=on_save)
+        dialog.region_tree.selection_set(dialog.region_tree.get_children()[0])
+        dialog.copy_region()
+        dialog.on_ok()
+        self.assertEqual(len(on_save.call_args.args[0].regions), 2)
+        self.assertEqual(len(config.regions), 1)
 
     def test_invalid_metadata_reports_useful_error(self):
         with TemporaryDirectory() as folder:

@@ -165,7 +165,22 @@ class DailyPdfUploadPageTests(unittest.TestCase):
             self.assertEqual(["--mode", "both"], command[-2:])
             page.mode.set("upload")
             self.assertEqual("上传已有文件", page.run_button["text"])
+            self.assertEqual("已有容量 Excel", page.output_label.get())
+            self.assertEqual("打开文件目录", page.open_button.cget("text"))
+            self.assertGreater(int(page.actions.grid_info()["row"]), int(page.content.grid_info()["row"]))
+            with (
+                mock.patch("toolbox.daily_pdf_page.filedialog.askopenfilename", return_value="") as open_excel,
+                mock.patch("toolbox.daily_pdf_page.filedialog.asksaveasfilename") as save_excel,
+            ):
+                page.choose_output()
+                open_excel.assert_called_once()
+                save_excel.assert_not_called()
             self.assertEqual("upload", page.build_command(Path("source.pdf"), Path("result.xlsx"))[-1])
+            page.mode.set("parse")
+            self.assertEqual("开始解析", page.run_button["text"])
+            self.assertEqual("输出 Excel", page.output_label.get())
+            self.assertEqual("打开输出目录", page.open_button.cget("text"))
+            self.assertEqual("parse", page.build_command(Path("source.pdf"), Path("result.xlsx"))[-1])
             page.destroy()
         finally:
             root.destroy()

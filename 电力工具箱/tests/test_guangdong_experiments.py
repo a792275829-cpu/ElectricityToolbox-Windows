@@ -38,9 +38,18 @@ class ForecastExperimentTests(unittest.TestCase):
 
     def test_unknown_calendar_is_explicit(self):
         from gd_price_forecast.calendar_features import calendar_features
-        f = calendar_features(pd.Series(pd.to_datetime(['2027-01-01'])))
+        f = calendar_features(pd.Series(pd.to_datetime(['2028-01-01'])))
         self.assertEqual(0, f.loc[0,'calendar_known'])
         self.assertTrue(pd.isna(f.loc[0,'is_workday']))
+
+    def test_calendar_is_complete_for_fifteen_days_crossing_new_year(self):
+        from gd_price_forecast.calendar_features import calendar_features
+        dates = pd.Series(pd.date_range("2026-12-27", periods=15))
+        features = calendar_features(dates)
+        self.assertEqual(features["calendar_known"].tolist(), [1] * 15)
+        self.assertFalse(features["is_workday"].isna().any())
+        self.assertEqual(features.loc[5:7, "holiday_kind"].tolist(), [1, 1, 1])
+        self.assertEqual(features.loc[5:8, "is_workday"].tolist(), [0, 0, 0, 1])
 
     def test_price_lag_uses_calendar_date(self):
         from gd_price_forecast.features import build_features

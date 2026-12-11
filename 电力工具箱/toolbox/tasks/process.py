@@ -68,6 +68,7 @@ class ProcessRunner:
         token.raise_if_cancelled()
         process_env = dict(env) if env is not None else dict(os.environ)
         process_env["TOOLBOX_CLI_PROTOCOL"] = "1"
+        process_env["PYTHONUNBUFFERED"] = "1"
         if cancel_file is not None:
             process_env[CANCEL_FILE_ENV] = str(cancel_file)
         lines: Queue[str | None] = Queue()
@@ -189,15 +190,20 @@ class ProcessRunner:
             if os.name == "nt":
                 # Keep the task and job owned until termination is confirmed for
                 # every captured member, including independent-stdio children.
-                while True:
+                deadline = time.monotonic() + 10
+                for attempt in range(20):
                     try:
                         self.terminate(process)
                         break
                     except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+                        retry = attempt < 19 and time.monotonic() < deadline
                         try:
-                            on_output(f"后台进程清理尚未确认，保留所有权并重试：{error}\n")
+                            action = "重试" if retry else "达到重试上限，关闭 Windows 作业句柄"
+                            on_output(f"后台进程 PID {process.pid} 清理尚未确认，{action}：{error}\n")
                         except Exception:
                             pass
+                        if not retry:
+                            break
                         time.sleep(.1)
                 process._toolbox_job.close()
             elif process.poll() is None or token.cancelled:

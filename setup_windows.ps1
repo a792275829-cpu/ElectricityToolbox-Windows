@@ -37,7 +37,7 @@ if (-not (Test-Path -LiteralPath $python)) {
     Run-Native $candidate @('-m', 'venv', (Join-Path $root '.venv'))
 }
 Assert-PinnedPython $python
-Run-Native $python @('-m', 'pip', 'install', '-r', (Join-Path $root 'packaging/windows/requirements.txt'))
+Run-Native $python @('-m', 'pip', 'install', '--only-binary', ':all:', '--require-hashes', '-r', (Join-Path $root 'packaging/windows/runtime-win-x64.lock.txt'))
 if (-not $SkipBrowser) { Run-Native $python @('-m', 'playwright', 'install', 'chromium') }
 $cargo = Get-Command cargo -ErrorAction SilentlyContinue
 if (-not $cargo -and (Test-Path -LiteralPath "$env:USERPROFILE/.cargo/bin/cargo.exe")) {
@@ -45,15 +45,11 @@ if (-not $cargo -and (Test-Path -LiteralPath "$env:USERPROFILE/.cargo/bin/cargo.
     $cargo = Get-Command cargo
 }
 if (-not $SkipNative) {
-    if (-not $cargo) { throw 'Install Rust stable (MSVC) and Visual Studio C++ Build Tools, then rerun setup_windows.ps1.' }
+    if (-not $cargo) { throw 'Install Rust via rustup (MSVC) and Visual Studio C++ Build Tools, then rerun setup_windows.ps1.' }
     Run-Native $python @('native/price-xlsx/build.py')
 }
-$nodeVersion = '22.23.3'
-$versionFile = Join-Path $root 'packaging/tauri/build_support.py'
-if (Test-Path -LiteralPath $versionFile) {
-    $match = Select-String -LiteralPath $versionFile -Pattern '^NODE_VERSION\s*=\s*"([^"]+)"'
-    if ($match) { $nodeVersion = $match.Matches[0].Groups[1].Value }
-}
+$nodeVersion = (Get-Content -LiteralPath (Join-Path $root '.node-version') -Raw).Trim()
+if ($nodeVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid .node-version; expected an exact Node.js version.' }
 $nodeDir = Join-Path $root 'runtime/node'
 $nodeExe = Join-Path $nodeDir 'node.exe'
 if (-not (Test-Path -LiteralPath $nodeExe)) {
@@ -82,17 +78,19 @@ if (-not (Test-Path -LiteralPath $nodeExe)) {
 }
 try {
     $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
-    if ($npm) {
-        Run-Native $npm.Source @('--prefix', '电力工具脚本/private-data-uploader-tool', 'ci', '--ignore-scripts', '--no-audit', '--no-fund')
-    } elseif (Test-Path -LiteralPath $nodeExe) {
-        Run-Native $nodeExe @(
-            (Join-Path $nodeDir 'node_modules/npm/bin/npm-cli.js'),
-            '--prefix', '电力工具脚本/private-data-uploader-tool',
-            'ci', '--ignore-scripts', '--no-audit', '--no-fund'
-        )
-    } else {
-        Write-Warning 'Private-data uploads are unavailable: Node.js 22+ was not found and could not be downloaded.'
-    }
+    Push-Location -LiteralPath (Join-Path $root '电力工具脚本/private-data-uploader-tool')
+    try {
+        if (Test-Path -LiteralPath $nodeExe) {
+            Run-Native $nodeExe @(
+                (Join-Path $nodeDir 'node_modules/npm/bin/npm-cli.js'),
+                'ci', '--ignore-scripts', '--no-audit', '--no-fund'
+            )
+        } elseif ($npm) {
+            Run-Native $npm.Source @('ci', '--ignore-scripts', '--no-audit', '--no-fund')
+        } else {
+            Write-Warning 'Private-data uploads are unavailable: Node.js 22+ was not found and could not be downloaded.'
+        }
+    } finally { Pop-Location }
 } catch {
     Write-Warning ("Private-data uploader initialization failed: " + $_.Exception.Message)
 }

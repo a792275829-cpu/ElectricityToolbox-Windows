@@ -3,22 +3,19 @@ from __future__ import annotations
 from . import commands
 
 import tkinter as tk
+from toolbox_ui_palette import FORM_PADDING
 from toolbox_choices import SettingCheckbutton
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .file_dialogs import FileDialogState
-from .page_support import DateRangeInput, DATE_HINT_WRAP, DATE_INPUT_ERROR, DATE_ROW_GAP, parse_date_input
+from .page_support import DateRangeInput, DATE_INPUT_ERROR, parse_date_input
 from .page_support import add_path_row, open_directory
 from .runtime import TaskRegistry, ToolPaths, python_executable
 from .widgets import ToolPage
-
-
-DEFAULT_WORKBOOK = (
-    Path.home() / "Desktop" / "日常工作" / "交易系统信息收集20260901.xlsx"
-)
+from toolbox_workbook_defaults import annual_workbook, default_workbook_directory
 
 
 class TransactionInfoUpdatePage(ToolPage):
@@ -35,18 +32,22 @@ class TransactionInfoUpdatePage(ToolPage):
             parent,
             registry=registry,
             title="交易系统信息更新",
+            actions_below_content=True,
         )
         self.paths = paths
         self.file_dialogs = FileDialogState(paths.file_dialog_settings)
-        self.workbook = tk.StringVar(master=self, value=str(DEFAULT_WORKBOOK))
+        current_date = today or date.today()
+        self.workbook = tk.StringVar(
+            master=self, value=str(annual_workbook("transaction_info_workbook", today=current_date, settings=self.file_dialogs)),
+        )
         self.start_date = tk.StringVar(master=self, value="")
         self.end_date = tk.StringVar(
-            master=self, value=(today or date.today()).isoformat()
+            master=self, value=current_date.isoformat()
         )
         self.overwrite = tk.BooleanVar(master=self, value=True)
         self.create_backup = tk.BooleanVar(master=self, value=False)
 
-        form = ttk.LabelFrame(self.content, text="更新设置", padding=12)
+        form = ttk.LabelFrame(self.content, text="更新设置", padding=FORM_PADDING)
         form.grid(row=0, column=0, sticky="ew")
         form.columnconfigure(1, weight=1)
         self.workbook_button = add_path_row(
@@ -57,27 +58,17 @@ class TransactionInfoUpdatePage(ToolPage):
             command=self.choose_workbook,
             button_text="选择文件",
         )
-        ttk.Label(form, text="日前日期范围").grid(row=1, column=0, sticky="w", pady=4)
-        date_line = ttk.Frame(form)
-        date_line.grid(row=1, column=1, columnspan=2, sticky="w", pady=4)
+        ttk.Label(form, text="日前日期范围（开始可留空）").grid(row=1, column=0, sticky="w", pady=4)
         DateRangeInput(
-            date_line, start_variable=self.start_date, end_variable=self.end_date,
-            start_optional=True,
-        ).pack(side="left")
-        ttk.Label(
-            date_line,
-            text="开始日期可留空：先补空值，再表尾接续",
-            style="Muted.TLabel",
-            wraplength=DATE_HINT_WRAP,
-        ).pack(side="left", padx=(DATE_ROW_GAP, 0))
+            form, start_variable=self.start_date, end_variable=self.end_date, start_optional=True,
+        ).grid(row=1, column=1, columnspan=2, sticky="w", pady=4)
         options = ttk.Frame(form)
         options.grid(row=2, column=0, columnspan=3, sticky="w", pady=(7, 0))
         SettingCheckbutton(options, text="覆盖非空单元格", variable=self.overwrite).pack(side="left")
         SettingCheckbutton(options, text="写入前生成时间戳备份",
                            variable=self.create_backup).pack(side="left", padx=(16, 0))
 
-        mapping = ttk.LabelFrame(self.content, text="更新口径", padding=12)
-        mapping.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        mapping = self.disclosure(self.content, 1, "更新口径")
         ttk.Label(
             mapping,
             text=(
@@ -101,7 +92,6 @@ class TransactionInfoUpdatePage(ToolPage):
         self.register_busy_widgets(
             self.workbook_button, self.update_button
         )
-        self.append_log("本模块使用独立的登录态、锁文件和浏览器 profile。")
 
     def choose_workbook(self) -> None:
         selected = filedialog.askopenfilename(
@@ -154,6 +144,14 @@ class TransactionInfoUpdatePage(ToolPage):
                 "日期范围错误", "结束日期不能早于开始日期。", parent=self
             )
             return
+        if self.overwrite.get():
+            ahead = f"{start_date} 至 {end_date}" if start_date else f"补空及接续至 {end_date}"
+            actual_end = end_date - timedelta(days=3)
+            actual = f"{start_date - timedelta(days=3)} 至 {actual_end}" if start_date else f"接续至 {actual_end}"
+            if not self.confirm_workbook_overwrite(
+                (workbook,), f"日前 D  {ahead}\n实际 D-3  {actual}", backup=self.create_backup.get(),
+            ):
+                return
         self.clear_log()
         self.run_process(
             self.build_update_command(
@@ -164,9 +162,7 @@ class TransactionInfoUpdatePage(ToolPage):
             ),
             action='run', cwd=self.paths.transaction_info_update_dir,
             status="正在抓取并更新交易系统信息收集表...",
-            on_success=lambda _code: messagebox.showinfo(
-                "完成", "任务已完成，请查看日志确认写入结果或无需更新。", parent=self
-            ),
+            on_success=lambda _code: self.show_results("任务已完成，写入情况见运行日志。", (workbook,)),
         )
 
     def start_login(self) -> None:
@@ -183,4 +179,4 @@ class TransactionInfoUpdatePage(ToolPage):
 
     def open_workbook_directory(self) -> None:
         workbook = Path(self.workbook.get().strip()).expanduser()
-        open_directory(workbook.parent if workbook.parent.exists() else DEFAULT_WORKBOOK.parent)
+        open_directory(workbook.parent if workbook.parent.exists() else default_workbook_directory())

@@ -57,7 +57,11 @@ class CredentialStoreTests(unittest.TestCase):
             store = accounts.CredentialStore(root)
             initial = store.load()
             self.assertEqual(initial["password"], raw["password"])
-            self.assertEqual(accounts.read_json(legacy), raw)
+            self.assertEqual(accounts.read_json(legacy), {key: value for key, value in raw.items() if key != "password"})
+            disk = accounts.read_json(store.path)
+            self.assertIn("password_dpapi", disk)
+            self.assertNotIn("password", disk)
+            self.assertNotIn(raw["password"], store.path.read_text(encoding="utf-8"))
             saved = store.save(" new-account ", " new secret ")
             self.assertEqual(accounts.CredentialStore(root).load(), saved)
             self.assertEqual(saved["username"], "new-account")
@@ -71,6 +75,45 @@ class CredentialStoreTests(unittest.TestCase):
             if os.name != "nt":  # NTFS permissions are ACLs, not POSIX mode bits.
                 self.assertEqual(store.path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(list(store.path.parent.glob("*.tmp")), [])
+
+    def test_legacy_cleanup_waits_for_encrypted_file_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixtures = {root / relative: {"username": "fixture", "password": "测试口令", "business": index}
+                        for index, relative in enumerate(accounts.LEGACY_CONFIGS)}
+            for path, contents in fixtures.items():
+                accounts.write_private_json(path, contents)
+            store = accounts.CredentialStore(root)
+            read_json = accounts.read_json
+
+            def damaged_readback(path):
+                raw = read_json(path)
+                if path == store.path and "password_dpapi" in raw:
+                    raw["password_dpapi"] = "!"
+                return raw
+
+            with mock.patch.object(accounts, "read_json", side_effect=damaged_readback):
+                with self.assertRaisesRegex(ValueError, "右侧凭据区"):
+                    store.load()
+            self.assertEqual({path: read_json(path) for path in fixtures}, fixtures)
+            self.assertEqual(store.load()["password"], "测试口令")
+            for path, contents in fixtures.items():
+                self.assertEqual(read_json(path), {key: value for key, value in contents.items() if key != "password"})
+
+    def test_shared_plaintext_is_upgraded_and_invalid_ciphertext_can_be_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = accounts.CredentialStore(Path(directory))
+            old = {"username": "fixture", "password": "旧口令", "revision": "existing"}
+            accounts.write_private_json(store.path, old)
+            self.assertEqual(store.load(), old)
+            disk = accounts.read_json(store.path)
+            self.assertNotIn("password", disk)
+            disk["password_dpapi"] = "!"
+            accounts.write_private_json(store.path, disk)
+            with self.assertRaisesRegex(ValueError, "右侧凭据区"):
+                store.load()
+            self.assertEqual(store.save("fixture", "新口令")["password"], "新口令")
+            self.assertEqual(store.load()["password"], "新口令")
 
     def test_incomplete_edits_and_failed_replace_preserve_saved_account(self):
         with tempfile.TemporaryDirectory() as directory:

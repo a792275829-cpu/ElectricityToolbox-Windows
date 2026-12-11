@@ -27,6 +27,7 @@ from toolbox_dates import normalize_date_input
 BASE_URL = "https://xhxt.chng.com.cn"
 APP_URL = f"{BASE_URL}/gdfire/PrivateDataManageCE/SpotBasicInfoSubmit"
 API_URL = f"{BASE_URL}/gdfire/api/data/personal/newEnergy/basic/query/v1"
+from toolbox_task_output import record_task_output
 from toolbox_storage import data_path, wind_forecast_output_dir
 
 PROFILE_DIR = data_path(SCRIPT_DIR / ".browser-profile")
@@ -409,10 +410,13 @@ def main() -> int:
             interactive_login(config)
             return 0
         run_date = validate_date(args.date or datetime.now().strftime("%Y-%m-%d"))
-        generate_screenshot(run_date, config)
+        path = generate_screenshot(run_date, config)
+        record_task_output(outputs=(path,))
         return 0
     except ForecastDataUnavailable as exc:
-        log(f"无数据：运行日期 {run_date}。原因：{exc}")
+        reason = f"运行日期 {run_date}。原因：{exc}"
+        log(f"无数据：{reason}")
+        record_task_output(warnings=(reason,))
         return 0
     except KeyboardInterrupt:
         print("\n已取消。", file=sys.stderr)

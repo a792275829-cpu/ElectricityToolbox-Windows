@@ -51,9 +51,9 @@ def main() -> None:
         app.surface_cache.flush()
         app.update()
 
-    summary_switch, overview_switch = [], []
+    summary_switch, export_switch = [], []
     for _ in range(60):
-        for name, samples in (("今日概览", overview_switch), ("出清结果汇总上传", summary_switch)):
+        for name, samples in (("导出上网电量", export_switch), ("出清结果汇总上传", summary_switch)):
             start = time.perf_counter()
             app.show_page(name)
             app.update()
@@ -96,7 +96,7 @@ def main() -> None:
         app.after_cancel(callback)
     result = {"mode": args.mode, "first_summary_ms": round(first, 3),
               "summary_switch": distribution(summary_switch),
-              "overview_switch": distribution(overview_switch),
+              "export_switch": distribution(export_switch),
               "hover_draw": distribution(hover), "hover_event_lag": distribution(lag),
               "hover_2s_cpu_ms": round(cpu, 3), "hover_interval_ms": args.hover_interval_ms}
     if app.surface_cache:

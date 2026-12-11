@@ -8,7 +8,10 @@ from dataclasses import dataclass
 from datetime import date
 from tkinter import font, ttk
 
+from toolbox_choices import SettingCheckbutton
 from toolbox_dates import normalize_date_input, parse_date_input
+from toolbox_platform import window_scale, windows_high_contrast, windows_work_area
+from toolbox_ui_palette import BACKGROUND, BORDER, MUTED, TEXT
 
 WEEKDAY_LABELS = ("日", "一", "二", "三", "四", "五", "六")
 
@@ -23,8 +26,14 @@ def shift_month(month: date, delta: int) -> date:
 def configure_calendar_styles(widget) -> None:
     style = ttk.Style(widget)
     family = font.nametofont("TkDefaultFont", root=widget).actual("family")
-    style.configure("CalendarPanel.TFrame", background="#ffffff", bordercolor="#e8e8e5",
-                    lightcolor="#e8e8e5", darkcolor="#e8e8e5")
+    high_contrast = windows_high_contrast()
+    surface = "SystemWindow" if high_contrast else BACKGROUND
+    border = "SystemWindowText" if high_contrast else BORDER
+    text = "SystemWindowText" if high_contrast else TEXT
+    muted = "SystemWindowText" if high_contrast else MUTED
+    adjacent = "SystemGrayText" if high_contrast else MUTED
+    style.configure("CalendarPanel.TFrame", background=surface, bordercolor=border,
+                    lightcolor=border, darkcolor=border)
     style.configure("CalendarDay.TButton", font=(family, 14), padding=(4, 7), anchor="center")
     style.configure("CalendarDaySelected.Primary.TButton", font=(family, 14, "bold"),
                     padding=(4, 7), anchor="center")
@@ -32,12 +41,11 @@ def configure_calendar_styles(widget) -> None:
                     padding=(4, 7), anchor="center")
     style.configure("CalendarNav.TButton", font=(family, 13), padding=(4, 5), anchor="center")
     style.configure("CalendarMonth.TLabel", font=(family, 15, "bold"), anchor="center")
-    style.configure("CalendarPanelTitle.TLabel", font=(family, 12), foreground="#777772", anchor="center")
-    style.configure("CalendarHint.TLabel", font=(family, 11), foreground="#777772", anchor="w")
-    style.configure("CalendarWeekday.TLabel", font=(family, 11), foreground="#777772", anchor="center")
-    style.configure("CalendarAdjacent.TLabel", font=(family, 14), foreground="#b0b0aa")
-    style.configure("Calendar.TSeparator", background="#e8e8e5",
-                    lightcolor="#e8e8e5", darkcolor="#e8e8e5")
+    style.configure("CalendarPanelTitle.TLabel", font=(family, 12), foreground=muted, anchor="center")
+    style.configure("CalendarHint.TLabel", font=(family, 11), foreground=muted, anchor="w")
+    style.configure("CalendarWeekday.TLabel", font=(family, 11), foreground=muted, anchor="center")
+    style.configure("CalendarAdjacent.TLabel", font=(family, 14), foreground=adjacent)
+    style.configure("Calendar.TSeparator", background=border, lightcolor=border, darkcolor=border)
     style.configure("CalendarTodayAction.TButton", font=(family, 12), padding=(6, 7), anchor="center")
     # 双月历并排时用同款但更紧凑的字号与内边距，避免弹层比工具箱窗口还宽。
     style.configure("CalendarRangeDay.TButton", font=(family, 12), padding=(2, 5), anchor="center")
@@ -48,10 +56,13 @@ def configure_calendar_styles(widget) -> None:
     style.configure("CalendarRangeNav.TButton", font=(family, 12), padding=(3, 4), anchor="center")
     style.configure("CalendarRangeMonth.TLabel", font=(family, 13, "bold"), anchor="center")
     style.configure("CalendarRangeStatus.TLabel", font=(family, 12, "bold"),
-                    foreground="#2f2f2b", anchor="w")
-    style.configure("CalendarRangeWeekday.TLabel", font=(family, 10), foreground="#777772",
+                    foreground=text, anchor="w")
+    style.configure("CalendarRangeWeekday.TLabel", font=(family, 10), foreground=muted,
                     anchor="center")
-    style.configure("CalendarRangeAdjacent.TLabel", font=(family, 12), foreground="#b0b0aa")
+    style.configure("CalendarRangeAdjacent.TLabel", font=(family, 12), foreground=adjacent)
+    if high_contrast:
+        for name in ("CalendarDaySelected.Primary.TButton", "CalendarRangeDaySelected.Primary.TButton"):
+            style.configure(name, foreground="SystemHighlightText", background="SystemHighlight")
 
 
 @dataclass(frozen=True)
@@ -68,6 +79,42 @@ SINGLE_PALETTE = MonthPalette()
 RANGE_PALETTE = MonthPalette(weekday="CalendarRangeWeekday.TLabel",
                              adjacent="CalendarRangeAdjacent.TLabel",
                              cell_min=34, row_min=34, day_width=2)
+
+
+def show_calendar_popup(anchor, popup):
+    popup.update_idletasks()
+    left, top, width, height = windows_work_area(anchor) or (
+        0, 0, popup.winfo_screenwidth(), popup.winfo_screenheight(),
+    )
+    popup_width, popup_height = popup.winfo_reqwidth(), popup.winfo_reqheight()
+    right, bottom = left + width, top + height
+    x = max(left, min(anchor.winfo_rootx(), right - popup_width))
+    y = anchor.winfo_rooty() + anchor.winfo_height() + round(3 * window_scale(anchor))
+    if y + popup_height > bottom:
+        y = max(top, min(anchor.winfo_rooty() - popup_height, bottom - popup_height))
+    # An explicit "+" makes the coordinate absolute even on a monitor left of the primary.
+    popup.geometry(f"+{x}+{y}")
+    popup.deiconify()
+
+
+def close_calendar_on_focus_loss(owner, *entries):
+    popup = owner.popup
+    if popup is None:
+        return
+
+    def check():
+        if owner.popup is not popup:
+            return
+        focus = owner.focus_get()
+        if focus not in entries and (focus is None or focus.winfo_toplevel() is not popup):
+            owner.close_calendar()
+
+    popup.after_idle(check)
+
+
+def bind_calendar_arrows(popup, move):
+    for key, days in (("Left", -1), ("Right", 1), ("Up", -7), ("Down", 7)):
+        popup.bind(f"<{key}>", lambda _event, offset=days: move(offset))
 
 
 def draw_month(frame, month: date, *, day_style, on_pick,
@@ -98,10 +145,11 @@ def draw_month(frame, month: date, *, day_style, on_pick,
                     cell.bind("<Button-1>", lambda _event, value=adjacent: on_adjacent_pick(value))
                 continue
             day = date(month.year, month.month, number)
-            ttk.Button(frame, text=str(day.day), width=palette.day_width, style=day_style(day),
-                       command=lambda value=day: on_pick(value)).grid(
-                row=row, column=column, sticky="nsew", padx=2, pady=3
-            )
+            button = ttk.Button(frame, text=str(day.day), width=palette.day_width, style=day_style(day),
+                                command=lambda value=day: on_pick(value))
+            button.calendar_day = day
+            button.bind("<Return>", lambda _event, value=day: on_pick(value))
+            button.grid(row=row, column=column, sticky="nsew", padx=2, pady=3)
 
 
 class DateInput(ttk.Frame):
@@ -114,6 +162,7 @@ class DateInput(ttk.Frame):
         self.entry = ttk.Entry(self, textvariable=textvariable, width=width)
         self.entry.grid(row=0, column=0, sticky="ew")
         self.entry.bind("<FocusOut>", self._normalize)
+        self.entry.bind("<FocusOut>", lambda _event: close_calendar_on_focus_loss(self, self.entry), add="+")
         self.entry.bind("<ButtonRelease-1>", self._open_from_click)
         self.entry.bind("<Down>", self._open_from_key)
         self.entry.bind("<Escape>", lambda _event: self.close_calendar())
@@ -129,7 +178,7 @@ class DateInput(ttk.Frame):
 
     def _open_from_key(self, _event=None) -> str:
         self.open_calendar()
-        self.popup.focus_set()
+        self._focus_day(self._calendar_day)
         return "break"
 
     def _open_from_click(self, _event=None) -> None:
@@ -145,6 +194,7 @@ class DateInput(ttk.Frame):
             selected = parse_date_input(self.variable.get())
         except ValueError:
             selected = date.today()
+        self._calendar_day = selected
         self.displayed_month = selected.replace(day=1)
         self._configure_calendar_styles()
         popup = self.popup = tk.Toplevel(self)
@@ -152,7 +202,7 @@ class DateInput(ttk.Frame):
         popup.resizable(False, False)
         popup.transient(self.winfo_toplevel())
         popup.overrideredirect(True)
-        popup.bind("<Escape>", lambda _event: self.close_calendar())
+        popup.bind("<Escape>", self._escape_calendar)
         popup.protocol("WM_DELETE_WINDOW", self.close_calendar)
         outer = ttk.Frame(popup, style="CalendarPanel.TFrame", padding=(12, 12, 12, 10),
                           borderwidth=1, relief="solid")
@@ -174,17 +224,34 @@ class DateInput(ttk.Frame):
         ttk.Button(outer, text="今天", style="CalendarTodayAction.TButton",
                    command=lambda: self.select_date(date.today())).pack(fill="x")
         self._render_month()
-        popup.update_idletasks()
-        x = min(self.winfo_rootx(), max(0, popup.winfo_screenwidth() - popup.winfo_reqwidth()))
-        y = self.winfo_rooty() + self.winfo_height() + 3
-        if y + popup.winfo_reqheight() > popup.winfo_screenheight():
-            y = max(0, self.winfo_rooty() - popup.winfo_reqheight())
-        popup.geometry(f"+{max(0, x)}+{y}")
-        popup.deiconify()
+        show_calendar_popup(self, popup)
+        bind_calendar_arrows(popup, self._move_day)
+        popup.bind("<FocusOut>", lambda _event: close_calendar_on_focus_loss(self, self.entry), add="+")
         # Keep the entry editable while the calendar is visible.
         self._dismiss_binding = self.winfo_toplevel().bind(
             "<ButtonPress-1>", self._outside_click, add="+"
         )
+
+    def _escape_calendar(self, _event):
+        self.entry.focus_set()
+        self.close_calendar()
+        return "break"
+
+    def _focus_day(self, day) -> None:
+        for button in self.days_frame.winfo_children():
+            if getattr(button, "calendar_day", None) == day:
+                button.focus_set()
+                break
+
+    def _move_day(self, days) -> str:
+        current = getattr(self.focus_get(), "calendar_day", self._calendar_day)
+        ordinal = min(date.max.toordinal(), max(1, current.toordinal() + days))
+        self._calendar_day = day = date.fromordinal(ordinal)
+        if day.replace(day=1) != self.displayed_month:
+            self.displayed_month = day.replace(day=1)
+            self._render_month()
+        self._focus_day(day)
+        return "break"
 
     def _render_month(self) -> None:
         month = self.displayed_month
@@ -207,7 +274,7 @@ class DateInput(ttk.Frame):
     def change_month(self, delta: int) -> None:
         index = (self.displayed_month.year - 1) * 12 + self.displayed_month.month - 1 + delta
         if 0 <= index < 9999 * 12:
-            self.displayed_month = date(index // 12 + 1, index % 12 + 1, 1)
+            self.displayed_month = self._calendar_day = date(index // 12 + 1, index % 12 + 1, 1)
             self._render_month()
 
     def select_date(self, selected: date) -> None:
@@ -285,8 +352,11 @@ class DateRangeInput(ttk.Frame):
         self.left_days_frame: ttk.Frame | None = None
         self.right_days_frame: ttk.Frame | None = None
         self.hint_label: ttk.Label | None = None
+        self.footer_separator: ttk.Separator | None = None
         for entry, side in ((self.start_entry, "start"), (self.end_entry, "end")):
             entry.bind("<FocusOut>", lambda _event, target=entry: self._normalize(target))
+            entry.bind("<FocusOut>", lambda _event: close_calendar_on_focus_loss(
+                self, self.start_entry, self.end_entry), add="+")
             entry.bind("<ButtonRelease-1>", lambda _event, target=side: self._open_from_click(target))
             entry.bind("<Down>", lambda _event, target=side: self._open_from_key(target))
             entry.bind("<Return>", lambda _event: self._commit_entry())
@@ -318,7 +388,9 @@ class DateRangeInput(ttk.Frame):
     def _open_from_key(self, source: str, _event=None) -> str:
         self.open_calendar(source)
         if self.popup is not None:
-            self.popup.focus_set()
+            self._ensure_visible(self._calendar_day)
+            self._render()
+            self._focus_day(self._calendar_day)
         return "break"
 
     def _commit_entry(self) -> None:
@@ -332,6 +404,9 @@ class DateRangeInput(ttk.Frame):
         return "start" if start is None else "end"
 
     def open_calendar(self, source: str | None = None) -> None:
+        entry = self.end_entry if source == "end" else self.start_entry
+        if entry.instate(["disabled"]):
+            return
         if self.popup is not None and self.popup.winfo_exists():
             # 弹层已经打开时点另一个日期框：只切换这一步改开始还是结束，不重建弹层。
             if source in ("start", "end") and source != self.stage:
@@ -340,6 +415,7 @@ class DateRangeInput(ttk.Frame):
             return
         start, end = self.selected_dates()
         self.stage = source if source in ("start", "end") else self._initial_stage(start)
+        self._calendar_day = (start if self.stage == "start" else end) or start or end or date.today()
         left = (start or end or date.today()).replace(day=1)
         right = shift_month(left, 1)
         if not self.link_months and end is not None:
@@ -353,7 +429,7 @@ class DateRangeInput(ttk.Frame):
         popup.resizable(False, False)
         popup.transient(self.winfo_toplevel())
         popup.overrideredirect(True)
-        popup.bind("<Escape>", lambda _event: self.close_calendar())
+        popup.bind("<Escape>", self._escape_calendar)
         popup.protocol("WM_DELETE_WINDOW", self.close_calendar)
         outer = ttk.Frame(popup, style="CalendarPanel.TFrame", padding=(12, 12, 12, 10),
                           borderwidth=1, relief="solid")
@@ -369,28 +445,47 @@ class DateRangeInput(ttk.Frame):
             row=0, column=1, sticky="ns", padx=10)
         self.right_month_label, self.right_days_frame = self._build_panel(panels, 2, "right")
         self.hint_label = ttk.Label(outer, text="", style="CalendarHint.TLabel")
-        self.hint_label.pack(fill="x", pady=(8, 0))
-        ttk.Separator(outer, style="Calendar.TSeparator").pack(fill="x", pady=(8, 8))
+        self.footer_separator = ttk.Separator(outer, style="Calendar.TSeparator")
+        self.footer_separator.pack(fill="x", pady=(8, 8))
         footer = ttk.Frame(outer)
         footer.pack(fill="x")
         ttk.Button(footer, text="今天", style="CalendarTodayAction.TButton",
                    command=self.select_today).pack(side="left")
         # side="right" 先放的贴最右，所以先放联动开关、再放“确定”。
-        ttk.Checkbutton(footer, text="翻月联动", variable=self.link_var,
+        SettingCheckbutton(footer, text="翻月联动", variable=self.link_var,
                         command=self._apply_link_choice).pack(side="right")
         ttk.Button(footer, text="确定", style="CalendarTodayAction.TButton",
                    command=self.confirm).pack(side="right", padx=(0, 12))
         self._render()
-        popup.update_idletasks()
-        x = min(self.winfo_rootx(), max(0, popup.winfo_screenwidth() - popup.winfo_reqwidth()))
-        y = self.winfo_rooty() + self.winfo_height() + 3
-        if y + popup.winfo_reqheight() > popup.winfo_screenheight():
-            y = max(0, self.winfo_rooty() - popup.winfo_reqheight())
-        popup.geometry(f"+{max(0, x)}+{y}")
-        popup.deiconify()
+        show_calendar_popup(self, popup)
+        bind_calendar_arrows(popup, self._move_day)
+        popup.bind("<FocusOut>", lambda _event: close_calendar_on_focus_loss(
+            self, self.start_entry, self.end_entry), add="+")
         self._dismiss_binding = self.winfo_toplevel().bind(
             "<ButtonPress-1>", self._outside_click, add="+"
         )
+
+    def _escape_calendar(self, _event):
+        entry = self.start_entry if self.stage == "start" else self.end_entry
+        entry.focus_set()
+        self.close_calendar()
+        return "break"
+
+    def _focus_day(self, day) -> None:
+        for frame in (self.left_days_frame, self.right_days_frame):
+            for button in frame.winfo_children():
+                if getattr(button, "calendar_day", None) == day:
+                    button.focus_set()
+                    return
+
+    def _move_day(self, days) -> str:
+        current = getattr(self.focus_get(), "calendar_day", self._calendar_day)
+        ordinal = min(date.max.toordinal(), max(1, current.toordinal() + days))
+        self._calendar_day = day = date.fromordinal(ordinal)
+        self._ensure_visible(day)
+        self._render()
+        self._focus_day(day)
+        return "break"
 
     def _build_panel(self, parent, column: int, side: str):
         panel = ttk.Frame(parent)
@@ -456,8 +551,9 @@ class DateRangeInput(ttk.Frame):
         if self.hint_label is None:
             return
         if start is None and end is None:
-            text = "点日期框弹出左右两张月历，先选开始、再选结束"
-        elif start is None:
+            self.hint_label.pack_forget()
+            return
+        if start is None:
             text = (f"结束 {end.isoformat()}（开始日期可留空）" if self.start_optional
                     else f"结束 {end.isoformat()}，请再选开始日期")
         elif end is None:
@@ -466,9 +562,8 @@ class DateRangeInput(ttk.Frame):
             text = f"开始 {start.isoformat()} 晚于结束 {end.isoformat()}，请重新选择"
         else:
             text = f"已选 {start.isoformat()} 至 {end.isoformat()}，共 {(end - start).days + 1} 天"
-        if not self.link_months:
-            text = f"{text}（两月独立翻页）"
         self.hint_label.configure(text=text)
+        self.hint_label.pack(fill="x", pady=(8, 0), before=self.footer_separator)
 
     def _ensure_visible(self, day: date) -> None:
         month = day.replace(day=1)
@@ -498,8 +593,10 @@ class DateRangeInput(ttk.Frame):
                 end = start
             self._set_values(start, end)
             self.stage = "end"
+            self._calendar_day = start
             self._ensure_visible(start)
             self._render()
+            self._focus_day(start)
             return
         end = day
         if start is None:
@@ -563,6 +660,7 @@ class DateRangeInput(ttk.Frame):
         self.left_days_frame = None
         self.right_days_frame = None
         self.hint_label = None
+        self.footer_separator = None
         if popup is not None and popup.winfo_exists():
             popup.destroy()
 

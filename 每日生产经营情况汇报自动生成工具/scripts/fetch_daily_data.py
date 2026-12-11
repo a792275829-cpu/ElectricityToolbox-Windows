@@ -23,6 +23,8 @@ from export_online_energy import (
     switch_company,
     validate_date,
 )
+from toolbox_task_output import record_task_output
+from toolbox_storage import save_office_atomic
 from fetch_load_compare import (
     POINT_TO_TIME_SEGMENT,
     build_output_payload as build_load_output_payload,
@@ -770,10 +772,10 @@ def save_output(payload: dict[str, Any], output_dir: Path) -> Path:
                 cell.alignment = body_alignment
 
     try:
-        wb.save(path)
+        save_office_atomic(wb, path)
     except PermissionError:
         path = output_dir / f"每日数据汇总_{sanitize_filename(subject_label)}_{selected_date}_vs_{compare_date}_{datetime.now().strftime('%H%M%S')}.xlsx"
-        wb.save(path)
+        save_office_atomic(wb, path)
     return path
 
 
@@ -876,6 +878,7 @@ def main() -> int:
         )
         path = save_output(payload, Path(args.output_dir).expanduser())
         print_result(payload, path)
+        record_task_output(outputs=(path,))
         return 0
     except KeyboardInterrupt:
         print("\n已取消。")

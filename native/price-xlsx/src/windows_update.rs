@@ -1,6 +1,7 @@
 //! Detached Windows installer transaction. No process discovery or forced app exit.
 #[cfg(windows)]
 mod implementation {
+    use crate::windows_update_progress::Progress;
     use serde::Deserialize;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -225,7 +226,7 @@ mod implementation {
             // `where` without arguments exits 1 at once: the update must not be
             // reported as restarted just because a process was created.
             let dir = relaunch_fixture("crash", "System32/where.exe");
-            let error = relaunch(&relaunch_plan(&dir)).unwrap_err();
+            let error = relaunch(&relaunch_plan(&dir), None).unwrap_err();
             let _ = fs::remove_dir_all(&dir);
             assert!(error.contains("第 1 次启动后立即退出"), "{error}");
             assert!(error.contains("系统外壳"), "{error}");
@@ -233,7 +234,7 @@ mod implementation {
         #[test]
         fn relaunch_accepts_a_program_that_keeps_running_or_exits_cleanly() {
             let dir = relaunch_fixture("ok", "System32/cmd.exe");
-            let result = relaunch(&relaunch_plan(&dir));
+            let result = relaunch(&relaunch_plan(&dir), None);
             let _ = fs::remove_dir_all(&dir);
             let (pid, via) = result.unwrap();
             assert_eq!(via, "spawn");
@@ -316,7 +317,8 @@ mod implementation {
             Err(format!("更新后的内置运行环境不完整：{}；请重新安装完整发行版", problems.join("、")))
         }
     }
-    fn install(plan: &Plan, cache: &Path) -> Result<(u32, &'static str, Option<String>), String> {
+    fn install(plan: &Plan, cache: &Path, progress: &Progress) -> Result<(u32, &'static str, Option<String>), String> {
+        progress.set(if plan.staging_dir.is_some() { "正在校验增量补丁和程序文件…" } else { "正在校验完整安装包…" });
         // Keep the verified file locked against writes/deletion until NSIS exits.
         let mut installer = fs::OpenOptions::new().read(true).share_mode(1).open(&plan.installer).map_err(|e| e.to_string())?;
         let mut digest = Sha256::new();
@@ -336,8 +338,9 @@ mod implementation {
         let failed = plan.target_dir.with_file_name(format!(".electricity-toolbox-failed-{}", plan.token));
         if backup.exists() || failed.exists() { return Err("更新恢复目录已存在".into()); }
         let snapshot = registry_snapshot(cache)?;
+        progress.set(if plan.staging_dir.is_some() { "正在切换到新版本…" } else { "正在安装新版本…" });
         fs::rename(&plan.target_dir, &backup).map_err(|e| format!("旧程序目录暂不能替换，未开始安装：{e}"))?;
-        let outcome = (|| -> Result<(u32, &'static str), String> {
+        let outcome = (|| -> Result<((u32, &'static str), bool), String> {
             let target_text = plan.target_dir.to_str().ok_or("安装路径编码无效")?;
             if target_text.contains(['"', '\r', '\n']) { return Err("安装路径包含无效字符".into()); }
             // NSIS requires /D= to be last and unquoted, including when it has spaces.
@@ -355,9 +358,11 @@ mod implementation {
                 return Err("安装后的版本或程序文件校验失败".into());
             }
             verify_runtime(&plan.target_dir, &manifest)?;
-            relaunch(plan)
+            let ready_event = progress.ready_name().filter(|_| manifest["update_window_ready"] == true);
+            progress.set("正在启动新版并同步工作区…");
+            Ok((relaunch(plan, ready_event)?, ready_event.is_some()))
         })();
-        let (pid, relaunched_by) = match outcome {
+        let ((pid, relaunched_by), wait_for_window) = match outcome {
             Ok(value) => value,
             Err(error) => {
                 if plan.target_dir.exists() { fs::rename(&plan.target_dir, &failed).map_err(|e| format!("{error}；旧版保存在 {}，恢复目录失败：{e}", backup.display()))?; }
@@ -368,14 +373,22 @@ mod implementation {
             }
         };
         // The validated sibling backup contains only the old program, never app_home.
-        Ok((pid, relaunched_by, fs::remove_dir_all(&backup).err().map(|e| format!("旧版备份尚未清理：{e}"))))
+        let cleanup = fs::remove_dir_all(&backup).err().map(|e| format!("旧版备份尚未清理：{e}"));
+        if wait_for_window && progress.wait_for_window(pid) == Some(false) {
+            eprintln!("新版已启动，但未收到主窗口就绪信号");
+        }
+        Ok((pid, relaunched_by, cleanup))
     }
     const RELAUNCH_ATTEMPTS: u32 = 3;
     const RELAUNCH_GRACE: Duration = Duration::from_millis(1500);
-    fn spawn_app(plan: &Plan) -> std::io::Result<std::process::Child> {
-        command(plan.target_dir.join("electricity-toolbox.exe"))
-            .current_dir(&plan.target_dir).env("TOOLBOX_APP_HOME", &plan.app_home)
-            .env_remove("TOOLBOX_WORKSPACE").spawn()
+    fn launch_command(program: PathBuf, plan: &Plan, ready_event: Option<&str>) -> Command {
+        let mut child = command(program);
+        child.current_dir(&plan.target_dir).env("TOOLBOX_APP_HOME", &plan.app_home)
+            .env_remove("TOOLBOX_WORKSPACE").env_remove("TOOLBOX_UPDATE_READY_EVENT");
+        if let Some(name) = ready_event {
+            child.env("TOOLBOX_UPDATE_READY_EVENT", name);
+        }
+        child
     }
     /// Start the installed version and prove it stayed up.
     ///
@@ -385,11 +398,11 @@ mod implementation {
     /// out a startup grace period and only an early non-zero exit counts as a
     /// failed relaunch, so a transient antivirus lock is retried instead of
     /// rolling a verified installation back.
-    fn relaunch(plan: &Plan) -> Result<(u32, &'static str), String> {
+    fn relaunch(plan: &Plan, ready_event: Option<&str>) -> Result<(u32, &'static str), String> {
         let mut failures: Vec<String> = Vec::new();
         for attempt in 1..=RELAUNCH_ATTEMPTS {
             if attempt > 1 { thread::sleep(Duration::from_millis(400 * u64::from(attempt))); }
-            match spawn_app(plan) {
+            match launch_command(plan.target_dir.join("electricity-toolbox.exe"), plan, ready_event).spawn() {
                 Ok(mut child) => {
                     let pid = child.id();
                     let deadline = Instant::now() + RELAUNCH_GRACE;
@@ -421,7 +434,7 @@ mod implementation {
         // installation is rolled back instead of leaving no window at all.
         let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
             .join("System32/cmd.exe");
-        let status = command(shell).args(["/c", "start", ""])
+        let status = launch_command(shell, plan, ready_event).args(["/c", "start", ""])
             .arg(plan.target_dir.join("electricity-toolbox.exe")).status();
         let detail = failures.join("；");
         match status {
@@ -493,6 +506,7 @@ mod implementation {
                     _ => thread::sleep(Duration::from_millis(20)),
                 }
             }
+            let progress = Progress::start(&plan.token);
             let deadline = Instant::now() + Duration::from_millis(plan.wait_timeout_ms);
             loop {
                 if decision(&cache, &plan).as_deref() == Some("abort") { return Err("已取消更新".into()); }
@@ -501,7 +515,7 @@ mod implementation {
                 thread::sleep(Duration::from_millis(20));
             }
             report(&cache, &plan, json!({"state":"installing","version":plan.version}))?;
-            install(&plan, &cache)
+            install(&plan, &cache, &progress)
         })();
         match outcome {
             Ok((pid, relaunched_by, warning)) => {
@@ -514,7 +528,7 @@ mod implementation {
                     if stage.exists() && crate::windows_delta::stage_path(&plan.target_dir,stage,&plan.token).is_ok(){let _=crate::windows_delta::cleanup(stage);}
                 }
                 report(&cache, &plan, json!({"state":if aborted {"aborted"} else {"failed"},"version":plan.version,"error":error}))?;
-                if exited && !aborted && plan.target_dir.join("electricity-toolbox.exe").is_file() { let _ = relaunch(&plan); }
+                if exited && !aborted && plan.target_dir.join("electricity-toolbox.exe").is_file() { let _ = relaunch(&plan, None); }
                 if aborted { Ok(()) } else { Err(error) }
             }
         }

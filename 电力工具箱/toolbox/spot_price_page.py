@@ -1,24 +1,24 @@
 from __future__ import annotations
 
+from toolbox_ui_palette import FORM_PADDING
+from toolbox_log_console import user_error_text
+
 from . import commands
 
 import tkinter as tk
-from toolbox_choices import OptionCheckbutton, SettingCheckbutton
+from toolbox_choices import SettingCheckbutton
+from toolbox_file_button import FileSelectButton
 
 from datetime import date, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .file_dialogs import FileDialogState
-from .page_support import DATE_INPUT_ERROR, add_date_row, add_path_row, parse_date_input
+from .page_support import DATE_INPUT_ERROR, add_date_row, parse_date_input
+from toolbox_platform import open_path
 from .runtime import TaskRegistry, ToolPaths, python_executable
 from .widgets import ToolPage
-
-
-DEFAULT_WORKBOOK_DIR = Path.home() / "Desktop" / "日常工作"
-DEFAULT_GUIHU_WORKBOOK = DEFAULT_WORKBOOK_DIR / "2026年现货价格分析（2026.8.14更新）-归湖.xlsx"
-DEFAULT_TUOLIAN_WORKBOOK = DEFAULT_WORKBOOK_DIR / "2026年现货价格分析（2026.8.14更新）-鮀莲.xlsx"
-DEFAULT_HAIFENG_WORKBOOK = DEFAULT_WORKBOOK_DIR / "2026年现货价格分析-海风.xlsx"
+from toolbox_workbook_defaults import annual_workbook
 
 
 class SpotPriceUpdatePage(ToolPage):
@@ -35,6 +35,7 @@ class SpotPriceUpdatePage(ToolPage):
             parent,
             registry=registry,
             title="现货价格分析表更新",
+            actions_below_content=True,
         )
         self.paths = paths
         self.file_dialogs = FileDialogState(paths.file_dialog_settings)
@@ -43,9 +44,15 @@ class SpotPriceUpdatePage(ToolPage):
             master=self, value=(current_date - timedelta(days=1)).isoformat()
         )
         self.end_date = tk.StringVar(master=self, value=current_date.isoformat())
-        self.guihu_workbook = tk.StringVar(master=self, value=str(DEFAULT_GUIHU_WORKBOOK))
-        self.tuolian_workbook = tk.StringVar(master=self, value=str(DEFAULT_TUOLIAN_WORKBOOK))
-        self.haifeng_workbook = tk.StringVar(master=self, value=str(DEFAULT_HAIFENG_WORKBOOK))
+        self.guihu_workbook = tk.StringVar(
+            master=self, value=str(annual_workbook("spot_price_guihu", today=current_date, settings=self.file_dialogs)),
+        )
+        self.tuolian_workbook = tk.StringVar(
+            master=self, value=str(annual_workbook("spot_price_tuolian", today=current_date, settings=self.file_dialogs)),
+        )
+        self.haifeng_workbook = tk.StringVar(
+            master=self, value=str(annual_workbook("spot_price_haifeng", today=current_date, settings=self.file_dialogs)),
+        )
         self.station_workbooks = {
             "归湖": self.guihu_workbook,
             "鮀莲": self.tuolian_workbook,
@@ -57,47 +64,34 @@ class SpotPriceUpdatePage(ToolPage):
         self.overwrite = tk.BooleanVar(master=self, value=True)
         self.create_backup = tk.BooleanVar(master=self, value=False)
 
-        form = ttk.LabelFrame(self.content, text="更新设置", padding=8)
+        form = ttk.LabelFrame(self.content, text="更新设置", padding=FORM_PADDING)
         form.grid(row=0, column=0, sticky="ew")
         form.columnconfigure(1, weight=1)
-        add_date_row(
+        dates = add_date_row(
             form, row=0, start_variable=self.start_date, end_variable=self.end_date,
             label="更新日期",
         )
 
-        self.guihu_button = add_path_row(
-            form,
-            row=1,
-            label="归湖工作簿",
-            variable=self.guihu_workbook,
-            command=lambda: self.choose_workbook("归湖", self.guihu_workbook, "spot_price_guihu"),
-            button_text="选择文件",
-        )
-        self.tuolian_button = add_path_row(
-            form,
-            row=2,
-            label="鮀莲工作簿",
-            variable=self.tuolian_workbook,
-            command=lambda: self.choose_workbook("鮀莲", self.tuolian_workbook, "spot_price_tuolian"),
-            button_text="选择文件",
-        )
-        self.haifeng_button = add_path_row(
-            form,
-            row=3,
-            label="海风工作簿",
-            variable=self.haifeng_workbook,
-            command=lambda: self.choose_workbook("海风", self.haifeng_workbook, "spot_price_haifeng"),
-            button_text="选择文件",
-        )
-
-        stations = ttk.Frame(form)
-        stations.grid(row=4, column=0, columnspan=5, sticky="w", pady=(5, 0))
-        ttk.Label(stations, text="更新场站：").pack(side="left")
         self.station_checkbuttons = []
-        for label, variable in self.selected_stations.items():
-            button = OptionCheckbutton(stations, text=label, variable=variable)
-            button.pack(side="left", padx=(0, 12))
-            self.station_checkbuttons.append(button)
+        file_buttons = []
+        workbook_entries = []
+        for row, (station, workbook, key) in enumerate((
+            ("归湖", self.guihu_workbook, "spot_price_guihu"),
+            ("鮀莲", self.tuolian_workbook, "spot_price_tuolian"),
+            ("海风", self.haifeng_workbook, "spot_price_haifeng"),
+        ), start=1):
+            check = SettingCheckbutton(form, text=station, variable=self.selected_stations[station])
+            check.grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+            self.station_checkbuttons.append(check)
+            entry = ttk.Entry(form, textvariable=workbook, width=12)
+            entry.grid(row=row, column=1, sticky="ew", pady=4)
+            workbook_entries.append(entry)
+            picker = FileSelectButton(form, text=f"选择{station}工作簿",
+                                      command=lambda name=station, value=workbook, field=key:
+                                      self.choose_workbook(name, value, field))
+            picker.grid(row=row, column=2, sticky="w", padx=(8, 0), pady=4)
+            file_buttons.append(picker)
+        self.guihu_button, self.tuolian_button, self.haifeng_button = file_buttons
 
         options = ttk.Frame(form)
         options.grid(row=5, column=0, columnspan=5, sticky="w", pady=(5, 0))
@@ -107,8 +101,7 @@ class SpotPriceUpdatePage(ToolPage):
             side="left", padx=(16, 0)
         )
 
-        mapping = ttk.LabelFrame(self.content, text="固定映射", padding=8)
-        mapping.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        mapping = self.disclosure(self.content, 1, "更新口径")
         ttk.Label(
             mapping,
             text=(
@@ -124,17 +117,40 @@ class SpotPriceUpdatePage(ToolPage):
 
         # Keep the form inside the viewport: a page taller than the canvas sends
         # every switch through Tk's clipped-canvas repaint (measured ~3x).
-        self.log_text.configure(height=8)
         self.update_button = ttk.Button(self.actions, text="抓取并更新", command=self.start_update)
         self.update_button.pack(side="left")
+        ttk.Button(self.actions, text="打开工作簿目录", command=self.open_workbook_directory).pack(side="left", padx=(8, 0))
+        selection = tk.StringVar(self, value="请选择要更新的场站")
+        ttk.Label(self.actions, textvariable=selection, style="Muted.TLabel").pack(side="left", padx=(12, 0))
+
+        def update_selection(*_args):
+            names = [name for name, selected in self.selected_stations.items() if selected.get()]
+            selection.set("待更新 " + "、".join(names) if names else "请选择要更新的场站")
+
+        for selected in self.selected_stations.values():
+            selected.trace_add("write", update_selection)
         self.register_busy_widgets(
             self.guihu_button,
             self.tuolian_button,
             self.haifeng_button,
             *self.station_checkbuttons,
+            *workbook_entries,
+            *options.winfo_children(),
+            dates.start_entry,
+            dates.end_entry,
             self.update_button,
         )
-        self.append_log("登录态、锁文件和浏览器 profile 与其他工具相互独立。")
+
+    def open_workbook_directory(self) -> None:
+        try:
+            directories = dict.fromkeys(path.parent for path in self.selected_workbooks().values())
+            if not directories:
+                messagebox.showinfo("未选择场站", "请先选择场站和对应工作簿。", parent=self)
+                return
+            for directory in directories:
+                open_path(directory)
+        except (OSError, ValueError):
+            messagebox.showerror("无法打开目录", "请检查场站对应的工作簿路径和目录权限。", parent=self)
 
     def choose_workbook(self, label: str, variable: tk.StringVar, key: str) -> None:
         selected = filedialog.askopenfilename(
@@ -153,7 +169,7 @@ class SpotPriceUpdatePage(ToolPage):
         end_date: date,
         guihu_workbook: Path,
         tuolian_workbook: Path,
-        haifeng_workbook: Path = DEFAULT_HAIFENG_WORKBOOK,
+        haifeng_workbook: Path | None = None,
         *,
         overwrite: bool,
         create_backup: bool,
@@ -163,7 +179,8 @@ class SpotPriceUpdatePage(ToolPage):
             label for label, variable in self.selected_stations.items() if variable.get()
         )
         return commands.spot_price(self.paths, start_date, end_date,
-            {"归湖": guihu_workbook, "鮀莲": tuolian_workbook, "海风": haifeng_workbook},
+            {"归湖": guihu_workbook, "鮀莲": tuolian_workbook,
+             "海风": haifeng_workbook or annual_workbook("spot_price_haifeng", settings=self.file_dialogs)},
             overwrite=overwrite, create_backup=create_backup, selected=selected)
 
     def selected_workbooks(self) -> dict[str, Path]:
@@ -194,9 +211,13 @@ class SpotPriceUpdatePage(ToolPage):
         try:
             workbooks = self.selected_workbooks()
         except ValueError as exc:
-            messagebox.showerror("场站设置错误", str(exc), parent=self)
+            messagebox.showerror("场站设置错误", user_error_text(exc, fallback="请检查输入后重试。"), parent=self)
             return
 
+        if self.overwrite.get() and not self.confirm_workbook_overwrite(
+            workbooks.values(), f"更新日期  {start_date} 至 {end_date}", backup=self.create_backup.get(),
+        ):
+            return
         self.clear_log()
         self.run_process(
             self.build_update_command(
@@ -211,12 +232,8 @@ class SpotPriceUpdatePage(ToolPage):
             ),
             action='run', cwd=self.paths.spot_price_update_dir,
             status="正在抓取并更新现货价格工作簿...",
-            on_success=lambda _code: messagebox.showinfo(
-                "完成",
-                f"{'、'.join(workbooks)}处理完成，已写入数据通过回读验证。\n"
-                "缺失或不足 24 点的数据已跳过，请查看日志。",
-                parent=self,
-            ),
+            on_success=lambda _code: self.show_results(
+                f"{'、'.join(workbooks)}处理完成。回读和跳过明细见运行日志。", workbooks.values()),
         )
 
     def start_login(self) -> None:

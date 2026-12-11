@@ -274,21 +274,34 @@ class ManualUiTests(unittest.TestCase):
         manual = json.loads(command[command.index("--manual-market") + 1])
         self.assertEqual(manual["realtime"]["maintenance"], {"value": 0, "comparison": 5})
 
-    def test_36_fields_delta_save_and_date_change_clears_dialog(self):
+    def test_36_fields_delta_save_and_date_change_preserves_each_draft(self):
         self.page.open_market_editor()
         editor = self.page.market_editor
         self.assertEqual(sum(len(pair) for p in editor.values.values() for pair in p.values()), 36)
+        self.assertEqual("", editor.status_label.winfo_manager())
+        editor.values["realtime"]["price"]["value"].set("invalid")
+        editor.refresh()
+        self.assertEqual("grid", editor.status_label.winfo_manager())
+        self.assertTrue(editor.status_label.cget("text"))
         editor.values["realtime"]["price"]["value"].set("-50")
         editor.values["realtime"]["price"]["comparison"].set("0")
         editor.refresh()
         self.assertEqual(editor.deltas["realtime"]["price"].get(), "-50")
+        self.assertEqual("", editor.status_label.winfo_manager())
         editor.save()
         self.assertEqual(json.loads(self.page.manual_market.get())["realtime"]["price"],
                          {"value": -50.0, "comparison": 0.0})
+        saved = self.page.manual_market.get()
         self.page.open_market_editor()
+        self.page.report_date.set("2026-10-")
+        self.assertEqual(self.page.manual_market.get(), saved)
         self.page.report_date.set("2026-10-16")
-        self.assertFalse(self.page.market_editor.winfo_exists())
+        self.assertTrue(self.page.market_editor.winfo_exists())
         self.assertEqual(self.page.manual_market.get(), "")
+        self.page.market_editor.save()
+        self.assertEqual(self.page.manual_market.get(), "")
+        self.page.report_date.set("2026年10月15日")
+        self.assertEqual(self.page.manual_market.get(), saved)
 
     def test_ui_and_service_plan_forward_same_validated_values(self):
         self.page.save_manual_market(complete_manual())
@@ -309,10 +322,19 @@ class ManualUiTests(unittest.TestCase):
             self.assertEqual(json.loads(command[command.index("--manual-market") + 1])["report_date"], DAY.isoformat())
             from toolbox.ui_tasks import RemoteTaskRegistry
             registry = RemoteTaskRegistry(None)
-            with mock.patch.object(registry, "execute_remote", return_value={}) as execute:
+            preview = root / "日报手机预览.pdf"
+            printing = root / "日报打印.pdf"
+            artifacts = {"preview": str(preview), "print": str(printing)}
+            with mock.patch.object(registry, "execute_remote", return_value={"artifacts": artifacts}) as execute:
                 worker = registry.prepare_page_worker(self.page, "生成日报", command=command, process=True)
-                self.assertEqual(worker(None), 0)
+                result = worker(None)
+                self.assertEqual(dict(result.artifacts), {"preview": preview, "print": printing})
                 self.assertEqual(json.loads(execute.call_args.args[2]["manual_market"]), complete_manual())
+                self.page._show_report_results(result)
+                with mock.patch.object(self.page, "_open_result_path") as open_result:
+                    self.page.result_editions["preview"].invoke()
+                    self.page.result_editions["print"].invoke()
+                self.assertEqual(open_result.call_args_list, [mock.call(preview), mock.call(printing)])
 
     def test_manual_report_date_survives_day_report_selection(self):
         with tempfile.TemporaryDirectory() as directory:

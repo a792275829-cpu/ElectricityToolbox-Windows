@@ -373,6 +373,37 @@ finally:
 
 
 class TaskEngineTests(unittest.TestCase):
+    def test_history_is_bounded_and_restores_metadata_and_safe_replay(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from toolbox.tasks import TaskEngine, TaskState
+        from toolbox.tasks.engine import safe_replay
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            history, output, log = root / "task_history.json", root / "result.xlsx", root / "run.log"
+            engine = TaskEngine()
+            engine.configure_history(history)
+            changes = []
+            unsubscribe = engine.subscribe(lambda: changes.append(1))
+            replay = safe_replay("market-table", "preview", {"workbook": str(output)})
+            self.assertIsNone(safe_replay("market-table", "run", {"password": "abc"}))
+            for index in range(55):
+                finished = threading.Event()
+                task = engine.start_callable(f"运行 {index}", lambda *_: output, source_page="市场表更新",
+                                             log_path=log, replay=replay, on_done=lambda _: finished.set())
+                self.assertTrue(finished.wait(3))
+                self.assertEqual(engine.snapshot(task).state, TaskState.SUCCEEDED)
+            unsubscribe()
+            self.assertGreaterEqual(len(changes), 55 * 3)
+            self.assertEqual(len(engine.snapshots()), 50)
+            self.assertEqual(len(json.loads(history.read_text(encoding="utf-8"))), 50)
+            restarted = TaskEngine()
+            restarted.configure_history(history)
+            last = restarted.snapshot(task)
+            self.assertEqual((last.source_page, last.outputs, last.log_path, last.replay),
+                             ("市场表更新", (str(output),), str(log), replay))
+
     def test_cancelling_snapshot_never_precedes_cancellation_signal(self):
         from unittest.mock import patch
         from toolbox.tasks import CancellationToken, TaskEngine, TaskState

@@ -197,6 +197,7 @@ def build_map_html(
     node_positions_path: Path | None = None,
     *,
     analysis_data: dict | None = None,
+    processed_stats: dict[str, int] | None = None,
     threshold: float = 80.0,
 ) -> None:
     topology_path = Path(topology_path)
@@ -226,7 +227,8 @@ def build_map_html(
             node_regions.setdefault(edge.a, inferred_region)
             node_regions.setdefault(edge.b, inferred_region)
     raw_stats = _workbook_stats(original_price_path)
-    processed_stats = _workbook_stats(processed_price_path)
+    if processed_stats is None:
+        processed_stats = _workbook_stats(processed_price_path)
 
     discovered_positions_path = (
         Path(node_positions_path)
@@ -365,6 +367,9 @@ def _parse_node_regions(topology_path: Path) -> dict[str, str]:
 def _workbook_stats(path: Path) -> dict[str, int]:
     workbook = load_workbook(path, read_only=True, data_only=True)
     try:
+        for sheet in workbook.worksheets:
+            if sheet.max_row is None:
+                sheet.calculate_dimension(force=True)
         rows = sum(max(sheet.max_row - 1, 0) for sheet in workbook.worksheets)
         return {"rows": rows, "sheets": len(workbook.worksheets)}
     finally:
@@ -762,37 +767,24 @@ def _render_html(data: dict[str, object]) -> str:
   <title>{artifact_title}</title>
   <style>
     :root {{
-      color-scheme: dark;
-      --ink: #e9f3ff;
-      --muted: #8296ad;
-      --line: rgba(118, 177, 223, .16);
-      --panel: #0c1726;
-      --soft: #111f31;
-      --accent: #ff4d6d;
-      --blue: #34b7ff;
-      --navy: #eef8ff;
-      --cyan: #38d6ff;
-      --shadow: 0 22px 55px rgba(0, 8, 22, .42);
-    }}
-    body[data-theme="light"] {{
-      color-scheme: light; --ink:#172033; --muted:#68758a; --line:#dce3ec;
-      --panel:#fff; --soft:#f5f7fb; --accent:#c92235; --blue:#1f63d3;
-      --navy:#0e2747; --cyan:#1f63d3; --shadow:0 16px 40px rgba(20,35,55,.09);
+      color-scheme: light; --ink:#2d2823; --muted:#665c52; --line:#dcd2c6;
+      --panel:#fffcf7; --soft:#f8f5ef; --accent:#923e33; --focus:#955438;
+      --selected:#f1e0d4; --hover:#f0e8dd; --control-line:#b5a799; --input-line:#9a8b7d;
+      --shadow:0 2px 8px rgb(45 40 35 / 6%);
     }}
     * {{ box-sizing: border-box; }}
     body {{
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
       color: var(--ink);
-      background: #07111f;
-      background-image: linear-gradient(rgba(39,142,204,.035) 1px, transparent 1px), linear-gradient(90deg, rgba(39,142,204,.035) 1px, transparent 1px);
-      background-size: 32px 32px;
+      background: var(--soft);
     }}
-    body[data-theme="light"] {{ background: #f2f5f9; }}
     .app {{
+      font-size:13px;
+      line-height:1.5;
       min-height:100dvh;
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 380px;
+      grid-template-columns: minmax(0, 1fr) minmax(280px, 25vw);
     }}
     .map-pane {{
       padding:0 2px 2px;
@@ -804,59 +796,61 @@ def _render_html(data: dict[str, object]) -> str:
     }}
     h1 {{
       margin: 0;
-      font-size: clamp(20px, 1.6vw, 26px);
-      line-height: 1.2;
-      letter-spacing: -.03em;
-      color: var(--navy);
+      font-size:clamp(1.05rem, .9rem + .65vw, 1.5rem);
+      line-height:1.3;
+      color:inherit;
     }}
     .header-actions {{ display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }}
     .icon-button {{
       min-height:32px; font-size:12px; border: 1px solid var(--line); border-radius: 10px; padding: 0 12px;
-      background: color-mix(in srgb, var(--panel) 86%, transparent); color: var(--ink); cursor: pointer;
-      font-weight: 700; backdrop-filter: blur(14px); transition: .2s ease;
+      background: var(--panel); color: var(--ink); cursor: pointer;
+      font-weight: 600;
     }}
-    .icon-button:hover {{ border-color: var(--cyan); color: var(--cyan); transform: translateY(-1px); }}
+    .icon-button:hover {{ border-color: var(--control-line); color: var(--focus); background:var(--hover); }}
+    button:focus-visible, input:focus-visible, select:focus-visible {{
+      outline:2px solid var(--focus); outline-offset:2px;
+    }}
     .map-toolbar {{
       min-height: 48px;
       display: flex;
       align-items: center;
       justify-content:flex-end;
       gap:12px;
-      padding: 8px 10px;
+      padding:8px 12px;
       flex-wrap:wrap;
       flex-shrink:0;
       border-bottom: 1px solid var(--line);
-      background: color-mix(in srgb, var(--panel) 92%, transparent);
-      backdrop-filter: blur(16px);
+      background: var(--panel);
     }}
     .layer-toggles {{ display:flex; align-items:center; flex:1; gap:6px; flex-wrap:wrap; }}
     .node-search {{
-      width: 190px; min-height: 32px; border:1px solid var(--line); border-radius:8px;
+      width: 190px; min-height: 32px; border:1px solid var(--input-line);
       padding:0 10px; color:var(--ink); background:var(--soft); outline:none; font-size:12px;
     }}
-    .node-search:focus {{ border-color:var(--cyan); box-shadow:0 0 0 3px rgba(56,214,255,.10); }}
+    .node-search:focus {{ border-color:var(--focus); outline:2px solid var(--focus); outline-offset:1px; }}
     .threshold-control {{
       display:flex; align-items:center; gap:6px; flex:0 0 auto; margin-right:auto; padding:0 2px;
     }}
     .threshold-label {{ font-size:12px; font-weight:700; color:var(--muted); letter-spacing:.02em; white-space:nowrap; }}
     .threshold-input {{
-      width:74px; min-height:32px; border:1px solid var(--line); border-radius:8px; padding:0 8px;
+      width:74px; min-height:32px; border:1px solid var(--input-line); padding:0 8px;
       background:var(--soft); color:var(--ink); font-size:13px; font-weight:700;
       font-variant-numeric:tabular-nums; outline:none;
     }}
-    .threshold-input:focus {{ border-color:var(--cyan); box-shadow:0 0 0 3px rgba(56,214,255,.10); }}
+    .threshold-input:focus {{ border-color:var(--focus); outline:2px solid var(--focus); outline-offset:1px; }}
     .threshold-unit {{ font-size:11px; color:var(--muted); white-space:nowrap; }}
     .threshold-reset {{
       min-height:28px; border:1px solid var(--line); border-radius:8px; padding:0 8px;
       background:transparent; color:var(--muted); font-size:11px; cursor:pointer;
     }}
-    .threshold-reset:hover {{ border-color:var(--cyan); color:var(--cyan); }}
+    .threshold-reset:hover {{ border-color:var(--control-line); color:var(--focus); background:var(--hover); }}
     .threshold-count {{ font-size:11px; font-weight:700; color:var(--accent); white-space:nowrap; }}
     .toggle {{
       border: 1px solid var(--line); background: var(--soft); color: var(--ink);
       border-radius: 8px; padding: 6px 9px; font-size: 12px; cursor: pointer;
     }}
-    .toggle[aria-pressed="true"] {{ color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 58%, transparent); box-shadow:0 0 16px rgba(52,183,255,.12); }}
+    .toggle:hover {{ border-color:var(--control-line); }}
+    .toggle[aria-pressed="true"] {{ color: var(--focus); border-color:var(--control-line); background:var(--selected); }}
     .toggle[aria-pressed="false"] {{ color: var(--muted); background: var(--soft); }}
     .is-hidden {{ display: none; }}
     .map-shell {{
@@ -886,14 +880,14 @@ def _render_html(data: dict[str, object]) -> str:
     }}
     .zoom-controls #toggleFlow {{ width:auto; padding:6px 9px; font-size:12px; font-weight:400; }}
     .zoom-controls button:hover {{
-      background: color-mix(in srgb, var(--blue) 18%, var(--soft));
+      background: var(--hover);
     }}
     svg {{
       display: block;
       width: 100%;
       height: calc(100vh - 139px);
       min-height: 590px;
-      background: #081523;
+      background: #eaf0f5;
     }}
     #map {{
       height:0;
@@ -905,20 +899,25 @@ def _render_html(data: dict[str, object]) -> str:
       overscroll-behavior: contain;
     }}
     #map.is-panning {{ cursor: grabbing; }}
+    #map:focus-visible {{ outline:2px solid var(--focus); outline-offset:-2px; }}
+    .map-key-help {{
+      position:absolute; width:1px; height:1px; overflow:hidden;
+      clip-path:inset(50%); white-space:nowrap;
+    }}
     .province {{
-      fill: #10283a;
-      stroke: #2b7591;
+      fill: #f8fcfd;
+      stroke: #96aebd;
       stroke-width: 1.4;
     }}
     .coast {{
       fill: none;
-      stroke: #27566f;
+      stroke: #7896a9;
       stroke-width: 1;
       stroke-dasharray: 4 7;
     }}
-    .schematic-field {{ fill:#091a2a; stroke:#1b4a66; stroke-width:1.2; }}
-    .schematic-grid-field {{ fill:url(#schematicGrid); opacity:.58; pointer-events:none; }}
-    .schematic-grid {{ fill:none; stroke:#16425b; stroke-width:.7; opacity:.32; }}
+    .schematic-field {{ fill: #fbfdff; stroke: #b9c9d7; stroke-width:1.2; }}
+    .schematic-grid-field {{ fill:url(#schematicGrid); opacity: .72; pointer-events:none; }}
+    .schematic-grid {{ fill:none; stroke: #c7d4df; stroke-width:.7; opacity: .58; }}
     .region-area {{
       fill-opacity: .045;
       stroke-width: 1.3;
@@ -932,17 +931,16 @@ def _render_html(data: dict[str, object]) -> str:
       opacity: .72;
       text-anchor: middle;
       paint-order: stroke;
-      stroke: #081523;
+      stroke: #eaf0f5;
       stroke-width: 4px;
       pointer-events: none;
     }}
     .edge {{
-      stroke: #4a7188;
+      stroke: #526b7f;
       stroke-width: 1.15;
-      opacity: 0.32;
+      opacity: .58;
       pointer-events: stroke;
       stroke-dasharray: none;
-      transition: opacity .16s ease, stroke-width .16s ease, stroke .16s ease;
     }}
     .edge-hit {{
       fill: none;
@@ -986,15 +984,7 @@ def _render_html(data: dict[str, object]) -> str:
       stroke: #8b0000 !important;
       stroke-width: 10 !important;
     }}
-    .edge.connected {{
-      opacity: .95;
-      stroke: #38d6ff !important;
-      stroke-width: 3.2 !important;
-      stroke-dasharray: none;
-      filter: drop-shadow(0 0 4px rgba(56,214,255,.55));
-    }}
     .edge.section.connected {{ stroke: var(--accent) !important; }}
-    .edge.context-dimmed {{ opacity: .055; }}
     .flow-arrow {{ cursor: pointer; outline: none; }}
     .flow-arrow-hit {{
       stroke: transparent;
@@ -1008,29 +998,22 @@ def _render_html(data: dict[str, object]) -> str:
     .flow-arrow:hover .flow-packet,.flow-arrow:focus-visible .flow-packet {{ color:#ed6600; }}
     .flow-arrow.context-dimmed {{ opacity:.14; }}
     @media (prefers-reduced-motion:reduce) {{ .flow-packet {{ opacity:1!important; }} }}
-    body:not([data-theme="light"]) .flow-packet {{ color:#72eeff; }}
-    body:not([data-theme="light"]) .flow-arrow-line {{ stroke:#67e8f9; }}
     .flow-arrow.section-flow .flow-packet {{ color:#d92335; }}
     .flow-arrow.section-flow .flow-arrow-line {{ stroke:#d92335; }}
-    body:not([data-theme="light"]) .flow-arrow.section-flow .flow-packet {{ color:#ff667b; }}
-    body:not([data-theme="light"]) .flow-arrow.section-flow .flow-arrow-line {{ stroke:#ff667b; }}
     .node {{
-      fill: #b9eaff;
-      stroke: #62b7d9;
-      stroke-width: 0.9;
-      opacity: .72;
-      transition: .16s ease;
+      fill: #1478a8;
+      stroke: #075985;
+      stroke-width: 1.2;
+      opacity: .96;
     }}
     .node-group {{ cursor:pointer; outline:none; }}
     .node-hit {{ fill:transparent; stroke:none; pointer-events:all; }}
     .node-group:hover .node, .node-group:focus-visible .node, .node-group.active .node {{
-      opacity:1; stroke:var(--cyan)!important; stroke-width:3.2; filter:drop-shadow(0 0 8px rgba(56,214,255,.85));
+      opacity:1; stroke:var(--focus)!important; stroke-width:3.2;
     }}
-    .node-group.neighbor .node {{ opacity:1; stroke:#7fe4ff!important; stroke-width:2.1; }}
     .node-group.context-dimmed {{ opacity:.24; }}
     .node-group.search-dimmed {{ opacity:.10; }}
     .node-group.search-match {{ opacity:1!important; }}
-    body[data-theme="light"] .node-group.search-match .node {{ opacity:1; fill:#116149!important; stroke:#064e3b!important; stroke-width:3.2; }}
     #nodeLabels .label.search-match {{ fill:#064e3b!important; opacity:1!important; font-weight:800; }}
     .node.blocked {{
       fill: #ffe5e8;
@@ -1040,27 +1023,28 @@ def _render_html(data: dict[str, object]) -> str:
       filter: drop-shadow(0 1px 3px rgba(120,0,0,.35));
     }}
     .node.missing {{
-      fill: #f7f7f7;
-      stroke: #a8b0b8;
+      fill: #fff;
+      stroke: #6f7f8d;
       stroke-dasharray: 2 2;
+      stroke-width: 1.4;
     }}
     .label {{
       font-size: 10px;
       font-weight: 600;
-      fill: #596b7d;
+      fill: #243b4d;
       paint-order: stroke;
-      stroke: #081523;
-      stroke-width: 3px;
+      stroke: #fbfdff;
+      stroke-width: 5px;
       pointer-events: all;
       cursor: pointer;
       vector-effect: non-scaling-stroke;
     }}
     .label-leader {{
       fill: none;
-      stroke: #7890a3;
+      stroke: #6f8799;
       stroke-width: .8;
       stroke-linecap: round;
-      opacity: .58;
+      opacity: .72;
       pointer-events: none;
       vector-effect: non-scaling-stroke;
     }}
@@ -1068,27 +1052,19 @@ def _render_html(data: dict[str, object]) -> str:
     .blocked-label {{
       font-size: 13px;
       font-weight: 800;
-      fill: #7f0010;
+      fill: #991b1b;
       stroke-width: 4px;
+      stroke: #fff7f7;
     }}
-    body[data-theme="light"] svg {{ background:#eaf0f5; }}
-    body[data-theme="light"] .schematic-field {{ fill:#fbfdff; stroke:#b9c9d7; }}
-    body[data-theme="light"] .schematic-grid {{ stroke:#c7d4df; opacity:.58; }}
-    body[data-theme="light"] .schematic-grid-field {{ opacity:.72; }}
-    body[data-theme="light"] .edge {{ stroke:#526b7f; opacity:.58; }}
-    body[data-theme="light"] .edge.connected {{ stroke:#006f9f!important; opacity:1; filter:drop-shadow(0 0 3px rgba(0,111,159,.28)); }}
-    body[data-theme="light"] .edge.context-dimmed {{ opacity:.10; }}
-    body[data-theme="light"] .node {{ fill:#1478a8; stroke:#075985; stroke-width:1.2; opacity:.96; }}
-    body[data-theme="light"] .node-group.neighbor .node {{ stroke:#005f8a!important; stroke-width:2.4; }}
-    body[data-theme="light"] .node.missing {{ fill:#fff; stroke:#6f7f8d; stroke-width:1.4; }}
-    body[data-theme="light"] .label {{ fill:#243b4d; stroke:#fbfdff; stroke-width:5px; }}
-    body[data-theme="light"] .label-leader {{ stroke:#6f8799; opacity:.72; }}
-    body[data-theme="light"] .blocked-label {{ fill:#991b1b; stroke:#fff7f7; }}
+    .edge.connected {{ stroke:#006f9f!important; opacity:1; filter:drop-shadow(0 0 3px rgba(0,111,159,.28)); }}
+    .edge.context-dimmed {{ opacity:.10; }}
+    .node-group.neighbor .node {{ opacity:1; stroke:#005f8a!important; stroke-width:2.4; }}
+    .node-group.search-match .node {{ opacity:1; fill:#116149!important; stroke:#064e3b!important; stroke-width:3.2; }}
     .topology-timeline {{ flex-shrink:0; padding:6px 8px; border-top:1px solid var(--line); background:var(--panel); }}
     .topology-time-controls {{ display:flex; align-items:flex-start; gap:6px; }}
     .topology-timeline .time-slider {{ height:22px; }}
     .topology-timeline .time-slider-track {{ --time-row-top:22px; --time-label-size:10px; min-height:38px; }}
-    #topologyTime:focus-visible {{ outline:2px solid var(--blue); outline-offset:3px; border-radius:4px; }}
+    #topologyTime:focus-visible {{ outline:2px solid var(--focus); outline-offset:3px; border-radius:4px; }}
     #topologyTime::-webkit-slider-runnable-track {{ background:var(--congestion-gradient, var(--line)); height:8px; }}
     #topologyTime::-webkit-slider-thumb {{ margin-top:-3px; }}
     #topologyTime::-moz-range-track {{ background:var(--congestion-gradient, var(--line)); height:8px; }}
@@ -1098,15 +1074,14 @@ def _render_html(data: dict[str, object]) -> str:
       border-left: 1px solid var(--line);
       padding:12px;
       overflow:auto;
-      width:380px;
+      width:auto;
       height:100dvh;
       max-height:100dvh;
       display:flex;
       flex-direction:column;
-      position:fixed;
+      position:sticky;
       top:0;
-      right:0;
-      box-shadow: -18px 0 48px rgba(0,0,0,.16);
+      box-shadow: -4px 0 16px rgb(45 40 35 / 7%);
     }}
     .side > * {{ flex-shrink:0; }}
     .side-header {{
@@ -1115,20 +1090,28 @@ def _render_html(data: dict[str, object]) -> str:
     }}
     .side-label {{ font-size: 12px; color: var(--muted); font-weight: 700; letter-spacing: .08em; }}
     .search {{
-      width: 100%; height: 42px; border: 1px solid var(--line); border-radius: 10px;
+      width: 100%; height: 42px; border: 1px solid var(--input-line); border-radius: 10px;
       padding: 0 12px; color: var(--ink); background: var(--soft); outline: none;
     }}
-    .search:focus {{ border-color: #88ace8; box-shadow: 0 0 0 3px rgba(31,99,211,.11); }}
+    .search:focus {{ border-color:var(--focus); outline:2px solid var(--focus); outline-offset:1px; }}
     .section-controls {{ display:flex; align-items:center; gap:8px; }}
     #sectionSearch {{ margin-bottom:10px; }}
-    .sort-select {{ border: 0; color: var(--blue); background: transparent; font-size: 12px; }}
-    .section-list {{ display:grid; align-content:start; gap:7px; flex:1; min-height:100px; max-height:none; overflow:auto; padding-right:3px; }}
-    .section-item {{
-      width: 100%; text-align: left; border: 1px solid var(--line); background: var(--panel);
-      border-radius: 10px; padding: 10px 11px; cursor: pointer; color: var(--ink);
+    .sort-select {{ border: 0; color: var(--focus); background: transparent; font-size: 12px; }}
+    .section-list {{
+      display:grid; align-content:start; flex:1; min-height:100px; max-height:none;
+      overflow:auto; border-top:1px solid var(--line);
     }}
-    .section-item:hover {{ border-color: var(--blue); background: color-mix(in srgb, var(--blue) 8%, var(--panel)); transform:translateX(-2px); }}
-    .section-item.active {{ border-color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, var(--panel)); box-shadow: inset 3px 0 0 var(--accent), 0 0 18px rgba(255,77,109,.09); }}
+    .section-item {{
+      width:100%; text-align:left; border:0; border-bottom:1px solid var(--line);
+      background:var(--panel); padding:10px 9px; cursor:pointer; color:var(--ink);
+      font-variant-numeric:tabular-nums;
+    }}
+    .section-item:hover {{ background:var(--soft); }}
+    .section-item:focus-visible {{ outline-offset:-2px; }}
+    .section-item.active {{
+      background:var(--selected);
+      box-shadow:inset 3px 0 0 var(--focus);
+    }}
     .item-top {{ display: flex; justify-content: space-between; gap: 10px; font-size: 13px; font-weight: 750; }}
     .item-gap {{ color: var(--accent); white-space: nowrap; }}
     .detail-divider {{ border: 0; border-top: 1px solid var(--line); margin: 18px 0; }}
@@ -1170,8 +1153,8 @@ def _render_html(data: dict[str, object]) -> str:
       display: inline-block;
       padding: 2px 7px;
       border-radius: 999px;
-      background: #fee3e2;
-      color: #9b1117;
+      background: var(--hover);
+      color: var(--muted);
       font-size: 12px;
       font-weight: 600;
       margin-left: 6px;
@@ -1183,11 +1166,20 @@ def _render_html(data: dict[str, object]) -> str:
     .focus-mode .app {{ grid-template-columns: 1fr; }}
     .focus-mode .side {{ display:none; }}
     .pulse {{ animation:pulse 1.5s ease-in-out infinite; }}
-    @keyframes pulse {{ 50% {{ filter:drop-shadow(0 0 9px var(--accent)); }} }}
+    @keyframes pulse {{ 50% {{ filter:drop-shadow(0 0 3px var(--accent)); }} }}
     @media (prefers-reduced-motion: reduce) {{ *,*::before,*::after {{ animation:none!important; transition:none!important; }} }}
     .empty-list {{ padding: 22px 8px; color: var(--muted); font-size: 13px; text-align: center; }}
+    .map-legend {{ align-self:start; margin:4px 8px; padding:2px 8px; border:1px solid var(--line); background:var(--panel); }}
+    .map-legend summary {{ cursor:pointer; font-weight:600; }}
+    .map-legend ul {{ margin:4px 0; padding-inline-start:1.2rem; }}
+    .map-feedback {{ margin:0 8px; color:var(--muted); }}
+    .map-feedback:empty {{ display:none; }}
+    @media (max-height: 640px) {{
+      .map-pane {{ height:auto; min-height:100dvh; }}
+      #map {{ min-height: min(360px, 60vh); }}
+    }}
     @media (max-width: 920px) {{
-      .app {{ grid-template-columns: 1fr; }}
+      .app {{ grid-template-columns:1fr; align-content:start; }}
       .map-pane {{ padding:0 2px 2px; height:auto; }}
       .side {{ border-left: 0; border-top: 1px solid var(--line); max-height:none; position:static; width:auto; height:auto; display:block; }}
       svg {{ height: 62vh; min-height: 480px; }}
@@ -1199,6 +1191,7 @@ def _render_html(data: dict[str, object]) -> str:
       .map-pane {{ padding:0 2px 2px; }}
       .header-actions {{ display:contents; }}
       .map-toolbar {{ display:flex; gap:6px; }}
+      .threshold-control {{ flex-wrap:wrap; }}
       .layer-toggles {{ display:contents; }}
       .zoom-controls {{ flex-wrap:wrap; }}
       .map-toolbar .toggle {{ min-width:0; padding:6px 4px; }}
@@ -1212,12 +1205,15 @@ def _render_html(data: dict[str, object]) -> str:
   <div class="app">
     <main class="map-pane">
       <div class="map-shell">
-  <nav class="analysis-views" aria-label="分析视图">
-    <div class="analysis-switch" data-view="topology" role="group" aria-label="分析视图切换">
-      <button type="button" class="view-button" id="showTopology" aria-pressed="true">潮流分析</button>
-      <button type="button" class="view-button" id="showRegionCurves" aria-pressed="false">区域电价分析</button>
-    </div>
-  </nav>
+        <header class="analysis-header">
+          <h1>{artifact_title}</h1>
+          <nav class="analysis-views" aria-label="分析视图">
+            <div class="analysis-switch" data-view="topology" role="group" aria-label="分析视图切换">
+              <button type="button" class="view-button" id="showTopology" aria-pressed="true">潮流分析</button>
+              <button type="button" class="view-button" id="showRegionCurves" aria-pressed="false">区域电价分析</button>
+            </div>
+          </nav>
+        </header>
 
         <div class="map-toolbar">
         <div class="threshold-control" role="group" aria-label="价差阈值">
@@ -1229,14 +1225,16 @@ def _render_html(data: dict[str, object]) -> str:
         </div>
         <div class="zoom-controls" aria-label="地图操作">
           <button class="toggle" id="toggleFlow" type="button" aria-pressed="true">潮流查看</button>
-          <button id="zoomIn" type="button" title="放大">+</button>
-          <button id="zoomOut" type="button" title="缩小">−</button>
-          <button id="zoomReset" type="button" title="重置">⌂</button>
+          <button id="zoomIn" type="button" title="放大" aria-label="放大地图">+</button>
+          <button id="zoomOut" type="button" title="缩小" aria-label="缩小地图">−</button>
+          <button id="zoomReset" type="button" title="重置" aria-label="重置地图视野">⌂</button>
           <button class="icon-button" id="focusMode" type="button" aria-pressed="false" aria-label="全屏地图" title="全屏地图"><svg class="fullscreen-icon" viewBox="0 0 24 24" aria-hidden="true"><path class="expand-corners" d="M8 3H3V8 M16 3H21V8 M3 16V21H8 M21 16V21H16"/><path class="collapse-corners" d="M3 8H8V3 M21 8H16V3 M8 21V16H3 M16 21V16H21"/></svg></button>
         </div>
         <input class="node-search" id="nodeSearch" type="search" placeholder="搜索节点，回车或移开焦点定位" aria-label="搜索节点">
         </div>
-        <svg id="map" viewBox="0 0 {SVG_W} {SVG_H}" role="img" aria-label="{map_label}">
+        <p class="map-feedback" id="nodeSearchStatus" role="status"></p>
+        <span id="mapKeyHelp" class="map-key-help">方向键平移，加号和减号缩放，Home 键重置视野。</span>
+        <svg id="map" viewBox="0 0 {SVG_W} {SVG_H}" role="group" tabindex="0" aria-label="{map_label}" aria-describedby="mapKeyHelp">
           <g id="mapBackground">{substrate if diagram_mode else ''}</g>
           <g id="mapViewport">
             {'' if diagram_mode else substrate}
@@ -1249,6 +1247,11 @@ def _render_html(data: dict[str, object]) -> str:
           </g>
         </svg>
 
+        <details class="map-legend"><summary>图例</summary><ul>
+          <li>圆点表示节点，连线表示拓扑连接</li>
+          <li>红色高亮表示当前时点触发的断面</li>
+          <li>时间轴颜色越深，触发断面的合计价差越高</li>
+        </ul></details>
         <section class="topology-timeline" aria-label="24小时潮流方向时间轴">
           <div class="topology-time-controls">
             <div class="topology-time-track time-slider-track"><input id="topologyTime" type="range" min="0" max="95" step="1" value="0" aria-label="潮流时点，每格15分钟" class="time-slider">
@@ -1261,6 +1264,7 @@ def _render_html(data: dict[str, object]) -> str:
     <aside class="side">
       <section id="selectionDetails" hidden aria-label="所选节点或线路电价">
       <p class="panel-title" id="detailTitle"></p>
+      <p id="detailTimePrice" class="source"></p>
       <div class="chart-wrap">
         <svg id="priceChart" viewBox="0 0 360 280" role="img" aria-label="两端节点24小时电价曲线"></svg>
       </div>
@@ -1391,7 +1395,7 @@ def _render_html(data: dict[str, object]) -> str:
       timelineMax = Math.max(0, ...timelineCongestion.filter(Number.isFinite));
       const stops = timelineCongestion.flatMap((value, i) => {{
         const ratio = value === null ? null : (timelineMax ? value / timelineMax : 0);
-        const color = ratio === null ? '#cbd5e1' : `hsl(${{120 * (1 - ratio)}} 72% 42%)`;
+        const color = ratio === null ? '#cbd5e1' : `hsl(218 62% ${{88 - ratio * 57}}%)`;
         return [`${{color}} ${{i / 96 * 100}}%`, `${{color}} ${{(i+1) / 96 * 100}}%`];
       }});
       document.getElementById('topologyTime').style.setProperty('--congestion-gradient', `linear-gradient(to right, ${{stops.join(',')}})`);
@@ -1450,9 +1454,24 @@ def _render_html(data: dict[str, object]) -> str:
 
     document.getElementById('zoomIn').addEventListener('click', () => zoomBy(1.28));
     document.getElementById('zoomOut').addEventListener('click', () => zoomBy(1 / 1.28));
-    document.getElementById('zoomReset').addEventListener('click', () => {{
+    function resetMapView() {{
       autoFitMap = true;
       fitMap();
+    }}
+    document.getElementById('zoomReset').addEventListener('click', resetMapView);
+    mapSvg.addEventListener('keydown', event => {{
+      if (event.target !== mapSvg || event.ctrlKey || event.altKey || event.metaKey) return;
+      switch (event.key) {{
+        case 'ArrowLeft': panByWheel(-48, 0); break;
+        case 'ArrowRight': panByWheel(48, 0); break;
+        case 'ArrowUp': panByWheel(0, -48); break;
+        case 'ArrowDown': panByWheel(0, 48); break;
+        case '+': case '=': zoomBy(1.28); break;
+        case '-': zoomBy(1 / 1.28); break;
+        case 'Home': resetMapView(); break;
+        default: return;
+      }}
+      event.preventDefault();
     }});
     mapSvg.addEventListener('wheel', event => {{
       event.preventDefault();
@@ -2027,7 +2046,10 @@ def _render_html(data: dict[str, object]) -> str:
       document.querySelectorAll('.node-group').forEach(element =>
         element.classList.remove('active', 'neighbor', 'context-dimmed')
       );
-      document.querySelectorAll('.section-item').forEach(item => item.classList.remove('active'));
+      document.querySelectorAll('.section-item').forEach(item => {{
+        item.classList.remove('active');
+        item.setAttribute('aria-pressed', 'false');
+      }});
       selectedEdgeName = '';
       selectedNodeName = '';
       detailsAnimation?.cancel();
@@ -2036,6 +2058,18 @@ def _render_html(data: dict[str, object]) -> str:
       document.getElementById('detailTitle').textContent = '';
       document.getElementById('priceChart').replaceChildren();
       document.getElementById('sourceText').textContent = '';
+    }}
+
+    function refreshDetailTimePrice() {{
+      const edge = selectedEdgeName ? DATA.edges.find(item => item.edge === selectedEdgeName) : null;
+      const names = edge ? [edge.a, edge.b] : (selectedNodeName ? [selectedNodeName] : []);
+      const index = topologyTimeIndices[topologyTimeSlot];
+      const detail = names.map(name => {{
+        const value = nodeByName.get(name)?.prices?.[index];
+        return `${{name}} ${{Number.isFinite(value) ? value.toFixed(2) : '缺数'}}`;
+      }});
+      document.getElementById('detailTimePrice').textContent = detail.length
+        ? `${{topologyTimes[topologyTimeSlot]}}  ${{detail.join(' / ')}}（元/MWh）` : '';
     }}
 
     function selectEdge(edge, line) {{
@@ -2050,11 +2084,16 @@ def _render_html(data: dict[str, object]) -> str:
       nodeGroups.get(edge.b)?.classList.add('active');
       selectedEdgeName = edge.edge;
       selectedNodeName = '';
-      document.querySelectorAll('.section-item').forEach(item => item.classList.toggle('active', item.dataset.edge === edge.edge));
+      document.querySelectorAll('.section-item').forEach(item => {{
+        const active = item.dataset.edge === edge.edge;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-pressed', String(active));
+      }});
       const a = nodeByName.get(edge.a);
       const b = nodeByName.get(edge.b);
       document.getElementById('detailTitle').innerHTML = `<span style="color:#1261d1">${{escapeHtml(edge.a)}}</span>-<span style="color:#e02020">${{escapeHtml(edge.b)}}</span> <span class="pill">${{escapeHtml(edge.city_label || '未分类')}}</span>`;
       drawChart(a, b, edge);
+      refreshDetailTimePrice();
     }}
 
     function selectNode(node, group) {{
@@ -2081,10 +2120,14 @@ def _render_html(data: dict[str, object]) -> str:
       }});
       selectedEdgeName = '';
       selectedNodeName = node.name;
-      document.querySelectorAll('.section-item').forEach(item => item.classList.remove('active'));
+      document.querySelectorAll('.section-item').forEach(item => {{
+        item.classList.remove('active');
+        item.setAttribute('aria-pressed', 'false');
+      }});
       document.getElementById('detailTitle').innerHTML = `<span style="color:#168ac0">${{escapeHtml(node.name)}}</span> <span class="pill">${{escapeHtml(node.city || '未分类')}}</span>`;
       drawNodeChart(node);
-      if (window.innerWidth <= 920) document.getElementById('detailTitle').scrollIntoView({{ behavior:'smooth', block:'start' }});
+      refreshDetailTimePrice();
+      if (window.innerWidth <= 920) document.getElementById('detailTitle').scrollIntoView({{ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block:'start' }});
     }}
 
     function renderSectionList() {{
@@ -2111,6 +2154,7 @@ def _render_html(data: dict[str, object]) -> str:
         const button = document.createElement('button');
         button.type = 'button';
         button.className = `section-item${{edge.edge === selectedEdgeName ? ' active' : ''}}`;
+        button.setAttribute('aria-pressed', String(edge.edge === selectedEdgeName));
         button.dataset.edge = edge.edge;
         const metric = sort === 'gap' ? edge.max_abs_diff.toFixed(2) + ' 元/MWh'
           : sort === 'duration' ? edge.intervals + ' 个时点' : '';
@@ -2118,8 +2162,14 @@ def _render_html(data: dict[str, object]) -> str:
         button.innerHTML = `<div class="item-top"><span>${{escapeHtml(edge.edge)}}</span>${{metric ? `<span class="item-gap" title="${{metricLabel}}">${{metric}}</span>` : ''}}</div>`;
         button.addEventListener('click', () => {{
           const line = edgeLines.get(edge.edge);
-          if (line) selectEdge(edge, line);
-          if (window.innerWidth <= 920) document.getElementById('detailTitle').scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+          if (line) {{
+            selectEdge(edge, line);
+            autoFitMap = false;
+            view.x = (mapCanvas.width - (edge.x1 + edge.x2) * view.scale) / 2;
+            view.y = (mapCanvas.height - (edge.y1 + edge.y2) * view.scale) / 2;
+            applyView();
+          }}
+          if (window.innerWidth <= 920) document.getElementById('detailTitle').scrollIntoView({{ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' }});
         }});
         list.appendChild(button);
       }});
@@ -2148,6 +2198,7 @@ def _render_html(data: dict[str, object]) -> str:
       slider.parentElement.style.setProperty('--time-progress', String(topologyTimeSlot / 95));
       slider.setAttribute('aria-valuetext', time);
       document.getElementById('topologyTimeLabel').textContent = time;
+      refreshDetailTimePrice();
       syncTimeAxisLabels(slider, document.getElementById('topologyTimeLabel'), topologyTimeSlot);
       if (nodePriceHover) {{
         const {{node, element, clientX, clientY}} = nodePriceHover;
@@ -2170,6 +2221,10 @@ def _render_html(data: dict[str, object]) -> str:
         setTopologyTime(pendingTopologySlot);
       }});
     }});
+    document.addEventListener('analysis-time-select', event => {{
+      const slot = topologyTimes.indexOf(event.detail);
+      if (slot >= 0) setTopologyTime(slot, false);
+    }});
     setTopologyTime(0, false);
     syncFlowMotion();
     const nodeSearch = document.getElementById('nodeSearch');
@@ -2188,6 +2243,9 @@ def _render_html(data: dict[str, object]) -> str:
         group.classList.toggle('search-dimmed', Boolean(query) && !names.has(name));
       }});
       nodeLabelItems.forEach(item => item.label.classList.toggle('search-match', names.has(item.node.name)));
+      document.getElementById('nodeSearchStatus').textContent = query
+        ? (matches.length ? `找到 ${{matches.length}} 个节点，已定位首个匹配项` : '未找到匹配节点')
+        : '';
       const node = matches[0], group = node ? nodeGroups.get(node.name) : null;
       if (!node || !group) return;
       selectNode(node, group);
@@ -2404,7 +2462,11 @@ def _render_html(data: dict[str, object]) -> str:
     gapThresholdInput.addEventListener('change', () => {{
       clearTimeout(gapThresholdTimer);
       const value = readGapThreshold();
-      if (value === null) {{ gapThresholdInput.value = String(gapThresholdApplied); return; }}
+      if (value === null) {{
+        gapThresholdInput.value = String(gapThresholdApplied);
+        gapThresholdCount.textContent = `阈值须为非负数字，已恢复为 ${{gapThresholdApplied}} 元/MWh`;
+        return;
+      }}
       applyGapThreshold(value);
     }});
     gapThresholdInput.addEventListener('keydown', event => {{
@@ -2532,7 +2594,7 @@ def _render_html(data: dict[str, object]) -> str:
       if (!points.length) {{
         const message = document.createElementNS('http://www.w3.org/2000/svg', 'text');
         message.setAttribute('x', width / 2); message.setAttribute('y', height / 2);
-        message.setAttribute('text-anchor', 'middle'); message.setAttribute('fill', '#8296ad');
+        message.setAttribute('text-anchor', 'middle'); message.setAttribute('fill', 'var(--muted)');
         message.textContent = '该节点缺少电价数据'; svg.appendChild(message);
         return;
       }}
@@ -2548,24 +2610,24 @@ def _render_html(data: dict[str, object]) -> str:
       }};
       for (let step = 0; step <= 4; step++) {{
         const gridY = margin.top + step / 4 * (height - margin.top - margin.bottom);
-        svg.appendChild(make('line', {{ x1:margin.left, y1:gridY, x2:width-margin.right, y2:gridY, stroke:'#27445b', 'stroke-width':1 }}));
+        svg.appendChild(make('line', {{ x1:margin.left, y1:gridY, x2:width-margin.right, y2:gridY, stroke:'var(--line)', 'stroke-width':1 }}));
         const value = max - step / 4 * (max - min);
-        const label = make('text', {{ x:margin.left-7, y:gridY+3, 'text-anchor':'end', 'font-size':9, fill:'#8296ad' }});
+        const label = make('text', {{ x:margin.left-7, y:gridY+3, 'text-anchor':'end', 'font-size':9, fill:'var(--muted)' }});
         label.textContent = Math.round(value); svg.appendChild(label);
       }}
       const areaPath = points.map((point, index) => `${{index ? 'L' : 'M'}} ${{x(point.index).toFixed(1)}} ${{y(point.value).toFixed(1)}}`).join(' ');
       const fillPath = `${{areaPath}} L ${{x(points.at(-1).index).toFixed(1)}} ${{height-margin.bottom}} L ${{x(points[0].index).toFixed(1)}} ${{height-margin.bottom}} Z`;
-      svg.appendChild(make('path', {{ d:fillPath, fill:'rgba(52,183,255,.13)' }}));
-      svg.appendChild(make('path', {{ d:areaPath, fill:'none', stroke:'#168ac0', 'stroke-width':2.8, 'stroke-linejoin':'round' }}));
+      svg.appendChild(make('path', {{ d:fillPath, fill:'var(--selected)' }}));
+      svg.appendChild(make('path', {{ d:areaPath, fill:'none', stroke:'var(--focus)', 'stroke-width':2.8, 'stroke-linejoin':'round' }}));
       const tickIndices = [0, Math.round((count-1)/4), Math.round((count-1)/2), Math.round((count-1)*3/4), count-1];
       tickIndices.forEach(index => {{
-        const label = make('text', {{ x:x(index), y:height-11, 'text-anchor':'middle', 'font-size':9, fill:'#8296ad' }});
+        const label = make('text', {{ x:x(index), y:height-11, 'text-anchor':'middle', 'font-size':9, fill:'var(--muted)' }});
         label.textContent = DATA.time_headers[index] || String(index + 1); svg.appendChild(label);
       }});
       const last = points.at(-1);
-      svg.appendChild(make('circle', {{ cx:x(last.index), cy:y(last.value), r:4, fill:'#168ac0', stroke:'#07111f', 'stroke-width':2 }}));
+      svg.appendChild(make('circle', {{ cx:x(last.index), cy:y(last.value), r:4, fill:'var(--focus)', stroke:'var(--panel)', 'stroke-width':2 }}));
       attachPriceCrosshair(svg, {{
-        series: [{{ name: node.name, color: '#168ac0', prices: node.prices }}],
+        series: [{{ name: node.name, color: 'var(--focus)', prices: node.prices }}],
         x, y, count, margin, width, height, make
       }});
 
@@ -2578,7 +2640,13 @@ def _render_html(data: dict[str, object]) -> str:
       const margin = {{ left: 42, right: 12, top: 18, bottom: 34 }};
       const values = [...a.prices, ...b.prices].filter(v => typeof v === 'number');
       if (!values.length) {{
-        svg.textContent = '缺少节点电价曲线';
+        const message = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        message.setAttribute('x', width / 2);
+        message.setAttribute('y', height / 2);
+        message.setAttribute('text-anchor', 'middle');
+        message.setAttribute('fill', 'var(--muted)');
+        message.textContent = '缺少节点电价曲线';
+        svg.appendChild(message);
         return;
       }}
       const min = Math.min(...values, -50);

@@ -90,4 +90,4 @@ $env:TOOLBOX_XLSX_BACKEND = "rust"
 - 总表按日期／时刻只对受影响的历史行和增量做原有 groupby.last，再与未触及历史拼接排序。仅唯一且非空的历史键、受支持列类型与一致 dtype 才启用；其他情况回退原完整合并。`TOOLBOX_FORECAST_MERGE=incremental|full` 默认 incremental。
 - 交易报告批次包含重复来源时，默认在批次作用域内复用原生进程和只读 JSON 缓存；不同来源批次仍用原路径。`TOOLBOX_EXCEL_SESSION=auto|oneshot|session` 可选择策略。缓存最多 4 项／16 MiB，按文件身份、大小、mtime／ctime 与请求参数失效；每次命中重新解析对象，退出批次清空并回收进程。read_frame 不缓存。
 
-历史测量及当时的验证限制见 [性能记录](../../docs/reviews/native-performance-2026-10-21.md)。
+历史测量及当时的验证限制见 [归档的性能记录](https://github.com/a792275829-cpu/ElectricityToolbox-Windows/blob/af42271a4293079cd2ef090e02074bdc7e65d279/docs/reviews/native-performance-2026-10-21.md)。

@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { dataPath } from './storage-paths.mjs';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 async function readAccountJson(filePath) {
   try {
@@ -13,7 +15,19 @@ async function readAccountJson(filePath) {
 }
 
 export async function loadSharedAccount(workspace) {
-  const account = await readAccountJson(dataPath(path.join(workspace, '.toolbox/qingneng/config.json')));
+  const reader = fileURLToPath(new URL('../../../toolbox_credentials.py', import.meta.url));
+  const sourcePython = path.join(path.dirname(reader), '.venv', 'Scripts', 'python.exe');
+  const python = process.env.TOOLBOX_PYTHON || (await fs.access(sourcePython).then(() => sourcePython, () => 'python.exe'));
+  let account;
+  try {
+    const { stdout } = await promisify(execFile)(python, ['-X', 'utf8', reader, workspace], {
+      windowsHide: true,
+      timeout: 10000,
+    });
+    account = JSON.parse(stdout);
+  } catch {
+    throw new Error('无法读取本机清能凭据，请在右侧凭据区重新填写。');
+  }
   if (Object.keys(account).length && (!account.username || !account.password)) {
     throw new Error('清能网站账号配置不完整，请在任务中心下方重新填写。');
   }
