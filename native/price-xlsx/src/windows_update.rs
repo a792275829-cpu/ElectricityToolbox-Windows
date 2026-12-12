@@ -2,17 +2,17 @@
 #[cfg(windows)]
 mod implementation {
     use crate::windows_update_progress::Progress;
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
-    use std::{ffi::c_void, fs, io::Read, path::{Path, PathBuf}, process::{Command, Stdio},
+    use std::{ffi::c_void, fs, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio},
               thread, time::{Duration, Instant}};
-    use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt};
 
-    #[derive(Deserialize)]
+    #[derive(Clone, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Process { pid: u32, path: PathBuf }
-    #[derive(Deserialize)]
+    #[derive(Clone, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Plan {
         schema: u32, installer: PathBuf, sha256: String, size: u64, version: String,
@@ -30,6 +30,7 @@ mod implementation {
         fn CloseHandle(handle: RawHandle) -> i32;
         fn GetStdHandle(kind: u32) -> RawHandle;
         fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -37,6 +38,7 @@ mod implementation {
         fn RegCloseKey(key: RawHandle) -> i32;
         fn RegQueryValueExW(key: RawHandle, name: *const u16, reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
         fn RegSetValueExW(key: RawHandle, name: *const u16, reserved: u32, kind: u32, data: *const u8, size: u32) -> i32;
+        fn RegFlushKey(key: RawHandle) -> i32;
     }
     struct Handle(RawHandle);
     impl Drop for Handle { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } }
@@ -67,15 +69,26 @@ mod implementation {
     fn atomic_json(path: &Path, value: &Value) -> Result<(), String> {
         fs::create_dir_all(path.parent().ok_or("更新状态目录无效")?).map_err(|e| e.to_string())?;
         let temporary = path.with_extension("tmp");
-        fs::write(&temporary, serde_json::to_vec(value).unwrap()).map_err(|e| e.to_string())?;
+        let mut file = fs::File::create(&temporary).map_err(|e| e.to_string())?;
+        file.write_all(&serde_json::to_vec(value).unwrap()).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+        drop(file);
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match fs::rename(&temporary, path) {
+            match durable_move(&temporary, path, true) {
                 Ok(()) => return Ok(()),
                 Err(error) if Instant::now() >= deadline => return Err(error.to_string()),
                 Err(_) => thread::sleep(Duration::from_millis(20)),
             }
         }
+    }
+
+    fn durable_move(from: &Path, to: &Path, replace: bool) -> std::io::Result<()> {
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+        // MOVEFILE_WRITE_THROUGH plus optional MOVEFILE_REPLACE_EXISTING.
+        if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 8 | u32::from(replace)) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
     fn report(cache: &Path, plan: &Plan, mut value: Value) -> Result<(), String> {
         value["cache"] = json!(cache);
@@ -102,6 +115,7 @@ mod implementation {
             return Err("Windows 更新计划无效".into());
         }
         let target = plan.target_dir.canonicalize().map_err(|e| e.to_string())?;
+        crate::windows_delta::plain(&plan.target_dir)?;
         let home = plan.app_home.canonicalize().map_err(|e| e.to_string())?;
         let installer = plan.installer.canonicalize().map_err(|e| e.to_string())?;
         if let Some(stage) = &plan.staging_dir {
@@ -128,15 +142,20 @@ mod implementation {
         command.creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         command
     }
-    fn registry_snapshot(cache: &Path) -> Result<Option<PathBuf>, String> {
+    const INSTALLER_KEYS: [(&str, &str); 2] = [
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\电力工具箱", "uninstall-registry.reg"),
+        (r"HKCU\Software\electricity\电力工具箱", "install-registry.reg"),
+    ];
+
+    fn registry_snapshot(directory: &Path, key: &str, filename: &str) -> Result<bool, String> {
         let reg = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32/reg.exe");
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\电力工具箱";
-        if !registry_key_exists(key)? { return Ok(None); }
-        let snapshot = cache.join("uninstall-registry.reg");
+        if !registry_key_exists(key)? { return Ok(false); }
+        let snapshot = directory.join(filename);
         if !command(&reg).args(["export", key]).arg(&snapshot).arg("/y").status().map_err(|e| e.to_string())?.success() {
             return Err("无法备份卸载信息，已阻止更新".into());
         }
-        Ok(Some(snapshot))
+        fs::OpenOptions::new().write(true).open(&snapshot).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+        Ok(true)
     }
     fn registry_open_status(status: i32) -> Result<bool, String> {
         match status { 0 => Ok(true), 2 => Ok(false), _ => Err(format!("无法读取卸载信息（Windows 错误码 {status}），已阻止更新")) }
@@ -147,9 +166,6 @@ mod implementation {
         let status = unsafe { RegOpenKeyExW((-2147483647isize) as RawHandle, subkey.as_ptr(), 0, 0x20019, &mut handle) };
         if status == 0 { unsafe { RegCloseKey(handle); } }
         registry_open_status(status)
-    }
-    fn restore_registry(snapshot: &Option<PathBuf>) -> Result<(), String> {
-        restore_registry_key(snapshot, r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\电力工具箱")
     }
     fn restore_registry_key(snapshot: &Option<PathBuf>, key: &str) -> Result<(), String> {
         let reg = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32/reg.exe");
@@ -162,7 +178,147 @@ mod implementation {
                 return Err("旧程序已恢复，但卸载信息恢复失败".into());
             }
         }
+        flush_user_registry()?;
         Ok(())
+    }
+
+    fn flush_user_registry() -> Result<(), String> {
+        let status = unsafe { RegFlushKey((-2147483647isize) as RawHandle) };
+        if status != 0 { return Err(format!("无法持久化更新注册表（{status}）")); }
+        Ok(())
+    }
+
+    const RECOVERY_DIR: &str = "state/windows-update-recovery";
+    const JOURNAL_FILE: &str = "transaction.json";
+
+    #[derive(Deserialize, Serialize)]
+    struct Transaction {
+        plan: Plan,
+        cache: PathBuf,
+        registry_snapshots: [bool; INSTALLER_KEYS.len()],
+        healthy: bool,
+    }
+
+    impl Transaction {
+        fn lock(directory: &Path) -> Result<fs::File, String> {
+            fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+            crate::windows_delta::plain(directory)?;
+            fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+                .share_mode(0).open(directory.join("transaction.lock"))
+                .map_err(|e| format!("当前有更新或恢复操作正在进行：{e}"))
+        }
+
+        fn prepare(plan: &Plan, cache: &Path, directory: &Path) -> Result<Self, String> {
+            let executable = directory.join("toolbox-recovery.exe");
+            fs::copy(std::env::current_exe().map_err(|e| e.to_string())?, &executable)
+                .map_err(|e| e.to_string())?;
+            fs::OpenOptions::new().write(true).open(&executable).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+            let mut registry_snapshots = [false; INSTALLER_KEYS.len()];
+            for ((key, filename), exists) in INSTALLER_KEYS.iter().zip(&mut registry_snapshots) {
+                *exists = registry_snapshot(directory, key, filename)?;
+            }
+            let transaction = Self {
+                plan: plan.clone(),
+                cache: cache.to_owned(), registry_snapshots, healthy: false,
+            };
+            set_recovery_start(directory, Some(&executable))?;
+            transaction.persist(directory)?;
+            Ok(transaction)
+        }
+
+        fn persist(&self, directory: &Path) -> Result<(), String> {
+            atomic_json(&directory.join(JOURNAL_FILE), &json!(self))
+        }
+
+        fn complete(&self, directory: &Path) -> Result<(), String> {
+            let target = &self.plan.target_dir;
+            let backup = self.backup();
+            let failed = self.failed();
+            if self.healthy {
+                if !target.join("electricity-toolbox.exe").is_file() {
+                    return Err("已确认的安装目录缺失，保留恢复记录".into());
+                }
+                if backup.exists() {
+                    crate::windows_delta::plain(&backup)?;
+                    fs::remove_dir_all(backup).map_err(|e| e.to_string())?;
+                }
+            } else if backup.exists() {
+                crate::windows_delta::plain(&backup)?;
+                if target.exists() {
+                    crate::windows_delta::plain(target)?;
+                    move_installation(target, &failed)?;
+                }
+                for ((key, filename), exists) in INSTALLER_KEYS.iter().zip(self.registry_snapshots) {
+                    let snapshot = exists.then(|| directory.join(filename));
+                    restore_registry_key(&snapshot, key)?;
+                }
+                move_installation(&backup, target)?;
+            } else if !target.join("electricity-toolbox.exe").is_file() {
+                return Err("安装目录和旧版备份均缺失".into());
+            }
+            if failed.exists() {
+                crate::windows_delta::plain(&failed)?;
+                fs::remove_dir_all(failed).map_err(|e| e.to_string())?;
+            }
+            if let Some(stage) = &self.plan.staging_dir {
+                if stage.exists() {
+                    let stage = crate::windows_delta::stage_path(target, stage, &self.plan.token)?;
+                    crate::windows_delta::cleanup(&stage)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn forget(directory: &Path) -> Result<(), String> {
+            fs::remove_file(directory.join(JOURNAL_FILE)).map_err(|e| e.to_string())?;
+            set_recovery_start(directory, None)?;
+            for (_, filename) in INSTALLER_KEYS {
+                let _ = fs::remove_file(directory.join(filename));
+            }
+            Ok(())
+        }
+
+        fn backup(&self) -> PathBuf {
+            self.plan.target_dir.with_file_name(format!(".electricity-toolbox-rollback-{}", self.plan.token))
+        }
+
+        fn failed(&self) -> PathBuf {
+            self.plan.target_dir.with_file_name(format!(".electricity-toolbox-failed-{}", self.plan.token))
+        }
+    }
+
+    fn move_installation(from: &Path, to: &Path) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match durable_move(from, to, false) {
+                Ok(()) => return Ok(()),
+                Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(75));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+
+    fn set_recovery_start(directory: &Path, executable: Option<&Path>) -> Result<(), String> {
+        let reg = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32/reg.exe");
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let identity = Sha256::digest(normalized(directory)?.as_bytes());
+        let name = format!("ElectricityToolboxRecovery-{identity:x}");
+        let status = if let Some(executable) = executable {
+            let text = format!("\"{}\" --windows-update-recover", executable.display());
+            if text.encode_utf16().count() >= 260 { return Err("更新恢复命令路径过长".into()); }
+            command(&reg).args(["add", key, "/v", &name, "/d", &text, "/f"]).status()
+        } else {
+            if !command(&reg).args(["query", key, "/v", &name]).status().map_err(|e| e.to_string())?.success() {
+                return Ok(());
+            }
+            command(&reg).args(["delete", key, "/v", &name, "/f"]).status()
+        };
+        if !status.map_err(|e| e.to_string())?.success() {
+            return Err("无法更新 Windows 登录恢复入口".into());
+        }
+        flush_user_registry()
     }
     #[cfg(test)]
     mod tests {
@@ -334,23 +490,30 @@ mod implementation {
             crate::windows_delta::stage_path(&plan.target_dir,stage,&plan.token)?;
             crate::windows_delta::verify_prepared(&plan.installer,&plan.target_dir,stage,&plan.version)?;
         }
+        let directory = plan.app_home.join(RECOVERY_DIR);
+        let _lock = Transaction::lock(&directory)?;
+        if directory.join(JOURNAL_FILE).exists() { return Err("上次更新尚未完成恢复，请重新登录 Windows".into()); }
         let backup = plan.target_dir.with_file_name(format!(".electricity-toolbox-rollback-{}", plan.token));
         let failed = plan.target_dir.with_file_name(format!(".electricity-toolbox-failed-{}", plan.token));
         if backup.exists() || failed.exists() { return Err("更新恢复目录已存在".into()); }
-        let snapshot = registry_snapshot(cache)?;
+        let mut transaction = Transaction::prepare(plan, cache, &directory)?;
         progress.set(if plan.staging_dir.is_some() { "正在切换到新版本…" } else { "正在安装新版本…" });
-        fs::rename(&plan.target_dir, &backup).map_err(|e| format!("旧程序目录暂不能替换，未开始安装：{e}"))?;
-        let outcome = (|| -> Result<((u32, &'static str), bool), String> {
+        let outcome = (|| -> Result<(u32, &'static str), String> {
+            move_installation(&plan.target_dir, &backup).map_err(|e| format!("旧程序目录暂不能替换，未开始安装：{e}"))?;
             let target_text = plan.target_dir.to_str().ok_or("安装路径编码无效")?;
             if target_text.contains(['"', '\r', '\n']) { return Err("安装路径包含无效字符".into()); }
             // NSIS requires /D= to be last and unquoted, including when it has spaces.
             if let Some(stage) = &plan.staging_dir {
-                fs::rename(stage,&plan.target_dir).map_err(|e|format!("增量目录切换失败：{e}"))?;
+                move_installation(stage, &plan.target_dir).map_err(|e|format!("增量目录切换失败：{e}"))?;
                 update_registered_version(plan)?;
             } else {
                 crate::windows_delta::preserve_extras(&backup,&plan.target_dir)?;
-                let status = command(&plan.installer).args(["/S", "/UPDATE"])
-                    .raw_arg(format!("/D={target_text}")).status().map_err(|e| e.to_string())?;
+                let mut installer = command(&plan.installer);
+                installer.args(["/S", "/UPDATE"]).raw_arg(format!("/D={target_text}"));
+                let mut child = crate::service_process::OwnedChild::spawn(
+                    &mut installer, &std::sync::atomic::AtomicBool::new(false), false,
+                ).map_err(|e| e.to_string())?;
+                let status = child.child.wait().map_err(|e| e.to_string())?;
                 if !status.success() { return Err(format!("Windows 安装程序退出码 {}", status.code().unwrap_or(-1))); }
             }
             let manifest: Value = serde_json::from_slice(&fs::read(plan.target_dir.join("payload/manifest.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -358,26 +521,60 @@ mod implementation {
                 return Err("安装后的版本或程序文件校验失败".into());
             }
             verify_runtime(&plan.target_dir, &manifest)?;
-            let ready_event = progress.ready_name().filter(|_| manifest["update_window_ready"] == true);
             progress.set("正在启动新版并同步工作区…");
-            Ok((relaunch(plan, ready_event)?, ready_event.is_some()))
+            let mut healthy_child = None;
+            let relaunched = if manifest["update_window_ready"] == true || manifest["layout"] == 2 {
+                let event = progress.ready_name().ok_or("无法创建主窗口健康确认事件")?;
+                let child = launch_healthy(plan, progress, event)?;
+                let pid = child.id();
+                healthy_child = Some(child);
+                (pid, "spawn")
+            } else {
+                relaunch(plan, None)?
+            };
+            transaction.healthy = true;
+            if let Err(error) = flush_user_registry().and_then(|_| transaction.persist(&directory)) {
+                transaction.healthy = false;
+                if let Some(mut child) = healthy_child { let _ = child.kill(); let _ = child.wait(); }
+                return Err(error);
+            }
+            Ok(relaunched)
         })();
-        let ((pid, relaunched_by), wait_for_window) = match outcome {
+        let (pid, relaunched_by) = match outcome {
             Ok(value) => value,
             Err(error) => {
-                if plan.target_dir.exists() { fs::rename(&plan.target_dir, &failed).map_err(|e| format!("{error}；旧版保存在 {}，恢复目录失败：{e}", backup.display()))?; }
-                fs::rename(&backup, &plan.target_dir).map_err(|e| format!("{error}；旧版保存在 {}，自动恢复失败：{e}", backup.display()))?;
-                restore_registry(&snapshot)?;
-                if failed.exists() { let _ = fs::remove_dir_all(&failed); }
+                transaction.complete(&directory).and_then(|_| Transaction::forget(&directory))
+                    .map_err(|e| format!("{error}；恢复尚未完成，请重新登录 Windows：{e}"))?;
                 return Err(format!("{error}；已恢复旧程序，配置和数据保留"));
             }
         };
-        // The validated sibling backup contains only the old program, never app_home.
-        let cleanup = fs::remove_dir_all(&backup).err().map(|e| format!("旧版备份尚未清理：{e}"));
-        if wait_for_window && progress.wait_for_window(pid) == Some(false) {
-            eprintln!("新版已启动，但未收到主窗口就绪信号");
-        }
+        let cleanup = transaction.complete(&directory).and_then(|_| Transaction::forget(&directory))
+            .err().map(|e| format!("旧版备份尚未清理：{e}"));
         Ok((pid, relaunched_by, cleanup))
+    }
+
+    fn launch_healthy(plan: &Plan, progress: &Progress, event: &str) -> Result<std::process::Child, String> {
+        let mut child = launch_command(plan.target_dir.join("electricity-toolbox.exe"), plan, Some(event))
+            .spawn().map_err(|e| format!("新版启动失败：{e}"))?;
+        let healthy = (|| {
+            if progress.wait_for_window(child.id()) != Some(true) {
+                return Err("新版未确认业务后台和主窗口就绪".to_owned());
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                    return Err("新版在启动健康观察期内退出".to_owned());
+                }
+                if Instant::now() >= deadline { return Ok(()); }
+                thread::sleep(Duration::from_millis(50));
+            }
+        })();
+        if let Err(error) = healthy {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(child)
     }
     const RELAUNCH_ATTEMPTS: u32 = 3;
     const RELAUNCH_GRACE: Duration = Duration::from_millis(1500);
@@ -480,6 +677,43 @@ mod implementation {
         let status=unsafe{RegSetValueExW(handle,wide("DisplayVersion").as_ptr(),0,1,version.as_ptr() as *const u8,(version.len()*2) as u32)};
         if status!=0{return Err(format!("无法更新 Windows 版本信息（{status}）"));}Ok(())
     }
+
+    pub fn recover() -> Result<(), String> {
+        let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+        let directory = executable.parent().ok_or("恢复目录无效")?;
+        let _lock = Transaction::lock(directory)?;
+        let journal = directory.join(JOURNAL_FILE);
+        let bytes = match fs::read(&journal) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return set_recovery_start(directory, None),
+            Err(error) => return Err(error.to_string()),
+        };
+        let transaction: Transaction = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let plan = &transaction.plan;
+        if normalized(directory)? != normalized(&plan.app_home.join(RECOVERY_DIR))?
+            || !plan.target_dir.is_absolute() || plan.target_dir.parent().is_none()
+            || plan.app_home.starts_with(&plan.target_dir) || plan.token.is_empty()
+            || !plan.token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("Windows 更新恢复记录无效".into());
+        }
+        transaction.complete(directory)?;
+        let value = if transaction.healthy {
+            json!({"state":"succeeded","version":plan.version})
+        } else {
+            json!({"state":"failed","version":plan.version,"error":"已从中断的更新恢复旧程序，配置和数据保留"})
+        };
+        if transaction.cache.is_dir() {
+            report(&transaction.cache, plan, value)?;
+        } else {
+            atomic_json(&plan.app_home.join("state/windows-update.json"), &value)?;
+        }
+        Transaction::forget(directory)?;
+        if !transaction.healthy {
+            relaunch(plan, None)?;
+        }
+        Ok(())
+    }
+
     pub fn run(path: &Path) -> Result<(), String> {
         // Python redirects this detached helper's stderr to helper.log. Windows
         // can inherit that handle even when Command replaces the child's stdio.
@@ -494,6 +728,9 @@ mod implementation {
         let cache = path.parent().ok_or("更新计划路径无效")?.canonicalize().map_err(|e| e.to_string())?;
         let plan: Plan = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let handles = validate(&plan, &cache)?;
+        if plan.app_home.join(RECOVERY_DIR).join(JOURNAL_FILE).exists() {
+            return Err("上次更新尚未完成恢复，请重新登录 Windows".into());
+        }
         report(&cache, &plan, json!({"state":"ready","version":plan.version}))?;
         let mut exited = false;
         let outcome = (|| -> Result<(u32, &'static str, Option<String>), String> {
@@ -538,4 +775,9 @@ mod implementation {
 pub fn run(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)] { implementation::run(path) }
     #[cfg(not(windows))] { let _ = path; Err("Windows 安装助手仅适用于 Windows".into()) }
+}
+
+#[cfg(windows)]
+pub fn recover() -> Result<(), String> {
+    implementation::recover()
 }

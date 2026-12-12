@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,22 +32,36 @@ class WindowsHelperTests(unittest.TestCase):
         crash_script.write_text('Unicode true\nRequestExecutionLevel user\nSilentInstall silent\nSetCompress off\n'
             f'OutFile "{crash}"\nSection\nSetErrorLevel 3\nQuit\nSectionEnd\n',encoding='utf-8-sig')
         subprocess.run([str(MAKENSIS),str(crash_script)],check=True,capture_output=True,timeout=30,creationflags=subprocess.CREATE_NO_WINDOW)
-        for name in ('good','fail','badapp','hold','crash','nopython'):
+        delayed = folder / 'delayed-crash.exe'
+        delayed_script = folder / 'delayed-crash.nsi'
+        delayed_script.write_text(
+            'Unicode true\nRequestExecutionLevel user\nSilentInstall silent\n'
+            f'OutFile "{delayed}"\nSection\n'
+            'ReadEnvStr $0 "TOOLBOX_UPDATE_READY_EVENT"\n'
+            "System::Call 'kernel32::OpenEventW(i 2, i 0, w r0) p.r1'\n"
+            "System::Call 'kernel32::SetEvent(p r1)'\nSystem::Call 'kernel32::CloseHandle(p r1)'\n"
+            'Sleep 2500\nSetErrorLevel 3\nQuit\nSectionEnd\n', encoding='utf-8-sig')
+        subprocess.run([str(MAKENSIS), str(delayed_script)], check=True, capture_output=True, timeout=30,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+        for name in ('good','fail','badapp','hold','crash','nopython','delayed','interrupted'):
             fail=name=='fail'
             payload=dict(version='9.0.1')
             if name=='nopython':payload['layout']=2  # 完整发行版清单，但没有内置运行时
+            if name=='delayed':payload['update_window_ready']=True
             manifest=folder/(name+'.json');manifest.write_text(json.dumps(payload))
             installer=folder/(name+'.exe')
             script=folder/(name+'.nsi')
             binary=SERVICE
             if name=='hold':binary=sleeper
             if name=='crash':binary=crash
+            if name=='delayed':binary=delayed
             if name=='badapp':
                 binary=folder/'not-a-program.exe';binary.write_bytes(b'MZinvalid')
             script.write_text('Unicode true\nRequestExecutionLevel user\nSilentInstall silent\nSetCompress off\n'
                 f'OutFile "{installer}"\nSection\nSetOutPath "$INSTDIR"\n'
                 f'File "/oname=electricity-toolbox.exe" "{binary}"\n'
                 f'SetOutPath "$INSTDIR\\payload"\nFile "/oname=manifest.json" "{manifest}"\n'
+                + ('Sleep 60000\n' if name=='interrupted' else '')
                 + ('SetErrorLevel 7\nQuit\n' if fail else 'SetErrorLevel 0\n')+'SectionEnd\n',encoding='utf-8-sig')
             result=subprocess.run([str(MAKENSIS),str(script)],capture_output=True,timeout=30,creationflags=subprocess.CREATE_NO_WINDOW)
             assert result.returncode==0,result.stdout.decode(errors='replace')+result.stderr.decode(errors='replace')
@@ -150,6 +165,57 @@ class WindowsHelperTests(unittest.TestCase):
         self.assertEqual(self.status()['state'],'failed',self.status())
         self.assertEqual(json.loads((self.target/'payload/manifest.json').read_text())['version'],'9.0.0')
         self.assertEqual((self.home/'keep.txt').read_text(),'KEEP-DATA')
+
+    def test_window_ready_followed_by_delayed_crash_restores_before_cleanup(self):
+        self.launch('delayed')
+        self.commit()
+        self.assertEqual(self.status()['state'], 'failed', self.status())
+        self.assertIn('启动健康观察期内退出', self.status()['error'])
+        self.assertEqual(json.loads((self.target/'payload/manifest.json').read_text())['version'], '9.0.0')
+        self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
+
+    def test_killed_helper_restores_partial_install_using_durable_recovery(self):
+        self.launch('interrupted')
+        directory = self.home / 'state/windows-update-recovery'
+        journal = directory / 'transaction.json'
+        manifest = self.target/'payload/manifest.json'
+        recovery = directory / 'toolbox-recovery.exe'
+        (self.cache/'decision.json').write_text(json.dumps({'token':'test-owned','action':'commit'}))
+        for child in self.processes:
+            child.stdin.close()
+        deadline = time.monotonic() + 12
+        try:
+            while time.monotonic() < deadline:
+                try:
+                    if journal.is_file() and json.loads(manifest.read_text())['version'] == '9.0.1':
+                        break
+                except (OSError, ValueError):
+                    pass
+                time.sleep(.025)
+            else:
+                self.fail(f'安装没有进入中断测试点 {self.status()}')
+        finally:
+            self.helper.kill()
+            self.helper.wait(timeout=5)
+            if journal.is_file():
+                # Windows may finish closing the installer's file handles asynchronously.
+                self.remove_download_cache()
+                subprocess.run([recovery, '--windows-update-recover'], check=True,
+                               capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(json.loads(manifest.read_text())['version'], '9.0.0')
+        self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
+        self.assertFalse(journal.exists())
+
+    def remove_download_cache(self):
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                shutil.rmtree(self.cache)
+                return
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.025)
 
     def test_missing_bundled_python_rolls_back_instead_of_claiming_success(self):
         # Tauri 宿主在后端启动失败时仍存活，只显示「内置 Python 不完整」窗口；

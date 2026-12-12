@@ -3,12 +3,16 @@
 import argparse
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 from urllib.parse import urlencode
 
-from release_github import REPOSITORY, ROOT, GitHub, ReleaseError, credential, tag_arg
+from release_github import REPOSITORY, ROOT, TAG, GitHub, ReleaseError, credential, tag_arg, tag_version
 
 sys.path.insert(0, str(ROOT / "desktop/python"))
 from github_update import UpdateError, trusted_url
@@ -16,10 +20,32 @@ from windows_delta import INDEX_NAME as INDEX, patch_name, select_windows_route
 
 DIGEST = re.compile(r"sha256:([a-f0-9]{64})")
 MAX_METADATA = 2 * 1024**2
+PROOF = "release-manifest.json"
 
 
 def installer_name(tag):
     return f"ElectricityToolbox_{tag[1:]}_windows_x64_setup.exe"
+
+
+def check_candidate(api, tag):
+    commit = api.tag_commit(tag)
+    version = tag_version(tag)
+    if any(tag_version(other) > version for other in api.version_tags()):
+        raise ReleaseError("发行版本必须递增，远端已有更高版本标签")
+    for release in api.releases():
+        other = release["tag_name"]
+        if (release["draft"] is False and TAG.fullmatch(other) and tag_version(other) >= version):
+            raise ReleaseError("远端已公开同版本或更高版本")
+    comparison = api.json(f"/compare/{commit}...main")
+    if comparison["status"] not in {"ahead", "identical"} or comparison["behind_by"] != 0:
+        raise ReleaseError("标签提交不属于远端 main")
+    query = urlencode({"head_sha": commit, "branch": "main", "event": "push", "per_page": 100})
+    runs = api.json(f"/actions/workflows/windows-desktop.yml/runs?{query}")["workflow_runs"]
+    latest = max((run for run in runs if run["head_sha"] == commit and run["head_branch"] == "main"
+                  and run["event"] == "push"), key=lambda run: run["id"], default=None)
+    if latest is None or latest["status"] != "completed" or latest["conclusion"] != "success":
+        raise ReleaseError("标签提交的 main Windows CI 未通过")
+    return commit
 
 
 def wait_for_success(api, tag, commit, wait, timeout=7200):
@@ -36,7 +62,12 @@ def wait_for_success(api, tag, commit, wait, timeout=7200):
             if latest["status"] == "completed":
                 if latest["conclusion"] != "success":
                     raise ReleaseError(f"{tag} 的 release.yml 未通过（{latest['conclusion']}）")
-                return
+                jobs = api.json(f"/actions/runs/{latest['id']}/attempts/{latest['run_attempt']}/jobs")["jobs"]
+                if {job["name"] for job in jobs if job["conclusion"] == "success"} >= {
+                    "build-and-verify", "publish-draft"
+                }:
+                    return latest["id"], latest["run_attempt"]
+                raise ReleaseError("发行工作流缺少成功完成的构建验收或草稿任务")
         if not wait or time.monotonic() >= deadline:
             raise ReleaseError(f"{tag} 尚无成功完成的 release.yml")
         time.sleep(min(20, max(0, deadline - time.monotonic())))
@@ -88,10 +119,14 @@ def checked_pair(api, assets, name):
     return read_verified(api, assets[name], metadata=name == INDEX)
 
 
-def draft_assets(api, release, tag, commit):
+def draft_assets(api, release, tag, commit, *, proof_required=True):
     if release.get("tag_name") != tag or release.get("draft") is not True or release.get("prerelease") is not False:
         raise ReleaseError(f"{tag} 必须是尚未公开的稳定 Draft Release")
     assets = asset_map(release)
+    if proof_required:
+        if PROOF not in assets:
+            raise ReleaseError("缺少构建证明清单")
+        verify_proof(api, assets, release.get("body"), tag, commit)
     version = tag[1:]
     source_name = f"source-{version}.json"
     installer = installer_name(tag)
@@ -125,7 +160,7 @@ def draft_assets(api, release, tag, commit):
                 raise ReleaseError("完整包重设基线时增量索引须为空")
         elif not patches:
             raise ReleaseError("缺少本版本的 Windows x64 增量补丁")
-        if set(assets) != required:
+        if set(assets) != required | ({PROOF} if proof_required else set()):
             raise ReleaseError("Draft Release 附件缺失或存在未列入索引的文件")
         checked_pair(api, assets, installer)
         for name, edge in patches.items():
@@ -138,9 +173,42 @@ def draft_assets(api, release, tag, commit):
     return assets
 
 
+def proof_contents(tag, commit, body, assets):
+    if not isinstance(body, str) or not body.strip():
+        raise ReleaseError("发行正文为空")
+    return dict(schema=1, tag=tag, commit=commit,
+                body_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                assets={name: {key: asset[key] for key in ("size", "digest")}
+                        for name, asset in assets.items() if name != PROOF})
+
+
+def verify_proof(api, assets, body, tag, commit):
+    content = read_verified(api, assets[PROOF], metadata=True)
+    repository = api.repo.removeprefix("/repos/")
+    with tempfile.TemporaryDirectory(prefix="toolbox-release-proof-") as directory:
+        path = Path(directory) / PROOF
+        path.write_bytes(content)
+        try:
+            subprocess.run([
+                "gh", "attestation", "verify", path, "--repo", repository,
+                "--signer-workflow", f"{repository}/.github/workflows/release.yml",
+                "--signer-digest", commit, "--source-ref", f"refs/tags/{tag}",
+                "--source-digest", commit, "--deny-self-hosted-runners",
+            ], env={**os.environ, "GH_TOKEN": api.token}, check=True, timeout=180,
+                stdout=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            raise ReleaseError("GitHub 构建证明校验失败，请确认 gh CLI 可用") from None
+    try:
+        actual = json.loads(content)
+    except ValueError:
+        raise ReleaseError("构建证明清单格式无效") from None
+    if actual != proof_contents(tag, commit, body, assets):
+        raise ReleaseError("发行正文、附件摘要或版本来源与构建证明不一致")
+
+
 def publish(api, tag, *, wait=False, apply=False):
-    commit = api.tag_commit(tag)
-    wait_for_success(api, tag, commit, wait)
+    commit = check_candidate(api, tag)
+    run = wait_for_success(api, tag, commit, wait)
     draft = api.release(tag)
     assets = draft_assets(api, draft, tag, commit)
     if not apply:
@@ -150,13 +218,14 @@ def publish(api, tag, *, wait=False, apply=False):
     # Recheck after the potentially long downloads.
     current = api.release(tag)
     if (current["id"] != draft["id"] or current["draft"] is not True or current["prerelease"] is not False
-            or asset_map(current) != assets or api.tag_commit(tag) != commit):
+            or current["body"] != draft["body"] or asset_map(current) != assets
+            or check_candidate(api, tag) != commit or wait_for_success(api, tag, commit, False) != run):
         raise ReleaseError("校验期间草稿、附件或标签已变化")
-    wait_for_success(api, tag, commit, False)
     api.json(f"/releases/{draft['id']}", "PATCH", {"draft": False})
     published = api.release(tag)
     if (published["id"] != draft["id"] or published["draft"] is not False
-            or published["prerelease"] is not False or asset_map(published) != assets):
+            or published["prerelease"] is not False or published["body"] != draft["body"]
+            or asset_map(published) != assets):
         raise ReleaseError("Release 已请求公开，回读状态或附件发生变化")
     print(f"{tag} 已公开，正在复核公开下载链路。", flush=True)
     for asset in published["assets"]:

@@ -41,13 +41,15 @@ def prepare_workspace(installation: Path, home: Path) -> None:
     require(state["build"] == manifest["build"], "隔离工作区记录的构建标识不匹配")
 
 
-def accept(old: Path, new: Path, patch: Path | None) -> None:
-    for artifact in (old, new, patch):
+def accept(old: Path, new: Path, patch: Path | None, repair_old: Path | None = None,
+           expected_version: str | None = None) -> None:
+    for artifact in (old, new, patch, repair_old):
         if artifact is not None and not artifact.is_file():
             raise FileNotFoundError(artifact)
 
     with installed(new) as fresh, installed(old) as upgrade:
         target = install_version(fresh)
+        require(expected_version is None or target == expected_version, "全新安装版本与发行版本不一致")
         baseline = install_version(upgrade)
         require(version_parts(target) > version_parts(baseline), "新包版本必须高于旧包")
         expected = inventory(fresh)
@@ -85,6 +87,22 @@ def accept(old: Path, new: Path, patch: Path | None) -> None:
             prepare_workspace(upgrade, home)
             require((home / marker).read_text(encoding="utf-8") == marker_text, "覆盖升级改变了工作区数据")
 
+            if repair_old is not None:
+                with installed(repair_old) as repair:
+                    paused = install_version(repair)
+                    require(version_parts(baseline) < version_parts(paused) < version_parts(target),
+                            "修复版本必须高于已暂停版本")
+                    repair_home = work / "repair-workspace"
+                    prepare_workspace(repair, repair_home)
+                    (repair_home / marker).write_text(marker_text, encoding="utf-8")
+                    install_into(new, repair)
+                    require(install_version(repair) == target, "修复包未覆盖升级到目标版本")
+                    require_inventory(inventory(repair), expected, "暂停版本修复")
+                    prepare_workspace(repair, repair_home)
+                    require((repair_home / marker).read_text(encoding="utf-8") == marker_text,
+                            "暂停版本修复改变了工作区数据")
+                    print(f"WINDOWS_REPAIR_ACCEPTANCE=OK {paused} -> {target}")
+
         subprocess.run(
             [sys.executable, ROOT / "tools/smoke_windows_payload.py", fresh / "payload"],
             check=True, timeout=600,
@@ -97,11 +115,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old", type=Path, required=True, help="旧版完整 NSIS 包")
     parser.add_argument("--new", type=Path, required=True, help="本次完整 NSIS 包")
+    parser.add_argument("--repair-old", type=Path, help="待验收的已暂停分发版本完整包")
+    parser.add_argument("--expected-version", help="全新安装必须匹配的发行版本")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--patch", type=Path, help="从旧包版本到新包版本的直达补丁")
     mode.add_argument("--full-only", action="store_true", help="仅验收重设基线的完整包")
     args = parser.parse_args()
-    accept(args.old, args.new, args.patch)
+    accept(args.old, args.new, args.patch, args.repair_old, args.expected_version)
 
 
 if __name__ == "__main__":

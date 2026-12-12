@@ -164,6 +164,7 @@ def build(root,output,full_only=False,base_roots=(),fetch_history=True,limit=3,b
         previous=sorted((r for r in history if not r.get('draft') and not r.get('prerelease') and
             version_parts(r['tag_name'])<version_parts(target)),key=lambda r:version_parts(r['tag_name']),reverse=True)
         seen=set()
+        explicit_roots=set()
         with tempfile.TemporaryDirectory(prefix='ElectricityToolboxHistory-') as folder:
             cache=Path(folder)
             if previous and version_parts(previous[0]['tag_name'])[:2]==version_parts(target)[:2] and any(a['name']==INDEX_NAME for a in previous[0]['assets']):
@@ -176,13 +177,17 @@ def build(root,output,full_only=False,base_roots=(),fetch_history=True,limit=3,b
                     print(f'警告：历史增量索引不可用（{exc}）',flush=True)
             for old in base_roots:
                 base=install_version(old)
-                if base in seen or version_parts(base)[:2]!=version_parts(target)[:2]:continue
+                if base in explicit_roots or version_parts(base)[:2]!=version_parts(target)[:2]:continue
+                explicit_roots.add(base)
                 edge=build_one(old,root,assets,full.stat().st_size,restore_check);seen.add(base)
                 if edge:index['patches'].append(edge)
             candidates={}
             for path in base_installers:
                 version=installer_version(path)
-                if version not in seen:candidates[version]=Path(path)
+                # CI explicitly selects a baseline for a direct upgrade check.
+                # Its historical route may go through a release now paused.
+                if version not in explicit_roots and version_parts(version)[:2]==version_parts(target)[:2]:
+                    candidates[version]=Path(path)
             # Published releases first: clients can only be on those. Local
             # installers merely save the download and fill any remaining slots.
             for release in previous[:limit]:

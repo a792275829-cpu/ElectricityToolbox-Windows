@@ -6,6 +6,8 @@
 
 工具链唯一事实源：`.python-version`（带 Tcl/Tk 的 Windows x64 CPython）、`.node-version`（私有上传工具与桌面前端）、`rust-toolchain.toml`（Rust MSVC）、`packaging/windows/requirements.txt`（依赖 pin，根 `requirements.txt` 仅转引它）与 `packaging/windows/runtime-win-x64.lock.txt`（含 SHA-256 锁文件）。
 
+Windows CI 与发行任务复用 `.github/actions/windows-toolchain`。更新 `.python-version` 时同步更新 `install-python.ps1` 的 Windows x64 standalone 下载与 SHA-256。测试依赖装入独立虚拟环境，载荷从校验后的原始解释器目录构建。
+
 ```powershell
 # 首次初始化（建 .venv、装依赖/Chromium、编译 Rust、准备便携 Node；仅调 Python 可加 -SkipNative）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
@@ -72,32 +74,41 @@ npm --prefix desktop test                                              # 桌面�
 
 ## 4. 正式发行 SOP（仅用户要求时执行）
 
-版本规则：Windows 版本单调递增，已发布版本不复用、不覆盖；跨 MAJOR/MINOR 自动重设增量补丁基线。
+Windows 版本单调递增，已公开的稳定版和暂停分发的版本都占用版本号。
+
+- **PATCH** 修复错误、安全问题或性能回退，保持用户数据格式、已有配置、工作流与受支持的接口兼容。在同一发行系列内继续提供可验收的增量路径。
+- **MINOR** 增加向后兼容的工具或能力，旧工作区和任务配置可继续使用。首次升级使用完整包重设增量补丁基线。
+- **MAJOR** 用于需要用户迁移的破坏性变更，例如工作区结构、受支持接口或运行平台边界变化。发布正文说明兼容性、迁移步骤和回退方式，首次升级使用完整包重设增量补丁基线。
 
 ### 4.1 发行命令序列
 1. 同步远端并回读：`git fetch origin main --tags`。整理 `CHANGELOG.md` 的 `[Unreleased]`（若已发布版本段落超过 8 个，滚动裁剪最旧段落，保留最近 5 个版本；更早历史与长篇发布稿由 Git 历史与 GitHub Releases 承载）。
-2. 执行版本同步、全量校验、推送 `main`、等待 `windows-desktop.yml` 通过，再打标签并公开：
+2. 在短期分支执行版本同步与全量校验，提 PR 并等待 `windows` 检查。合并后等待该提交的 `main` push CI 通过，再从已回读的提交打附注标签：
    ```powershell
    .venv\Scripts\python.exe packaging/tauri/version.py set X.Y.Z --from-unreleased
    .venv\Scripts\python.exe packaging/tauri/version.py check --tag vX.Y.Z --require-notes
    .venv\Scripts\python.exe tools/run_tests.py full --strict
    npm --prefix desktop test
-   git tag vX.Y.Z
+   git tag -a vX.Y.Z <通过CI的main提交> -m "Windows vX.Y.Z"
    git push origin refs/tags/vX.Y.Z
    git ls-remote origin refs/heads/main refs/tags/vX.Y.Z
-   .venv\Scripts\python.exe tools/release_publish.py --tag vX.Y.Z --wait --apply
+   .venv\Scripts\python.exe tools/release_publish.py --tag vX.Y.Z --wait
+   .venv\Scripts\python.exe tools/release_publish.py --tag vX.Y.Z --apply
    ```
 
 ### 4.2 CI 工作流与仓库设置
 - **`windows-desktop.yml`**：PR、main push 与手动校验，跑全量检查与载荷冒烟。
-- **`release.yml`**：推送 `vX.Y.Z` 标签触发（手动重跑须在同名标签 ref 上 dispatch 且 `-f tag=vX.Y.Z`；主动重设基线传 `full_only`）。`build-and-verify` 跑全量测试、校验上一稳定版、构建 NSIS 与补丁、隔离安装/升级/补丁还原验收并生成 GitHub Artifact Attestations；`publish-draft` 在 `release` Environment 创建/续传草稿。
-- **`release_publish.py`**：默认 `--dry-run`，凭据按 `GH_TOKEN` → `GITHUB_TOKEN` → `git credential fill` 读取（禁写命令行/日志）。校验标签、workflow 结论、草稿附件与哈希后，显式 `--apply` 公开并匿名 GET 验所有公开链接返回 HTTP 200。
-- **仓库设置**：`v*` 标签 Ruleset 限制删除与强推；`main` 必过 `windows-desktop.yml` 的 `windows` 检查；`release` Environment 允许 `v*` 部署且自动模式不启用 Required reviewers。
+- **`release.yml`** 由 `vX.Y.Z` 标签推送触发。正式手动重跑在同名标签 ref 上 dispatch，传入 `tag=vX.Y.Z` 和 `rehearsal=false`。主动重设基线时传 `full_only=true`。构建验收完成后，Actions 为包含提交、版本、正文哈希和完整附件摘要的清单生成构建证明，`publish-draft` 在 `release` 环境内创建或续传草稿。
+- **发行演练** 在 GitHub Actions 的 Windows release 页面选源码分支，传入源码现有版本 `tag=vX.Y.Z`，保留 `rehearsal=true`。演练在 Runner 内完成全量测试、全新安装、覆盖升级、补丁还原及附件校验。运行日志提供验收结果，二进制仅留在本次 Runner。
+- **暂停分发演练** 在发行演练中填写 `simulate_paused`，指定源码版本之前最新的稳定标签。用更早的稳定版验收增量路径，并从模拟暂停版本验收完整包修复及数据保留。现有 Release 保持原状态。
+- **`release_publish.py`** 默认 dry-run。凭据按 `GH_TOKEN` → `GITHUB_TOKEN` → `git credential fill` 读取。安装 GitHub CLI 以校验构建证明。脚本要求远端版本递增、附注标签与 `main` 的通过提交一致、正式发行流程通过、正文及附件与证明匹配。显式 `--apply` 复核后公开，并匿名回读所有下载链接。具备仓库 Release 写权限的维护者须通过此入口公开草稿。
+- **仓库设置** `v*` 标签 Ruleset 禁止更新和删除，`release` 部署环境仅允许 `v*` 标签。主线通过 PR 变更，并要求 GitHub Actions 的 `windows` 检查。维护者可在 CI 通过后合并自己的 PR，批准人数为 0。
 
 ### 4.3 问题版本止损（暂停分发）
-将公开版本转为 prerelease 并在正文顶部标注暂停说明，保留历史附件供补丁链使用；修复后递增版本号重新发行：
+将公开版本转为 prerelease 并在正文顶部标注暂停说明。先验证备用稳定版本及其更新索引，执行后回读 latest 与可选增量路径的公开下载。历史附件继续服务补丁链，稳定渠道不会向已升级用户提供降级。修复版本用更高版本号，正式构建从可用的稳定基线验收补丁，并从已暂停版验收完整包覆盖升级，检查原有数据标记。
 
 ```powershell
 .venv\Scripts\python.exe tools/release_yank.py --tag vX.Y.Z --dry-run
 .venv\Scripts\python.exe tools/release_yank.py --tag vX.Y.Z --apply
 ```
+
+GitHub 不可变发行锁定已公开附件与标签，允许更新正文、prerelease 和 latest 状态，与暂停分发方式兼容。启用前先在测试仓库验证公开、暂停与保留历史补丁的全过程。后续在发行环境接入 Windows 代码签名，使用现有签名参数，验收签名与时间戳后再要求签名产物。
