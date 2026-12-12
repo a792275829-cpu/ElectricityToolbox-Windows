@@ -19,7 +19,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start_source_test.ps1 -Smo
 .venv\Scripts\python.exe native/price-xlsx/build.py
 ```
 
-也可双击 `00_启动/` 下的 `.cmd` 入口。修改 `requirements.txt` 或 `.python-version` 后，按 `runtime-win-x64.lock.txt` 头部命令重新生成锁文件，再运行严格测试。
+也可双击 `00_启动/Windows初始化.cmd` 初始化，双击 `00_启动/Windows启动.cmd` 启动。修改 `requirements.txt` 或 `.python-version` 后，按 `runtime-win-x64.lock.txt` 头部命令重新生成锁文件，再运行严格测试。
 
 ### 统一测试与文档校验入口
 

@@ -284,18 +284,27 @@ class CredentialsPanelTests(unittest.TestCase):
 
         self.root.destroy()
         with tempfile.TemporaryDirectory() as directory:
-            app = ToolboxApp(workspace=Path(directory), page_factories={name: lambda parent, _paths, _registry: tk.Frame(parent) for name in PAGE_NAMES}, lazy_pages=True)
+            with mock.patch("toolbox.app.windows_work_area", return_value=(0, 0, 1280, 720)):
+                app = ToolboxApp(workspace=Path(directory), page_factories={name: lambda parent, _paths, _registry: tk.Frame(parent) for name in PAGE_NAMES}, lazy_pages=True)
             self.root = app
             app.update()
-            from tests.screen_layout import skip_if_window_does_not_fit
-            skip_if_window_does_not_fit(self, app)
+            app.show_right_rail()
+            app.update()
             panel = app.credentials_panel
             self.assertEqual(panel.master, app.task_center.master)
             self.assertLess(int(app.task_center.grid_info()["row"]), int(panel.grid_info()["row"]))
             self.assertLess(int(panel.grid_info()["row"]), int(app.diagnostic_center.grid_info()["row"]))
             self.assertGreater(app.task_center.listbox.winfo_height(), 20)
-            self.assertLessEqual(panel.winfo_rooty() + panel.winfo_height(), app.status_bar.winfo_rooty())
-            self.assertLessEqual(app.diagnostic_center.winfo_rooty() + app.diagnostic_center.winfo_height(), app.status_bar.winfo_rooty())
+            canvas = app.right_rail.canvas
+            bottom = canvas.winfo_rooty() + canvas.winfo_height()
+            self.assertLessEqual(bottom, app.status_bar.winfo_rooty())
+            self.assertLessEqual(panel.winfo_rooty() + panel.winfo_height(), bottom)
+            if app.diagnostic_center.winfo_rooty() + app.diagnostic_center.winfo_height() > bottom:
+                self.assertTrue(app.right_rail.vertical.winfo_ismapped())
+                canvas.yview_moveto(1)
+                app.update_idletasks()
+            self.assertGreaterEqual(app.diagnostic_center.winfo_rooty(), canvas.winfo_rooty())
+            self.assertLessEqual(app.diagnostic_center.winfo_rooty() + app.diagnostic_center.winfo_height(), bottom)
             panel.username_var.set("last-edit")
             panel.password_var.set("secret")
             # Close before the debounce fires still persists a complete edit.

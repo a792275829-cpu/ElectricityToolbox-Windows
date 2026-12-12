@@ -1,0 +1,116 @@
+name: Windows toolchain and tests
+description: Install pinned Windows x64 Python and optionally run the common test suite
+inputs:
+  full:
+    description: Install Node and Rust and run the complete test suite
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Install pinned standalone Python
+      shell: pwsh
+      run: |
+        & "$env:GITHUB_WORKSPACE/.github/actions/windows-toolchain/install-python.ps1"
+    - name: Create the CI virtual environment
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: |
+        & "$env:PAYLOAD_PYTHON_ROOT/python.exe" -m venv .venv
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        "$env:GITHUB_WORKSPACE/.venv/Scripts" >> $env:GITHUB_PATH
+    - name: Check Markdown relative links
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: python -X utf8 tools/check_doc_links.py
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      if: inputs.full == 'true'
+      with:
+        node-version-file: .node-version
+        cache: npm
+        cache-dependency-path: desktop/package-lock.json
+    - name: Install pinned Rust toolchain
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: |
+        $channel = python -c "import tomllib;print(tomllib.load(open('rust-toolchain.toml','rb'))['toolchain']['channel'])"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        rustup toolchain install $channel --profile minimal
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        rustc --version
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      if: inputs.full == 'true'
+      with:
+        workspaces: |
+          native/price-xlsx -> target
+          desktop/src-tauri -> target
+    - shell: pwsh
+      if: inputs.full == 'true'
+      run: >-
+        python -m pip install --only-binary :all: --require-hashes -r packaging/windows/build-requirements.txt
+    - shell: pwsh
+      if: inputs.full == 'true'
+      run: >-
+        python -m pip install --only-binary :all: --require-hashes
+        -r packaging/windows/runtime-win-x64.lock.txt
+    - name: Install Chromium for browser lifecycle regressions
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: python -m playwright install chromium
+    - name: Source launcher dependency and version smoke
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: ./start_source_test.ps1 -Smoke -Python (Get-Command python).Source
+    - run: python native/price-xlsx/build.py
+      if: inputs.full == 'true'
+      shell: pwsh
+    - run: cargo test --manifest-path native/price-xlsx/Cargo.toml --locked
+      if: inputs.full == 'true'
+      shell: pwsh
+    - run: python packaging/tauri/version.py check --require-notes
+      if: inputs.full == 'true'
+      shell: pwsh
+    - name: Install optional uploader dependencies
+      if: inputs.full == 'true'
+      working-directory: 电力工具脚本/private-data-uploader-tool
+      shell: pwsh
+      run: npm ci --ignore-scripts --no-audit --no-fund
+    - name: Install pinned NSIS for real installer regressions
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: |
+        $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.11.zip'
+        Invoke-WebRequest -Uri 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip' -OutFile $archive
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1') {
+          throw 'NSIS SHA-256 mismatch'
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+        $nsis = Join-Path $env:RUNNER_TEMP 'nsis-3.11/makensis.exe'
+        if (-not (Test-Path -LiteralPath $nsis -PathType Leaf)) { throw 'Pinned NSIS archive is incomplete.' }
+        "TOOLBOX_MAKENSIS=$nsis" >> $env:GITHUB_ENV
+    - name: All registered Python and Node regressions
+      if: inputs.full == 'true'
+      env:
+        TOOLBOX_XLSX_BACKEND: rust
+        TOOLBOX_COMPUTE_BACKEND: rust
+        TOOLBOX_500KV_BACKEND: rust
+        TOOLBOX_REPORT_PDF_E2E: '1'
+      shell: pwsh
+      run: python tools/run_tests.py full --strict
+    - run: npm ci
+      if: inputs.full == 'true'
+      shell: pwsh
+      working-directory: desktop
+    - run: npm --prefix desktop test
+      if: inputs.full == 'true'
+      shell: pwsh
+    - run: npm run web:build
+      if: inputs.full == 'true'
+      shell: pwsh
+      working-directory: desktop
+    - name: Compile and test Rust desktop protocol
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force desktop/src-tauri/payload | Out-Null
+        cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

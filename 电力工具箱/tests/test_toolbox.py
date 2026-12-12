@@ -2923,12 +2923,13 @@ class LauncherTests(unittest.TestCase):
 
 
     def test_readme_documents_unified_and_legacy_launchers(self) -> None:
-        readme = next(self.script_root.glob("*/README_*.txt"))
+        readme = self.script_root / "docs/maintenance.md"
         content = readme.read_text(encoding="utf-8")
 
         # Directory guidance must name the current Windows entry point.
         self.assertIn("00_启动", content)
         self.assertIn("Windows启动.cmd", content)
+        self.assertTrue((self.script_root / "00_启动" / "Windows启动.cmd").is_file())
         self.assertNotIn(".command", content)
 
 

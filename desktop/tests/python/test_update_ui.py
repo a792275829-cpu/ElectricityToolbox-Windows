@@ -267,18 +267,21 @@ class UpdateUiTests(unittest.TestCase):
 
     def test_window_follows_dpi_scale_and_stays_inside_work_area(self):
         self.controller.release = self.release
+        self.controller.show()
+        window = self.controller.window
         with patch('update_ui.window_scale', return_value=2.0), \
                 patch('update_ui.windows_work_area', return_value=(0, 0, 3840, 2160)), \
-                patch('update_ui.windows_frame_metrics', return_value=(16, 39)):
-            self.controller.show()
-            window = self.controller.window
-            self.app.update()
-        self.assertGreaterEqual(window.winfo_width(), int(window.WIDTH * 2) - 40)
-        self.assertLessEqual(window.winfo_height(), 2160 - 39)
-        self.assertGreaterEqual(window.winfo_x(), 0)
-        self.assertGreaterEqual(window.winfo_y(), 0)
-        self.assertLessEqual(window.winfo_x() + window.winfo_width(), 3840)
-        self.assertLessEqual(window.winfo_y() + window.winfo_height(), 2160)
+                patch('update_ui.windows_frame_metrics', return_value=(16, 39)), \
+                patch.object(window, 'geometry') as requested:
+            window._fit_to_content()
+        # Windows clamps mapped windows to the real display even for a mocked work area.
+        size, x, y = requested.call_args.args[0].split('+')
+        width, height = map(int, size.split('x'))
+        self.assertEqual(width, window.WIDTH * 2)
+        self.assertGreaterEqual(int(x), 0)
+        self.assertGreaterEqual(int(y), 0)
+        self.assertLessEqual(int(x) + width + 16, 3840)
+        self.assertLessEqual(int(y) + height + 39, 2160)
 
     def test_long_notes_open_taller_with_actions_visible(self):
         notes = "\n".join(f"第{i}条：修复更新窗口过小导致无法完整查看更新说明。" for i in range(80))

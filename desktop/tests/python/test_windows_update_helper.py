@@ -12,7 +12,7 @@ import unittest
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'desktop/python'))
 SERVICE=Path(os.environ.get('TOOLBOX_SERVICE_BINARY',ROOT/'电力工具箱/bin/toolbox-service.exe'))
-MAKENSIS=Path(os.environ.get('LOCALAPPDATA',''))/'tauri/NSIS/makensis.exe'
+MAKENSIS=Path(os.environ.get('TOOLBOX_MAKENSIS') or Path(os.environ.get('LOCALAPPDATA',''))/'tauri/NSIS/makensis.exe')
 
 @unittest.skipUnless(os.name=='nt' and SERVICE.is_file() and MAKENSIS.is_file(),'Windows native helper and NSIS')
 class WindowsHelperTests(unittest.TestCase):
@@ -247,14 +247,13 @@ class WindowsHelperTests(unittest.TestCase):
         user.FindWindowW.restype = wintypes.HWND
         user.FindWindowExW.argtypes = (wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
         user.FindWindowExW.restype = wintypes.HWND
-        user.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
         user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
         user.IsWindowVisible.argtypes = (wintypes.HWND,)
         self.launch_delta(wait_timeout_ms=6000)
         (self.cache/'decision.json').write_text(json.dumps({'token':self.prepared.token,'action':'commit'}))
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            window = user.FindWindowW("STATIC", "电力工具箱 · 软件更新")
+            window = user.FindWindowW("ElectricityToolbox.UpdateProgress", "电力工具箱 · 软件更新")
             pid = wintypes.DWORD()
             if window and user.IsWindowVisible(window):
                 user.GetWindowThreadProcessId(window, ctypes.byref(pid))
@@ -264,16 +263,9 @@ class WindowsHelperTests(unittest.TestCase):
         else:
             self.fail("旧版退出交接期间未找到更新助手的进度窗口")
         label = user.FindWindowExW(window, None, "STATIC", None)
-        track = user.FindWindowExW(window, label, "STATIC", None)
-        bar = user.FindWindowExW(track, None, "STATIC", None)
-        self.assertTrue(bar)
-        positions = set()
-        for _ in range(4):
-            rect = wintypes.RECT()
-            self.assertTrue(user.GetWindowRect(bar, ctypes.byref(rect)))
-            positions.add(rect.left)
-            time.sleep(.1)
-        self.assertGreater(len(positions), 1, "更新助手的进度条应持续显示活动")
+        # The current progress indicator is painted in the parent window.
+        self.assertTrue(label)
+        self.assertTrue(user.IsWindowVisible(label))
         self.commit_delta()
         self.assertEqual(self.status()['state'],'succeeded',self.status())
         self.assertEqual(self.status()['mode'],'delta')
