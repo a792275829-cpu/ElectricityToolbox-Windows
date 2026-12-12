@@ -12,7 +12,7 @@ import unittest
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'desktop/python'))
 SERVICE=Path(os.environ.get('TOOLBOX_SERVICE_BINARY',ROOT/'电力工具箱/bin/toolbox-service.exe'))
-MAKENSIS=Path(os.environ.get('LOCALAPPDATA',''))/'tauri/NSIS/makensis.exe'
+MAKENSIS=Path(os.environ.get('TOOLBOX_MAKENSIS') or Path(os.environ.get('LOCALAPPDATA',''))/'tauri/NSIS/makensis.exe')
 
 @unittest.skipUnless(os.name=='nt' and SERVICE.is_file() and MAKENSIS.is_file(),'Windows native helper and NSIS')
 class WindowsHelperTests(unittest.TestCase):

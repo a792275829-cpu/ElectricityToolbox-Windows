@@ -74,6 +74,14 @@ runs:
       working-directory: 电力工具脚本/private-data-uploader-tool
       shell: pwsh
       run: npm ci --ignore-scripts --no-audit --no-fund
+    - name: Locate NSIS for real installer regressions
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: |
+        $nsis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+        if (-not $nsis) { $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe' }
+        if (-not (Test-Path -LiteralPath $nsis -PathType Leaf)) { throw 'The Windows runner needs NSIS.' }
+        "TOOLBOX_MAKENSIS=$nsis" >> $env:GITHUB_ENV
     - name: All registered Python and Node regressions
       if: inputs.full == 'true'
       env:
