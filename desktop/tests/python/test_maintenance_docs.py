@@ -151,15 +151,18 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         self.assertEqual({p.name for p in workflows.glob("*.yml")}, {"windows-desktop.yml", "release.yml"})
         docs = (ROOT / "docs/maintenance.md").read_text(encoding="utf-8")
+        common = "./.github/actions/windows-toolchain"
+        action = (ROOT / ".github/actions/windows-toolchain/action.yml").read_text(encoding="utf-8")
+        for step in ("npm --prefix desktop test", "--require-hashes -r packaging/windows/build-requirements.txt",
+                     "packaging/windows/runtime-win-x64.lock.txt", "tools/run_tests.py full --strict"):
+            self.assertIn(step, action)
         for path in workflows.glob("*.yml"):
-            text = path.read_text(encoding="utf-8")
             self.assertIn(path.name, docs)
-            self.assertIn("npm --prefix desktop test", text)
-            self.assertIn("--require-hashes -r packaging/windows/build-requirements.txt", text)
-            references = re.findall(r"^\s*- uses: (.*)$", text, re.M)
-            self.assertTrue(references)
-            for reference in references:
-                self.assertRegex(reference, r"^[\w./-]+@[0-9a-f]{40} # v[0-9]+$")
+            self.assertIn(f"uses: {common}", path.read_text(encoding="utf-8"))
+        for text in (action, *(p.read_text(encoding="utf-8") for p in workflows.glob("*.yml"))):
+            for reference in re.findall(r"^\s*- uses: (.*)$", text, re.M):
+                if reference != common:
+                    self.assertRegex(reference, r"^[\w./-]+@[0-9a-f]{40} # v[0-9]+$")
         release = (workflows / "release.yml").read_text(encoding="utf-8")
         for marker in ("build-and-verify:", "environment: release", "needs: build-and-verify",
                        "id-token: write", "attestations: write", "tools/release_ci.py"):
