@@ -74,13 +74,18 @@ runs:
       working-directory: 电力工具脚本/private-data-uploader-tool
       shell: pwsh
       run: npm ci --ignore-scripts --no-audit --no-fund
-    - name: Locate NSIS for real installer regressions
+    - name: Install pinned NSIS for real installer regressions
       if: inputs.full == 'true'
       shell: pwsh
       run: |
-        $nsis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
-        if (-not $nsis) { $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe' }
-        if (-not (Test-Path -LiteralPath $nsis -PathType Leaf)) { throw 'The Windows runner needs NSIS.' }
+        $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.11.zip'
+        Invoke-WebRequest -Uri 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip' -OutFile $archive
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1') {
+          throw 'NSIS SHA-256 mismatch'
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+        $nsis = Join-Path $env:RUNNER_TEMP 'nsis-3.11/makensis.exe'
+        if (-not (Test-Path -LiteralPath $nsis -PathType Leaf)) { throw 'Pinned NSIS archive is incomplete.' }
         "TOOLBOX_MAKENSIS=$nsis" >> $env:GITHUB_ENV
     - name: All registered Python and Node regressions
       if: inputs.full == 'true'

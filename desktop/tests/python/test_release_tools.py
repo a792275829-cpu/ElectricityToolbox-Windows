@@ -303,7 +303,7 @@ $build = Join-Path $env:TOOLBOX_FIXTURE 'packaging/windows/build.ps1'
         accept_installer.require_inventory({"same": 1}, {"same": 1}, "覆盖升级")
 
     def test_real_nsis_preinstall_removes_payload_and_preserves_user_files(self):
-        nsis = Path(os.environ["LOCALAPPDATA"]) / "tauri/NSIS/makensis.exe"
+        nsis = Path(os.environ.get("TOOLBOX_MAKENSIS") or Path(os.environ["LOCALAPPDATA"]) / "tauri/NSIS/makensis.exe")
         if not nsis.is_file():
             self.skipTest("Tauri NSIS is not cached")
         with tempfile.TemporaryDirectory() as directory:
