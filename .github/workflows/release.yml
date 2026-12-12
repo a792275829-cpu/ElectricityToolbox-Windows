@@ -16,10 +16,13 @@ on:
         description: Build and accept from a branch without uploading binaries
         type: boolean
         default: true
+      simulate_paused:
+        description: Rehearsal only. Treat the prior stable tag as paused without changing GitHub Releases
+        type: string
 
 permissions: {}
 concurrency:
-  group: ${{ inputs.rehearsal && format('windows-rehearsal-{0}', github.ref) || 'windows-release' }}
+  group: ${{ inputs.rehearsal && format('windows-rehearsal-{0}-{1}', github.ref, inputs.simulate_paused || 'normal') || 'windows-release' }}
   cancel-in-progress: false
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -40,6 +43,7 @@ jobs:
         env:
           DISPATCH_TAG: ${{ inputs.tag }}
           REHEARSAL: ${{ inputs.rehearsal }}
+          SIMULATE_PAUSED: ${{ inputs.simulate_paused }}
         run: |
           if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
             throw 'The source version must be vX.Y.Z.'
@@ -47,6 +51,7 @@ jobs:
           if ($env:REHEARSAL -eq 'true') {
             if ($env:GITHUB_REF_TYPE -ne 'branch') { throw 'Select a branch for rehearsal.' }
           } elseif ($env:GITHUB_REF -cne "refs/tags/$env:RELEASE_TAG" -or
+              $env:SIMULATE_PAUSED -or
               ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:DISPATCH_TAG -cne $env:RELEASE_TAG)) {
             throw 'Run release.yml on the existing tag ref and supply that same tag when dispatching.'
           }
@@ -72,11 +77,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FULL_ONLY: ${{ inputs.full_only }}
+          SIMULATE_PAUSED: ${{ inputs.simulate_paused }}
         run: |
           $baselineDir = Join-Path $env:RUNNER_TEMP 'toolbox-baseline'
-          $old = python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG baseline --output $baselineDir
+          $baselineArgs = @('--output', $baselineDir)
+          if ($env:SIMULATE_PAUSED) { $baselineArgs += @('--simulate-paused', $env:SIMULATE_PAUSED) }
+          $old = python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG baseline @baselineArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $repair = python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG repair-baseline --output $baselineDir
+          $repair = python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG repair-baseline @baselineArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $series = $env:RELEASE_TAG.Substring(1) -replace '\.[0-9]+$', ''
           $oldSeries = [regex]::Match((Split-Path -Leaf $old), '^ElectricityToolbox_([0-9]+\.[0-9]+)\.').Groups[1].Value

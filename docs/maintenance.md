@@ -99,6 +99,7 @@ Windows 版本单调递增，已公开的稳定版和暂停分发的版本都占
 - **`windows-desktop.yml`**：PR、main push 与手动校验，跑全量检查与载荷冒烟。
 - **`release.yml`** 由 `vX.Y.Z` 标签推送触发。正式手动重跑在同名标签 ref 上 dispatch，传入 `tag=vX.Y.Z` 和 `rehearsal=false`。主动重设基线时传 `full_only=true`。构建验收完成后，Actions 为包含提交、版本、正文哈希和完整附件摘要的清单生成构建证明，`publish-draft` 在 `release` 环境内创建或续传草稿。
 - **发行演练** 在 GitHub Actions 的 Windows release 页面选源码分支，传入源码现有版本 `tag=vX.Y.Z`，保留 `rehearsal=true`。演练在 Runner 内完成全量测试、全新安装、覆盖升级、补丁还原及附件校验。运行日志提供验收结果，二进制仅留在本次 Runner。
+- **暂停分发演练** 在发行演练中填写 `simulate_paused`，指定源码版本之前最新的稳定标签。用更早的稳定版验收增量路径，并从模拟暂停版本验收完整包修复及数据保留。现有 Release 保持原状态。
 - **`release_publish.py`** 默认 dry-run。凭据按 `GH_TOKEN` → `GITHUB_TOKEN` → `git credential fill` 读取。安装 GitHub CLI 以校验构建证明。脚本要求远端版本递增、附注标签与 `main` 的通过提交一致、正式发行流程通过、正文及附件与证明匹配。显式 `--apply` 复核后公开，并匿名回读所有下载链接。具备仓库 Release 写权限的维护者须通过此入口公开草稿。
 - **仓库设置** `v*` 标签 Ruleset 禁止更新和删除，`release` 部署环境仅允许 `v*` 标签。主线通过 PR 变更，并要求 GitHub Actions 的 `windows` 检查。维护者可在 CI 通过后合并自己的 PR，批准人数为 0。
 

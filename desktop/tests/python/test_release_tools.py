@@ -246,6 +246,19 @@ class ReleaseTests(unittest.TestCase):
                 release_ci.publish_draft(self.api, TAG, github.REPOSITORY, root, notes)
         run.assert_not_called()
 
+    def test_rehearsal_skips_paused_baseline_and_uses_it_for_the_repair_path(self):
+        releases = [dict(tag_name=tag, draft=False, prerelease=False)
+                    for tag in ("v0.1.46", "v0.1.47", "v0.1.48")]
+        self.api.releases.return_value = releases
+        target = Path("rehearsal-fixture")
+        self.assertEqual(release_ci.previous_stable(self.api, TAG, excluded="v0.1.48"), releases[1])
+        with patch.object(release_ci, "download_installer") as download:
+            release_ci.repair_baseline(self.api, TAG, target, simulated="v0.1.48")
+            download.assert_called_once_with(self.api, releases[2], target)
+            with self.assertRaisesRegex(github.ReleaseError, "最新的稳定版"):
+                release_ci.repair_baseline(self.api, TAG, target, simulated="v0.1.47")
+        self.api.json.assert_not_called()
+
 
     def test_collect_requires_direct_patch_and_stages_only_after_acceptance(self):
         with tempfile.TemporaryDirectory() as directory:

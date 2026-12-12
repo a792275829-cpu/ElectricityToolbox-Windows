@@ -14,10 +14,10 @@ from release_publish import (INDEX, PROOF, asset_map, check_candidate, draft_ass
                              proof_contents, read_verified, verify_proof)
 
 
-def previous_stable(api, tag):
+def previous_stable(api, tag, *, excluded=None):
     candidates = (release for release in api.releases()
                   if release["draft"] is False and release["prerelease"] is False
-                  and TAG.fullmatch(release["tag_name"])
+                  and TAG.fullmatch(release["tag_name"]) and release["tag_name"] != excluded
                   and tag_version(release["tag_name"]) < tag_version(tag))
     release = max(candidates, key=lambda item: tag_version(item["tag_name"]), default=None)
     if release is None:
@@ -35,8 +35,13 @@ def download_installer(api, release, output):
     print(destination.resolve())
 
 
-def repair_baseline(api, tag, output):
+def repair_baseline(api, tag, output, *, simulated=None):
     stable = previous_stable(api, tag)
+    if simulated is not None:
+        if stable["tag_name"] != simulated:
+            raise ReleaseError("演练的暂停版本须为源码版本之前最新的稳定版")
+        download_installer(api, stable, output)
+        return
     lower, upper = tag_version(stable["tag_name"]), tag_version(tag)
     paused = [item for item in api.releases() if item["draft"] is False and item["prerelease"] is True
               and (item.get("body") or "").startswith(PAUSE_NOTICE)
@@ -149,6 +154,8 @@ def main():
     download.add_argument("--output", required=True, type=Path)
     repair = subparsers.add_parser("repair-baseline")
     repair.add_argument("--output", required=True, type=Path)
+    for command in (download, repair):
+        command.add_argument("--simulate-paused", type=tag_arg)
     stage = subparsers.add_parser("collect")
     stage.add_argument("--old", required=True, type=Path)
     stage.add_argument("--dist", required=True, type=Path)
@@ -172,9 +179,9 @@ def main():
         else:
             api = GitHub(credential(), args.repository)
             if args.action == "baseline":
-                download_installer(api, previous_stable(api, tag), args.output)
+                download_installer(api, previous_stable(api, tag, excluded=args.simulate_paused), args.output)
             elif args.action == "repair-baseline":
-                repair_baseline(api, tag, args.output)
+                repair_baseline(api, tag, args.output, simulated=args.simulate_paused)
             elif args.action == "candidate":
                 if check_candidate(api, tag) != checked_out_commit():
                     raise ReleaseError("当前检出提交与远端附注标签不一致")
