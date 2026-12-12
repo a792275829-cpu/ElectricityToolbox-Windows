@@ -61,6 +61,42 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(index['patches'][0],edge)
             self.assertEqual(len(index['patches']),2)
 
+    def test_explicit_baseline_still_gets_a_direct_patch_when_history_already_uses_it(self):
+        """A repair must validate a direct upgrade from the earlier stable installation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            old = self.tree(folder, '1.0.1')
+            new = self.tree(folder, '1.0.3')
+            installer = folder / 'ElectricityToolbox_1.0.1_windows_x64_setup.exe'
+            installer.write_bytes(b'MZold')
+            (folder / 'ElectricityToolbox_1.0.3_windows_x64_setup.exe').write_bytes(b'full' * 1000)
+            name = builder.patch_name('1.0.1', '1.0.2')
+            edge = dict(base='1.0.1', target='1.0.2', name=name, size=10, digest='sha256:' + 'a' * 64,
+                        browser_download_url=f'https://github.com/{builder.REPOSITORY}/releases/download/v1.0.2/{name}')
+            history = folder / 'history.json'
+            history.write_text(json.dumps(dict(format=1, version='1.0.2', platform='windows-x64', patches=[edge])))
+            releases = [dict(tag_name='v1.0.2', draft=False, prerelease=False, assets=[dict(name=builder.INDEX_NAME)])]
+
+            @contextmanager
+            def fake_installed(path):
+                self.assertEqual(path, installer)
+                yield old
+
+            def fetch_history(release, filename, cache):
+                if filename != builder.INDEX_NAME:
+                    raise FileNotFoundError(filename)
+                return history
+
+            with patch.object(builder, 'releases', return_value=releases), \
+                    patch.object(builder, 'fetch_asset', side_effect=fetch_history), \
+                    patch.object(builder, 'installed', fake_installed):
+                assets = builder.build(new, folder, base_installers=[installer])
+            patches = json.loads((assets / builder.INDEX_NAME).read_text())['patches']
+            self.assertEqual(patches[0], edge)
+            self.assertEqual({(item['base'], item['target']) for item in patches},
+                             {('1.0.1', '1.0.2'), ('1.0.1', '1.0.3')})
+            self.assertTrue((assets / builder.patch_name('1.0.1', '1.0.3')).is_file())
+
     def test_releases_reads_public_api_when_gh_is_missing(self):
         payload=[dict(tag_name='v1.0.1')]
         with patch.object(builder,'gh',side_effect=FileNotFoundError('gh missing')) as cli, \
