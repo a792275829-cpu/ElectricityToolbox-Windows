@@ -72,8 +72,7 @@ impl Progress {
 
     pub(crate) fn wait_for_window(&self, pid: u32) -> Option<bool> {
         let event = self.ready.as_ref()?;
-        // Leave restart and rollback policy to the installer. This timeout
-        // only limits how long the status window can remain on screen.
+        // The transaction must roll back if the window fails to become ready.
         let timeout = 90_000;
         let process = if pid == 0 { null_mut() } else {
             unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) }

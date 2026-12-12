@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 API = "api.github.com"
 REPOSITORY = "a792275829-cpu/ElectricityToolbox-Windows"
+PAUSE_NOTICE = "> ⚠️ **已暂停分发。** 请使用最新稳定版。此版本的历史附件保留供增量更新使用。"
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 SHA = re.compile(r"[a-f0-9]{40}")
 ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com",
@@ -126,16 +127,23 @@ class GitHub:
         raise ReleaseError("GitHub Release 列表超过分页上限")
 
     def tag_commit(self, tag):
-        ref = self.json(f"/git/ref/tags/{tag}")["object"]
-        for _ in range(8):
-            if not SHA.fullmatch(ref["sha"]):
-                break
-            if ref["type"] == "commit":
-                return ref["sha"]
-            if ref["type"] != "tag":
-                break
-            ref = self.json(f"/git/tags/{ref['sha']}")["object"]
-        raise ReleaseError("标签未指向有效提交")
+        ref = self.json(f"/git/ref/tags/{tag_arg(tag)}")["object"]
+        if ref["type"] != "tag" or not SHA.fullmatch(ref["sha"]):
+            raise ReleaseError("正式发行要求附注标签（git tag -a）")
+        annotation = self.json(f"/git/tags/{ref['sha']}")
+        target = annotation["object"]
+        if (annotation["tag"] != tag or not annotation["message"].strip()
+                or target["type"] != "commit" or not SHA.fullmatch(target["sha"])):
+            raise ReleaseError("附注标签名称、消息或提交不匹配")
+        return target["sha"]
+
+    def version_tags(self):
+        for page in range(1, 101):
+            tags = self.json(f"/tags?per_page=100&page={page}")
+            yield from (item["name"] for item in tags if TAG.fullmatch(item["name"]))
+            if len(tags) < 100:
+                return
+        raise ReleaseError("GitHub 标签列表超过分页上限")
 
     def asset(self, asset_id):
         if type(asset_id) is not int or asset_id <= 0:

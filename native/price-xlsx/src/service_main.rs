@@ -358,6 +358,14 @@ fn call(config: &Config, shared: &Shared, closed: &AtomicBool, method: &str, par
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|arg| arg == "--windows-update-recover") {
+        if let Err(error) = windows_update::recover() {
+            eprintln!("Windows 更新恢复未完成：{error}");
+            std::process::exit(2);
+        }
+        return;
+    }
     if let Some(path) = args.windows(2).find(|pair| pair[0] == "--windows-update-helper") {
         if let Err(error) = windows_update::run(std::path::Path::new(&path[1])) {
             eprintln!("Windows 更新未完成：{error}");

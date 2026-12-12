@@ -5,17 +5,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing vX.Y.Z tag. Select the same tag as the workflow ref.
+        description: Source version vX.Y.Z. For a formal build select the matching tag ref.
         required: true
         type: string
       full_only:
         description: Reset the patch baseline with a full installer
         type: boolean
         default: false
+      rehearsal:
+        description: Build and accept from a branch without uploading binaries
+        type: boolean
+        default: true
 
 permissions: {}
 concurrency:
-  group: windows-release-${{ inputs.tag || github.ref_name }}
+  group: ${{ inputs.rehearsal && format('windows-rehearsal-{0}', github.ref) || 'windows-release' }}
   cancel-in-progress: false
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -28,15 +32,21 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+      actions: read
       id-token: write
       attestations: write
     steps:
       - name: Validate release ref
         env:
           DISPATCH_TAG: ${{ inputs.tag }}
+          REHEARSAL: ${{ inputs.rehearsal }}
         run: |
-          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or
-              $env:GITHUB_REF -cne "refs/tags/$env:RELEASE_TAG" -or
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'The source version must be vX.Y.Z.'
+          }
+          if ($env:REHEARSAL -eq 'true') {
+            if ($env:GITHUB_REF_TYPE -ne 'branch') { throw 'Select a branch for rehearsal.' }
+          } elseif ($env:GITHUB_REF -cne "refs/tags/$env:RELEASE_TAG" -or
               ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:DISPATCH_TAG -cne $env:RELEASE_TAG)) {
             throw 'Run release.yml on the existing tag ref and supply that same tag when dispatching.'
           }
@@ -47,6 +57,17 @@ jobs:
       - uses: ./.github/actions/windows-toolchain
         with:
           full: 'true'
+      - name: Validate source version and prepare release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REHEARSAL: ${{ inputs.rehearsal }}
+        run: |
+          if ($env:REHEARSAL -ne 'true') {
+            python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG candidate
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          python packaging/tauri/version.py check --tag $env:RELEASE_TAG --require-notes --release-notes dist/release-notes.md
       - name: Build and verify genuine Windows x64 installers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -55,29 +76,39 @@ jobs:
           $baselineDir = Join-Path $env:RUNNER_TEMP 'toolbox-baseline'
           $old = python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG baseline --output $baselineDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $repair = python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG repair-baseline --output $baselineDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $series = $env:RELEASE_TAG.Substring(1) -replace '\.[0-9]+$', ''
           $oldSeries = [regex]::Match((Split-Path -Leaf $old), '^ElectricityToolbox_([0-9]+\.[0-9]+)\.').Groups[1].Value
           $fullOnly = $env:FULL_ONLY -eq 'true' -or $series -ne $oldSeries
           ./packaging/windows/build.ps1 -PythonRoot $env:PAYLOAD_PYTHON_ROOT -BaselineInstaller $old -FullOnly:$fullOnly
           $accept = @('--old', $old, '--dist', 'dist/windows', '--output', 'dist/release-assets')
           if ($fullOnly) { $accept += '--full-only' }
+          if ($repair) { $accept += @('--repair-old', $repair) }
           python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG collect @accept
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG seal --assets dist/release-assets --notes dist/release-notes.md
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        if: ${{ !inputs.rehearsal }}
         with:
           subject-path: dist/release-assets/*
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !inputs.rehearsal }}
         with:
           name: electricity-toolbox-windows-x64
           path: dist/release-assets/*
           if-no-files-found: error
+          retention-days: 7
 
   publish-draft:
+    if: ${{ !inputs.rehearsal }}
     needs: build-and-verify
     runs-on: windows-latest
     environment: release
     permissions:
       contents: write
+      actions: read
+      attestations: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

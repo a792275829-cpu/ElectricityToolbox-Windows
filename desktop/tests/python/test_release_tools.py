@@ -41,7 +41,14 @@ class ReleaseTests(unittest.TestCase):
         self.api = Mock()
         self.files = {}
         self.draft = dict(tag_name=TAG, draft=True, prerelease=False, assets=[], id=12, body="说明")
+        self.api.repo = f"/repos/{github.REPOSITORY}"
+        self.api.token = "synthetic"
         self.api.tag_commit.return_value = COMMIT
+        self.api.releases.return_value = []
+        self.api.version_tags.return_value = []
+        verified = patch.object(publisher.subprocess, "run")
+        self.provenance = verified.start()
+        self.addCleanup(verified.stop)
         self.api.release.side_effect = lambda tag, **kwargs: deepcopy(self.draft)
         self.api.json.side_effect = self.api_json
         self.api.asset.side_effect = lambda ident: Response(self.files[ident])
@@ -53,6 +60,7 @@ class ReleaseTests(unittest.TestCase):
         self.add_pair(publisher.INDEX, self.index(asset))
         source = dict(commit=COMMIT, dirty=False, development=False, signing="unsigned", full_only=False)
         self.add(f"source-{TAG[1:]}.json", json.dumps(source).encode())
+        self.seal()
         stdout = redirect_stdout(io.StringIO())
         stdout.__enter__()
         self.addCleanup(stdout.__exit__, None, None, None)
@@ -70,9 +78,23 @@ class ReleaseTests(unittest.TestCase):
                 for asset in self.draft["assets"]:
                     asset["browser_download_url"] = asset["browser_download_url"].replace("untagged-test", TAG)
             return deepcopy(self.draft)
+        if path.startswith("/compare/"):
+            return {"status": "ahead", "behind_by": 0}
+        if path == "/releases/latest":
+            return self.api.releases.return_value[0]
+        if path.startswith("/actions/workflows/windows-desktop.yml/runs"):
+            return {"workflow_runs": [dict(self.run_item, head_branch="main", conclusion="success")]}
+        if path.endswith("/jobs"):
+            return {"jobs": [dict(name=name, conclusion="success")
+                             for name in ("build-and-verify", "publish-draft")]}
         self.assertIn("release.yml/runs", path)
         self.assertIn(f"head_sha={COMMIT}", path)
         return {"workflow_runs": [self.run_item]}
+
+    def seal(self):
+        self.draft["assets"] = [asset for asset in self.draft["assets"] if asset["name"] != publisher.PROOF]
+        contents = publisher.proof_contents(TAG, COMMIT, self.draft["body"], publisher.asset_map(self.draft))
+        self.add(publisher.PROOF, json.dumps(contents).encode())
 
     def add(self, name, data):
         ident = len(self.files) + 1
@@ -101,7 +123,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_workflow_polling_ignores_unrelated_tag_and_waits_for_success(self):
         response = {"workflow_runs": [dict(self.run_item, head_branch="v0.1.50")]}
-        self.api.json.side_effect = [response, {"workflow_runs": [self.run_item]}]
+        self.api.json.side_effect = [response, {"workflow_runs": [self.run_item]}, self.api_json("/jobs")]
         with patch.object(publisher.time, "sleep") as sleep:
             publisher.wait_for_success(self.api, TAG, COMMIT, wait=True)
         sleep.assert_called_once()
@@ -125,6 +147,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(github.ReleaseError, "摘要不一致"):
             publisher.publish(self.api, TAG, apply=True)
         self.draft["assets"] = [item for item in self.draft["assets"] if item["name"] != PATCH]
+        self.seal()
         with self.assertRaisesRegex(github.ReleaseError, "缺失"):
             publisher.publish(self.api, TAG, apply=True)
         self.assertTrue(self.draft["draft"])
@@ -133,6 +156,7 @@ class ReleaseTests(unittest.TestCase):
         name = PATCH + ".sha256"
         self.draft["assets"] = [item for item in self.draft["assets"] if item["name"] != name]
         self.add(name, f"{'c' * 64}  {PATCH}\n".encode())
+        self.seal()
         with self.assertRaisesRegex(github.ReleaseError, "SHA-256 文件"):
             publisher.publish(self.api, TAG, apply=True)
         self.assertTrue(self.draft["draft"])
@@ -143,17 +167,61 @@ class ReleaseTests(unittest.TestCase):
                                                       version=TAG[1:], patches=[])).encode())
         self.add(f"source-{TAG[1:]}.json", json.dumps(dict(commit=COMMIT, dirty=False, development=False,
                                                           signing="unsigned", full_only=True)).encode())
+        self.seal()
         publisher.publish(self.api, TAG)
         self.assertTrue(self.draft["draft"])
 
+    def test_publication_rejects_unattested_or_edited_draft(self):
+        self.provenance.side_effect = subprocess.CalledProcessError(1, "gh")
+        with self.assertRaisesRegex(github.ReleaseError, "构建证明校验失败"):
+            publisher.publish(self.api, TAG, apply=True)
+        self.provenance.side_effect = None
+        self.draft["body"] += "已篡改"
+        with self.assertRaisesRegex(github.ReleaseError, "与构建证明不一致"):
+            publisher.publish(self.api, TAG, apply=True)
+        self.assertTrue(self.draft["draft"])
+
+    def test_valid_github_digest_for_replaced_source_still_fails_proof(self):
+        name = f"source-{TAG[1:]}.json"
+        self.draft["assets"] = [item for item in self.draft["assets"] if item["name"] != name]
+        self.add(name, json.dumps(dict(commit="b" * 40, dirty=False, development=False,
+                                       signing="unsigned", full_only=False)).encode())
+        with self.assertRaisesRegex(github.ReleaseError, "与构建证明不一致"):
+            publisher.publish(self.api, TAG, apply=True)
+
+    def test_successful_rehearsal_cannot_authorize_publication(self):
+        responses = [{"workflow_runs": [self.run_item]},
+                     {"jobs": [{"name": "build-and-verify", "conclusion": "success"},
+                               {"name": "publish-draft", "conclusion": "skipped"}]}]
+        self.api.json.side_effect = responses
+        with self.assertRaisesRegex(github.ReleaseError, "草稿任务"):
+            publisher.wait_for_success(self.api, TAG, COMMIT, wait=False)
+
+    def test_candidate_rejects_duplicate_higher_tag_and_foreign_commit(self):
+        self.api.releases.return_value = [dict(tag_name=TAG, draft=False)]
+        with self.assertRaisesRegex(github.ReleaseError, "已公开"):
+            publisher.check_candidate(self.api, TAG)
+        self.api.releases.return_value = []
+        self.api.version_tags.return_value = ["v0.2.0"]
+        with self.assertRaisesRegex(github.ReleaseError, "递增"):
+            publisher.check_candidate(self.api, TAG)
+        self.api.version_tags.return_value = []
+        self.api.json.side_effect = None
+        self.api.json.return_value = {"status": "diverged", "behind_by": 1}
+        with self.assertRaisesRegex(github.ReleaseError, "不属于"):
+            publisher.check_candidate(self.api, TAG)
+
     def test_yank_is_idempotent_and_retains_existing_assets_and_body(self):
         self.draft["draft"] = False
+        fallback = dict(tag_name="v0.1.48", draft=False, prerelease=False,
+                        assets=[dict(self.draft["assets"][0], name=publisher.installer_name("v0.1.48"))])
+        self.api.releases.return_value = [fallback]
         old = deepcopy(self.draft)
         release_yank.yank(self.api, TAG)
         self.api.json.assert_not_called()
         release_yank.yank(self.api, TAG, apply=True)
         release_yank.yank(self.api, TAG, apply=True)
-        self.api.json.assert_called_once()
+        self.assertEqual(sum(call.args[1:2] == ("PATCH",) for call in self.api.json.call_args_list), 1)
         self.assertTrue(self.draft["prerelease"])
         self.assertFalse(self.draft["draft"])
         self.assertEqual(self.draft["assets"], old["assets"])
@@ -174,7 +242,7 @@ class ReleaseTests(unittest.TestCase):
             notes.write_text("说明", encoding="utf-8")
             (root / f"source-{TAG[1:]}.json").write_text(
                 json.dumps(dict(commit=COMMIT, dirty=False, development=False)), encoding="utf-8")
-            with patch.object(release_ci.subprocess, "run") as run, self.assertRaises(github.ReleaseError):
+            with patch.object(release_ci.subprocess, "run") as run, self.assertRaises((github.ReleaseError, OSError)):
                 release_ci.publish_draft(self.api, TAG, github.REPOSITORY, root, notes)
         run.assert_not_called()
 
@@ -183,7 +251,7 @@ class ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             args = SimpleNamespace(old=root / publisher.installer_name("v0.1.48"), dist=root / "dist",
-                                   output=root / "assets", full_only=False)
+                                   output=root / "assets", full_only=False, repair_old=None)
             updates = args.dist / f"updates-{TAG[1:]}"
             updates.mkdir(parents=True)
             index = updates / publisher.INDEX
@@ -205,6 +273,19 @@ class ReleaseTests(unittest.TestCase):
 
 
 class GitHubTransportTests(unittest.TestCase):
+    def test_annotated_tag_must_match_requested_tag_and_direct_commit(self):
+        api = github.GitHub("fixture")
+        ref = {"object": {"type": "tag", "sha": "b" * 40}}
+        annotation = {"tag": TAG, "message": "release", "object": {"type": "commit", "sha": COMMIT}}
+        with patch.object(api, "json", side_effect=[ref, annotation]):
+            self.assertEqual(api.tag_commit(TAG), COMMIT)
+        with patch.object(api, "json", side_effect=[ref, dict(annotation, tag="v0.1.48")]):
+            with self.assertRaisesRegex(github.ReleaseError, "名称"):
+                api.tag_commit(TAG)
+        with patch.object(api, "json", return_value={"object": annotation["object"]}):
+            with self.assertRaisesRegex(github.ReleaseError, "附注标签"):
+                api.tag_commit(TAG)
+
     def test_307_to_asset_host_strips_authentication(self):
         def transport(request, timeout):
             if request.host == github.API:
