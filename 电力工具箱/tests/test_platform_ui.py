@@ -6,6 +6,7 @@ import unittest
 import gc
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 class WheelAccumulatorTests(unittest.TestCase):
@@ -253,22 +254,23 @@ class WorkbenchTests(unittest.TestCase):
             name: (lambda parent, _paths, _registry: tk.Frame(parent))
             for name in PAGE_NAMES
         }
-        app = ToolboxApp(
-            workspace=Path.cwd(),
-            page_factories=factories,
-            lazy_pages=True,
-        )
+        with patch("toolbox.app.windows_work_area", return_value=(0, 0, 1280, 720)):
+            app = ToolboxApp(
+                workspace=Path.cwd(),
+                page_factories=factories,
+                lazy_pages=True,
+            )
         self.root = app
         app.update()  # Process the native Windows WM_SIZE before inspecting geometry.
-        from tests.screen_layout import skip_if_window_does_not_fit
-        skip_if_window_does_not_fit(self, app)
-
-
+        self.assertEqual(set(app.nav_buttons), set(PAGE_NAMES))
         last_button = app.nav_buttons[PAGE_NAMES[-1]]
-        navigation_bottom = last_button.winfo_rooty() + last_button.winfo_height()
         status_top = app.status_bar.winfo_rooty()
-
-        self.assertLessEqual(navigation_bottom, status_top)
+        if last_button.winfo_rooty() + last_button.winfo_height() > status_top:
+            self.assertTrue(app.nav_scrollbar.winfo_ismapped())
+            app.nav_canvas.yview_moveto(1)
+            app.update_idletasks()
+        self.assertGreaterEqual(last_button.winfo_rooty(), app.nav_canvas.winfo_rooty())
+        self.assertLessEqual(last_button.winfo_rooty() + last_button.winfo_height(), status_top)
         self.assertLessEqual(app.winfo_height(), app.winfo_screenheight())
 
     def test_sidebar_contains_only_business_navigation(self) -> None:
@@ -285,15 +287,19 @@ class WorkbenchTests(unittest.TestCase):
         self.assertFalse(any(isinstance(widget, (ttk.Entry, ttk.Button))
                              for widget in app.sidebar.winfo_children()))
 
+    @patch("toolbox.app.DOCKED_RAIL_MIN_WIDTH", 800)
     def test_auxiliary_panel_toggle_preserves_panels_and_expands_workspace(self) -> None:
         from toolbox.app import DOCKED_RAIL_MIN_WIDTH, PAGE_NAMES, ToolboxApp
         from toolbox.ui.viewport import RESIZE_SETTLE_MS
 
         self.root.destroy()
-        app = ToolboxApp(page_factories={name: (lambda parent, _paths, _registry: tk.Frame(parent)) for name in PAGE_NAMES}, lazy_pages=True)
+        with patch("toolbox.app.window_scale", return_value=1.0):
+            app = ToolboxApp(page_factories={name: (lambda parent, _paths, _registry: tk.Frame(parent)) for name in PAGE_NAMES}, lazy_pages=True)
         self.root = app
         wide = round(DOCKED_RAIL_MIN_WIDTH * app.window_scale)
         minimum_width, minimum_height = app.minsize()
+        minimum_width = min(minimum_width, wide - 80)
+        app.minsize(minimum_width, minimum_height)
 
         def settle_layout() -> None:
             app.update()
@@ -303,10 +309,11 @@ class WorkbenchTests(unittest.TestCase):
             app.update_idletasks()
 
         app.update()
-        self.assertTrue(app.right_rail.winfo_ismapped())
-        self.assertEqual("隐藏辅助面板", app.rail_toggle.cget("text"))
+        self.assertEqual(app.winfo_width() >= wide, bool(app.right_rail.winfo_ismapped()))
         app.geometry(f"{wide}x{minimum_height}")
         settle_layout()
+        self.assertTrue(app.right_rail.winfo_ismapped())
+        self.assertEqual("隐藏辅助面板", app.rail_toggle.cget("text"))
         self.assertEqual("grid", app.right_rail.winfo_manager())
         previous_width = app.page_host.winfo_width()
         original_task_center = app.task_center

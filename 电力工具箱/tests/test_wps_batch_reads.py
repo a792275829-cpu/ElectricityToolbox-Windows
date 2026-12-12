@@ -160,7 +160,7 @@ class WpsBatchReadTests(unittest.TestCase):
                 mapping("补充", "C3", "C3", "A20"),
                 mapping("数据", "A5", "B5", "A30"),
             ]
-            with mock.patch.object(
+            with mock.patch.dict("os.environ", TOOLBOX_XLSX_BACKEND="python"), mock.patch.object(
                 module, "load_excel_workbook", wraps=module.load_excel_workbook
             ) as opened:
                 prepared = module.prepare_mappings(mappings)
