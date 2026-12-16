@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from toolbox_cancellation import checkpoint
 from typing import Callable
 
@@ -103,14 +107,22 @@ def _move_without_overwrite(source: Path, destination: Path) -> None:
         raise
 
 
-def prepare_review_folder(
+@dataclass(frozen=True)
+class ReviewPlan:
+    source: Path
+    files: tuple[tuple[Path, str, Path], ...]
+    folders: tuple[Path, ...]
+    fingerprint: str
+
+
+def plan_review_folder(
     source: Path,
     *,
     logger: Callable[[str], None],
     token: CancellationToken | None = None,
     template: Path | None = None,
     excluded: tuple[Path, ...] = (),
-) -> Path:
+) -> ReviewPlan:
     check = checkpoint if token is None else token.raise_if_cancelled
     check()
     source = source.resolve()
@@ -164,9 +176,10 @@ def prepare_review_folder(
     single_station = bool(assignments) and _station_matches(source.name) == {assignments[0][1]} and all(
         station == assignments[0][1] for _, station, _ in assignments
     )
+    planned: list[tuple[Path, str, Path]] = []
+    folders = ()
     if assignments:
         # Plan every destination first. Preserve all different same-name exports.
-        planned: list[tuple[Path, Path]] = []
         reserved: set[Path] = set()
         for path, station, normalized_name in assignments:
             folder = source if single_station else source / station
@@ -175,6 +188,7 @@ def prepare_review_folder(
             destination = folder / normalized_name
             if destination == path:
                 reserved.add(destination)
+                planned.append((path, station, destination))
                 continue
             index = 2
             while destination.exists() or destination in reserved:
@@ -182,34 +196,62 @@ def prepare_review_folder(
                 destination = folder / f"{stem}({index}).xlsx"
                 index += 1
             reserved.add(destination)
-            planned.append((path, destination))
+            planned.append((path, station, destination))
         check()
         if not single_station:
-            for station in STATION_ALIASES:
-                folder = source / station
+            folders = tuple(source / station for station in STATION_ALIASES)
+            for folder in folders:
                 if folder.exists() and (not folder.is_dir() or folder.is_symlink()):
                     raise ValueError(f"单元目录不可用：{folder}")
-            for station in STATION_ALIASES:
-                (source / station).mkdir(exist_ok=True)
-        moved: list[tuple[Path, Path]] = []
-        try:
-            for path, destination in planned:
-                check()
+    stamps = []
+    for path in candidates:
+        info = path.stat()
+        stamps.append((str(path), info.st_size, info.st_mtime_ns))
+    signature = json.dumps([str(source), stamps, [(str(p), s, str(d)) for p, s, d in planned]])
+    return ReviewPlan(source, tuple(planned), folders, hashlib.sha256(signature.encode()).hexdigest())
+
+
+def apply_review_plan(plan: ReviewPlan, *, logger: Callable[[str], None], token=None) -> Path:
+    check = checkpoint if token is None else token.raise_if_cancelled
+    source = plan.source
+    for folder in plan.folders:
+        folder.mkdir(exist_ok=True)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for path, _, destination in plan.files:
+            check()
+            if path != destination:
                 _move_without_overwrite(path, destination)
                 moved.append((path, destination))
                 logger(f"整理：{path.name} → {destination.parent.name}/{destination.name}")
-            check()
-        except BaseException:
-            # Return already moved files to their original locations on failure.
-            for original, destination in reversed(moved):
-                try:
-                    _move_without_overwrite(destination, original)
-                except OSError as exc:
-                    logger(f"归类回退未完成，文件保留在 {destination}：{exc}")
-            raise
-        if moved:
-            logger(f"归类及命名整理完成：{source}（{len(moved)} 个文件；文件内容和日期保持不变）")
+        check()
+    except BaseException:
+        for original, destination in reversed(moved):
+            try:
+                _move_without_overwrite(destination, original)
+            except OSError as exc:
+                logger(f"归类回退未完成，文件保留在 {destination}：{exc}")
+        raise
+    if moved:
+        logger(f"归类及命名整理完成：{len(moved)} 个文件")
     missing = missing_review_stations(source)
     if missing:
         logger("提示：缺少单元数据：" + "、".join(missing) + "；继续处理已有数据。")
     return source
+
+
+def prepare_review_folder(
+    source: Path, *, logger: Callable[[str], None], token=None, template=None, excluded=(),
+) -> Path:
+    plan = plan_review_folder(source, logger=logger, token=token, template=template, excluded=excluded)
+    return apply_review_plan(plan, logger=logger, token=token)
+
+
+@contextmanager
+def review_upload_manifest(plan: ReviewPlan):
+    with TemporaryDirectory(prefix="toolbox-clearing-") as directory:
+        manifest = Path(directory) / "files.json"
+        files = [[station, str(destination.relative_to(plan.source))]
+                 for _, station, destination in plan.files]
+        manifest.write_text(json.dumps(files, ensure_ascii=False), encoding="utf-8")
+        yield manifest

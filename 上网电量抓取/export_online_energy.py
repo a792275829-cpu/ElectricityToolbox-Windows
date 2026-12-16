@@ -40,7 +40,7 @@ BASE_URL = "https://xhxt.chng.com.cn"
 FIRE_APP_URL = f"{BASE_URL}/gdfire/PrivateDataManage/PowerSituationReport"
 ENERGY_APP_URL = f"{BASE_URL}/gdfire/PrivateDataManageCE/PowerSituationReport"
 LOGIN_URL = f"{BASE_URL}/usercenter/#/login"
-from toolbox_storage import data_path, online_energy_output_dir, save_office_atomic
+from toolbox_storage import data_path, online_energy_filename, online_energy_output_dir, save_office_atomic
 
 PROFILE_DIR = data_path(SCRIPT_DIR / ".browser-profile")
 AUTH_STATE_PATH = data_path(SCRIPT_DIR / "auth_state.json")
@@ -788,7 +788,7 @@ def write_summary_sheet(ws, detail_rows: list[dict[str, Any]]) -> None:
 
 def save_excel(run_date: str, detail_rows: list[dict[str, Any]], output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / f"上网电量汇总_{run_date}.xlsx"
+    path = output_dir / online_energy_filename(run_date)
 
     wb = openpyxl.Workbook()
     ws = wb.active

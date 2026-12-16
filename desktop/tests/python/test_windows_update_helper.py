@@ -19,6 +19,11 @@ MAKENSIS=Path(os.environ.get('TOOLBOX_MAKENSIS') or Path(os.environ.get('LOCALAP
 class WindowsHelperTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not os.environ.get('TOOLBOX_SERVICE_BINARY'):
+            crate = ROOT / 'native/price-xlsx'
+            inputs = [crate / 'Cargo.toml', crate / 'Cargo.lock', *crate.glob('src/**/*.rs')]
+            if any(path.stat().st_mtime_ns > SERVICE.stat().st_mtime_ns for path in inputs):
+                raise RuntimeError('更新助手二进制早于 Rust 源码，请先运行 .venv\\Scripts\\python.exe native/price-xlsx/build.py')
         cls.fixtures=tempfile.TemporaryDirectory(prefix='update-nsis-')
         folder=Path(cls.fixtures.name)
         cls.installers={}

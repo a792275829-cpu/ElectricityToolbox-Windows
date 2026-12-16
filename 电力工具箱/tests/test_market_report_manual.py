@@ -332,8 +332,8 @@ class ManualUiTests(unittest.TestCase):
                 self.assertEqual(json.loads(execute.call_args.args[2]["manual_market"]), complete_manual())
                 self.page._show_report_results(result)
                 with mock.patch.object(self.page, "_open_result_path") as open_result:
-                    self.page.result_editions["preview"].invoke()
-                    self.page.result_editions["print"].invoke()
+                    self.page.result_single.invoke()
+                    self.page.result_menu.invoke("打开打印版")
                 self.assertEqual(open_result.call_args_list, [mock.call(preview), mock.call(printing)])
 
     def test_manual_report_date_survives_day_report_selection(self):
@@ -367,7 +367,8 @@ class ManualUiTests(unittest.TestCase):
                             mock.patch.object(self.page, "run_process") as run:
                         self.page.start_report()
                     run.assert_not_called()
-                    self.assertIn(expected, showerror.call_args.args[1])
+                    showerror.assert_not_called()
+                    self.assertIn(expected, self.page.report_date_input.form_row.message.cget("text"))
 
 
 

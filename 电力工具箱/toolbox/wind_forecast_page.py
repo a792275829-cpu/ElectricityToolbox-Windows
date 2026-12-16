@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+from .ui.form import FormCard, date_row, validate_rows
 from . import commands
-from toolbox_ui_palette import FORM_PADDING
 from toolbox_task_output import TaskOutput
+from toolbox_dates import WIND_FORECAST_DAYS, parse_date_input
 
 import tkinter as tk
 from datetime import date, timedelta
-from tkinter import messagebox, ttk
+from tkinter import ttk
 
-from .page_support import DateInput, DATE_INPUT_ERROR, normalize_date_input
+from .page_support import normalize_date_input
 from .page_support import open_directory
 from .runtime import TaskRegistry, ToolPaths, python_executable
 from .widgets import ToolPage
@@ -28,21 +29,34 @@ class WindForecastPage(ToolPage):
             master=self, value=(date.today() + timedelta(days=1)).isoformat()
         )
 
-        form = ttk.LabelFrame(self.content, text="抓取设置", padding=FORM_PADDING)
+        form = FormCard(self.content, text="抓取设置")
         form.grid(row=0, column=0, sticky="ew")
-        ttk.Label(form, text="运行日期").grid(row=0, column=0, sticky="w")
-        DateInput(form, textvariable=self.run_date, width=18).grid(
-            row=0, column=1, sticky="w", padx=(8, 14)
-        )
+        self.scope_var = tk.StringVar(self)
+        self.date_entry = date_row(form, row=0, label="运行日期", variable=self.run_date,
+                                   width=18, hint=self.scope_var)
+        self.run_date.trace_add("write", self._refresh_forecast_scope)
+        self._refresh_forecast_scope()
 
         self.generate_button = ttk.Button(self.actions, text="生成截图", command=self.start_generate)
-        self.generate_button.pack(side="left")
-        ttk.Button(
+        output_button = ttk.Button(
             self.actions,
             text="打开输出目录",
             command=lambda: open_directory(self.paths.wind_forecast_output_dir),
-        ).pack(side="left", padx=(8, 0))
+        )
+        self._output_directory = lambda: self.paths.wind_forecast_output_dir
+        self.place_page_actions(self.generate_button, output_button)
         self.register_busy_widgets(self.generate_button)
+
+    def _refresh_forecast_scope(self, *_args) -> None:
+        try:
+            start = parse_date_input(self.run_date.get())
+            end = start + timedelta(days=WIND_FORECAST_DAYS - 1)
+        except (ValueError, OverflowError):
+            self.scope_var.set("请填写有效的预测起始日。")
+            self.ready_summary.set("请核对运行日期")
+            return
+        self.scope_var.set(f"预期连续 7 天  {start} 至 {end}")
+        self.ready_summary.set("")
 
     def build_generate_command(self, run_date: str) -> list[str]:
         return commands.dated_script(self.paths.wind_forecast, run_date)
@@ -58,12 +72,9 @@ class WindForecastPage(ToolPage):
     def start_generate(self) -> None:
         if self.busy:
             return
-        run_date = self.run_date.get().strip()
-        try:
-            run_date = normalize_date_input(run_date)
-        except ValueError:
-            messagebox.showerror("日期格式错误", DATE_INPUT_ERROR, parent=self)
+        if not validate_rows(self.date_entry):
             return
+        run_date = normalize_date_input(self.run_date.get())
         self.clear_log()
         self.run_process(
             self.build_generate_command(run_date),

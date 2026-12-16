@@ -237,13 +237,14 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(["导出上网电量", "出清结果汇总上传"], created)
         self.assertTrue(hasattr(app, "task_center"))
         self.assertIsNotNone(app.diagnostic_center)
-        self.assertEqual("grid", app.diagnostic_center.winfo_manager())
+        self.assertFalse(app.utility_popover.visible)
         self.assertNotIn("运行诊断中心", app.nav_buttons)
-        self.assertIs(app.task_center.master, app.diagnostic_center.master)
-        self.assertLess(
-            int(app.task_center.grid_info()["row"]),
-            int(app.diagnostic_center.grid_info()["row"]),
-        )
+        app.show_diagnostics()
+        self.assertTrue(app.utility_popover.visible)
+        self.assertEqual("诊断", app.utility_popover.current_tab)
+        self.assertEqual("", app.task_center.winfo_manager())
+        app.utility_popover.tabs["任务"].invoke()
+        self.assertEqual("grid", app.task_center.winfo_manager())
 
     def test_default_window_contains_every_navigation_module(self) -> None:
         from toolbox.app import PAGE_NAMES, ToolboxApp
@@ -264,13 +265,13 @@ class WorkbenchTests(unittest.TestCase):
         app.update()  # Process the native Windows WM_SIZE before inspecting geometry.
         self.assertEqual(set(app.nav_buttons), set(PAGE_NAMES))
         last_button = app.nav_buttons[PAGE_NAMES[-1]]
-        status_top = app.status_bar.winfo_rooty()
-        if last_button.winfo_rooty() + last_button.winfo_height() > status_top:
+        footer_top = app.sidebar_footer.winfo_rooty()
+        if last_button.winfo_rooty() + last_button.winfo_height() > footer_top:
             self.assertTrue(app.nav_scrollbar.winfo_ismapped())
             app.nav_canvas.yview_moveto(1)
             app.update_idletasks()
         self.assertGreaterEqual(last_button.winfo_rooty(), app.nav_canvas.winfo_rooty())
-        self.assertLessEqual(last_button.winfo_rooty() + last_button.winfo_height(), status_top)
+        self.assertLessEqual(last_button.winfo_rooty() + last_button.winfo_height(), footer_top)
         self.assertLessEqual(app.winfo_height(), app.winfo_screenheight())
 
     def test_sidebar_contains_only_business_navigation(self) -> None:
@@ -280,76 +281,80 @@ class WorkbenchTests(unittest.TestCase):
         app = ToolboxApp(page_factories={name: (lambda parent, _paths, _registry: tk.Frame(parent)) for name in PAGE_NAMES}, lazy_pages=True)
         self.root = app
         visible_names = [widget.cget("text") for widget in app.navigation.pack_slaves() if isinstance(widget, ttk.Button)]
-        self.assertEqual([item.name for item in default_catalog()],
-                         [label.removeprefix("❯ ") for label in visible_names])
-        self.assertEqual([f"❯ {app.current_page}"], [label for label in visible_names if label.startswith("❯ ")])
-        self.assertFalse(app.bind("<Control-f>"))
-        self.assertFalse(any(isinstance(widget, (ttk.Entry, ttk.Button))
-                             for widget in app.sidebar.winfo_children()))
+        self.assertEqual([item.name for item in default_catalog()], visible_names)
+        self.assertEqual("NavSelected.TButton", app.nav_buttons[app.current_page].cget("style"))
+        self.assertFalse(hasattr(app, "nav_search"))
+        self.assertFalse(hasattr(app, "toolbar"))
+        self.assertEqual("", app.update_button.winfo_manager())
+        app.set_update_available(True)
+        self.assertEqual("grid", app.update_button.winfo_manager())
+        app.set_update_available(False)
+        self.assertEqual("", app.update_button.winfo_manager())
 
-    @patch("toolbox.app.DOCKED_RAIL_MIN_WIDTH", 800)
+    def test_navigation_keyboard_and_return_from_task_keep_selection_visible(self) -> None:
+        from toolbox.app import PAGE_NAMES, ToolboxApp
+
+        self.root.destroy()
+        factories = {name: (lambda parent, _paths, _registry: tk.Frame(parent)) for name in PAGE_NAMES}
+        app = self.root = ToolboxApp(page_factories=factories, lazy_pages=True)
+        app.geometry("860x500")
+        app.update()
+        app.focus_force()
+        app.update()
+        first_btn = app.nav_buttons[app._nav_matches[0]]
+        second_btn = app.nav_buttons[app._nav_matches[1]]
+        first_btn.focus_set()
+        app.update()
+        first_btn.event_generate("<Down>")
+        app.update()
+        self.assertIs(app.focus_get(), second_btn)
+        second_btn.event_generate("<Up>")
+        app.update()
+        self.assertIs(app.focus_get(), first_btn)
+        app.show_page("WPS写入工具")
+        app.update()
+        app.show_right_rail()
+        app.update()
+        self.assertEqual("place", app.right_rail.winfo_manager())
+        with patch.object(app, "request_page", return_value=None):
+            app.task_center.open_page("导出上网电量")
+        self.assertEqual("place", app.right_rail.winfo_manager())
+        app.task_center.open_page("导出上网电量")
+        self.assertEqual("", app.right_rail.winfo_manager())
+        self.assertEqual("导出上网电量", app.current_page)
+        self.assertEqual(2, len(app.pages))
+
     def test_auxiliary_panel_toggle_preserves_panels_and_expands_workspace(self) -> None:
-        from toolbox.app import DOCKED_RAIL_MIN_WIDTH, PAGE_NAMES, ToolboxApp
-        from toolbox.ui.viewport import RESIZE_SETTLE_MS
+        from toolbox.app import PAGE_NAMES, ToolboxApp
 
         self.root.destroy()
         with patch("toolbox.app.window_scale", return_value=1.0):
             app = ToolboxApp(page_factories={name: (lambda parent, _paths, _registry: tk.Frame(parent)) for name in PAGE_NAMES}, lazy_pages=True)
         self.root = app
-        wide = round(DOCKED_RAIL_MIN_WIDTH * app.window_scale)
-        minimum_width, minimum_height = app.minsize()
-        minimum_width = min(minimum_width, wide - 80)
-        app.minsize(minimum_width, minimum_height)
-
-        def settle_layout() -> None:
-            app.update()
-            settled = tk.BooleanVar(master=app)
-            app.after(RESIZE_SETTLE_MS + 30, settled.set, True)
-            app.wait_variable(settled)
-            app.update_idletasks()
-
         app.update()
-        self.assertEqual(app.winfo_width() >= wide, bool(app.right_rail.winfo_ismapped()))
-        app.geometry(f"{wide}x{minimum_height}")
-        settle_layout()
-        self.assertTrue(app.right_rail.winfo_ismapped())
-        self.assertEqual("隐藏辅助面板", app.rail_toggle.cget("text"))
-        self.assertEqual("grid", app.right_rail.winfo_manager())
-        previous_width = app.page_host.winfo_width()
+        # 左下角浮层默认关闭，点击状态胶囊展开三标签浮层且不挤压主画布宽度。
+        self.assertFalse(app.right_rail.winfo_ismapped())
+        width_closed = app.page_host.winfo_width()
         original_task_center = app.task_center
         app.rail_toggle.invoke()
-        app.update_idletasks()
-        self.assertEqual("", app.right_rail.winfo_manager())
-        self.assertEqual("显示辅助面板", app.rail_toggle.cget("text"))
-        self.assertGreater(app.page_host.winfo_width(), previous_width)
+        app.update()
+        self.assertTrue(app.right_rail.winfo_ismapped())
+        self.assertEqual("place", app.right_rail.winfo_manager())
+        self.assertEqual("运行中 0 · 需关注 0", app.task_counts.get())
+        self.assertEqual(width_closed, app.page_host.winfo_width())
+        self.assertIs(original_task_center, app.task_center)
         app.rail_toggle.invoke()
         app.update_idletasks()
-        self.assertEqual("grid", app.right_rail.winfo_manager())
-        self.assertEqual("隐藏辅助面板", app.rail_toggle.cget("text"))
-        self.assertIs(original_task_center, app.task_center)
-
-        # Briefly crossing the threshold and returning leaves the panel docked.
-        app._on_window_resize(SimpleNamespace(widget=app, width=wide - 1))
-        pending = app._rail_layout_after_id
-        self.assertIsNotNone(pending)
-        self.assertEqual("grid", app.right_rail.winfo_manager())
-        app._on_window_resize(SimpleNamespace(widget=app, width=wide))
-        self.assertIsNone(app._rail_layout_after_id)
-        self.assertNotIn(pending, app.tk.call("after", "info"))
-
-        app.geometry(f"{minimum_width}x{minimum_height}")
-        settle_layout()
-        self.assertEqual("place", app.right_rail.winfo_manager())
-        self.assertIs(original_task_center, app.task_center)
-        width_with_panel = app.page_host.winfo_width()
-        app.toggle_right_rail()
+        self.assertEqual("", app.right_rail.winfo_manager())
+        app.show_credentials()
+        app.update()
+        self.assertEqual("清能账号", app.utility_popover.current_tab)
+        app.credentials_panel.username_var.set("样例账号")
+        app.focus_force()
+        app.event_generate("<Escape>")
         app.update()
         self.assertEqual("", app.right_rail.winfo_manager())
-        self.assertEqual(width_with_panel, app.page_host.winfo_width())
-        app.show_right_rail()
-        app.show_right_rail()
-        app.update_idletasks()
-        self.assertEqual("place", app.right_rail.winfo_manager())
+        self.assertEqual("样例账号", app.credentials_panel.username_var.get())
 
     def test_navigation_scroll_keeps_last_module_accessible_in_small_window(self) -> None:
         from toolbox.app import PAGE_NAMES, ToolboxApp
@@ -365,10 +370,45 @@ class WorkbenchTests(unittest.TestCase):
         app.update_idletasks()
         last = app.nav_buttons["WPS写入工具"]
         self.assertGreaterEqual(last.winfo_rooty(), app.nav_canvas.winfo_rooty())
-        self.assertLessEqual(last.winfo_rooty() + last.winfo_height(), app.status_bar.master.winfo_rooty())
+        self.assertLessEqual(last.winfo_rooty() + last.winfo_height(), app.sidebar_footer.winfo_rooty())
 
 
 class TaskCenterTests(unittest.TestCase):
+    def test_task_counts_include_cancelling_warnings_and_unknown_submissions(self) -> None:
+        from datetime import datetime
+        from toolbox.runtime import TaskRegistry
+        from toolbox.tasks import TaskSnapshot, TaskState
+        from toolbox.ui import TaskCenter
+
+        registry = TaskRegistry()
+        snapshots = (
+            TaskSnapshot("running", "样例导出", TaskState.CANCELLING),
+            TaskSnapshot("skipped", "样例市场表", TaskState.SUCCEEDED, finished_at=datetime.now(),
+                         warnings=("一个数据源未发布",), replay={"tool_id": "market-table"}),
+            TaskSnapshot("unknown", "样例上传", TaskState.FAILED, finished_at=datetime.now(),
+                         pending_verification=True, replay={"tool_id": "group-upload", "action": "run"}),
+        )
+        registry._snapshots.update({item.task_id: item for item in snapshots})
+        counts = tk.StringVar(self.root)
+        center = TaskCenter(self.root, registry, counts=counts)
+        try:
+            self.assertEqual("运行中 1 · 需关注 2", counts.get())
+            center.table.selection_set("unknown")
+            center._sync_cancel_state()
+            self.assertIn("待核实", center.table.set("unknown", "status"))
+            self.assertIn("disabled", center.retry_button.state())
+            self.assertEqual("运行中 1 · 需关注 2", counts.get())
+            center._acknowledge_selection()
+            self.assertEqual("运行中 1 · 需关注 1", counts.get())
+            center.filter_var.set("attention")
+            self.assertEqual({"skipped", "unknown"}, set(center.table.get_children()))
+            center.filter_var.set("active")
+            self.assertEqual(("running",), center.table.get_children())
+            center.filter_var.set("all")
+            self.assertEqual(3, len(center.table.get_children()))
+        finally:
+            center.destroy()
+
     def setUp(self) -> None:
         try:
             self.root = tk.Tk()
@@ -399,7 +439,7 @@ class TaskCenterTests(unittest.TestCase):
         center = TaskCenter(self.root, registry)
         center._refresh()
         selected_id = task_ids[2]
-        center.listbox.selection_set(center._task_ids.index(selected_id))
+        center.table.selection_set(selected_id)
 
         registry._snapshots["task-13"] = TaskSnapshot(
             task_id="task-13",
@@ -408,9 +448,9 @@ class TaskCenterTests(unittest.TestCase):
         )
         center._refresh()
 
-        selected = center.listbox.curselection()
+        selected = center.table.selection()
         self.assertTrue(selected)
-        self.assertEqual(selected_id, center._task_ids[selected[0]])
+        self.assertEqual(selected_id, selected[0])
         center.destroy()
 
     def test_task_opens_its_source_and_cancel_requires_confirmation(self) -> None:
@@ -425,7 +465,7 @@ class TaskCenterTests(unittest.TestCase):
         )
         open_page = Mock()
         center = TaskCenter(self.root, registry, open_page=open_page)
-        center.listbox.selection_set(0)
+        center.table.selection_set("source")
         event = Mock(type=tk.EventType.KeyPress)
         center._open_selected(event)
         open_page.assert_called_once_with("市场表更新")
@@ -452,10 +492,10 @@ class TaskCenterTests(unittest.TestCase):
         )
         center = TaskCenter(self.root, registry)
         center._refresh()
-        center.listbox.selection_set(center._task_ids.index(task_id))
+        center.table.selection_set(task_id)
         center._sync_cancel_state()
 
-        self.assertEqual("disabled", str(center.cancel_button.cget("state")))
+        self.assertTrue(center.cancel_button.instate(["disabled"]))
         center.destroy()
 
 

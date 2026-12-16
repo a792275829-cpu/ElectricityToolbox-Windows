@@ -14,6 +14,10 @@ from pathlib import Path
 
 DATE_INPUT_HINT = "点击日期框选择，或粘贴日期"
 DATE_INPUT_ERROR = "请输入有效年月日，例如 2026-5-3 或 2026年5月3日。"
+MARKET_DAY_AHEAD_LAG = 1
+MARKET_REALTIME_LAG = 2
+MARKET_SETTLEMENT_LAG = 6
+WIND_FORECAST_DAYS = 7
 
 
 def parse_date_input(value: str) -> date:

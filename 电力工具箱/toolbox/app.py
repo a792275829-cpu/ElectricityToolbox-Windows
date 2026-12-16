@@ -9,10 +9,13 @@ from pathlib import Path
 from tkinter import font, messagebox, ttk
 
 from .catalog import catalog_factories, default_catalog
+from .page_contracts import requires_qingneng
 from .runtime import TaskRegistry, ToolPaths
 from .widgets import ToolPage
-from .ui import DiagnosticCenterPanel, TaskCenter, configure_theme
-from .ui.credentials_panel import CredentialsPanel
+from .ui import DiagnosticCenterPanel, SidebarStatusPill, TaskCenter, UtilityPopover, configure_theme
+from .ui.task_center import can_retry_task
+from .ui.tokens import SIDEBAR_COLLAPSE_W, SIDEBAR_W, SP_1, SP_2, SP_3, px
+from .ui.utility_popover import TAB_ACCOUNT, TAB_DIAGNOSTICS, TAB_TASKS
 from .ui.viewport import RESIZE_SETTLE_MS, Viewport, WheelAccumulator
 from toolbox_redaction import redact
 from toolbox_storage import data_path, new_run_log
@@ -77,8 +80,7 @@ class ToolboxApp(tk.Tk):
     ) -> None:
         configure_dpi()
         super().__init__()
-        # 侧栏与右栏是固定像素宽度，必须跟着 Windows 的 DPI 一起放大，
-        # 否则 150% 屏幕上右栏只有 280 物理像素，按钮会被挤出面板。
+        # 侧栏与右栏的逻辑宽度随 Windows DPI 缩放。
         self.window_scale = window_scale(self)
         self.title("电力工作工具箱")
         self.paths = ToolPaths(workspace or default_workspace())
@@ -107,6 +109,7 @@ class ToolboxApp(tk.Tk):
         self._nav_cold = False
         self._page_loading_suspended = False
         self.status_var = tk.StringVar(master=self)
+        self.recent_task_result = tk.StringVar(master=self)
         injected = page_factories is not None
         self._factories = dict(page_factories or catalog_factories())
         self._lazy_pages = (not injected) if lazy_pages is None else lazy_pages
@@ -121,6 +124,9 @@ class ToolboxApp(tk.Tk):
             self.surface_cache.prepare_styles({"NavSelected.TButton": 2,
                                                "TLabelframe": 2, "TEntry": 3,
                                                "TButton": 6, "Primary.TButton": 2})
+        self._sidebar_user_collapsed = False
+        self._sidebar_collapsed = False
+        self.right_rail_visible = False
         # Lazy startup creates the shell and the initial tool page. The other
         # pages are created on first navigation.
         self._build_shell()
@@ -128,11 +134,13 @@ class ToolboxApp(tk.Tk):
             for button in self.nav_buttons.values():
                 self.surface_cache.track(button)
         initial_width = self._fit_initial_window()
-        self._auto_right_rail = True
-        self.right_rail_visible = self._right_rail_can_dock(initial_width)
-        self._layout_right_rail(initial_width)
-        self.bind("<Escape>", self._dismiss_floating_rail, add="+")
-        self.bind("<ButtonPress-1>", self._dismiss_floating_rail, add="+")
+        self._apply_sidebar_layout(initial_width)
+        self.bind("<Escape>", self._dismiss_utility_popover, add="+")
+        self.bind("<Button-1>", self._on_root_click, add="+")
+        self.bind("<Control-b>", self._on_toggle_sidebar_key, add="+")
+        self.bind("<Control-B>", self._on_toggle_sidebar_key, add="+")
+        self.bind("<Control-Return>", self._on_primary_shortcut, add="+")
+        self.bind("<Control-KP_Enter>", self._on_primary_shortcut, add="+")
         self.bind("<Configure>", self._on_window_resize, add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -144,21 +152,92 @@ class ToolboxApp(tk.Tk):
         return catalog_factories()
 
     def _build_shell(self) -> None:
-        self.columnconfigure(1, weight=1)
+        self.columnconfigure(2, weight=1)
         self.rowconfigure(0, weight=1)
-        sidebar = ttk.Frame(self, padding=(14, 18), style="Sidebar.TFrame")
+
+        sidebar = ttk.Frame(self, padding=(px(self, SP_2), px(self, SP_2)), style="Sidebar.TFrame")
         self.sidebar = sidebar
         sidebar.grid(row=0, column=0, sticky="ns")
-        ttk.Label(sidebar, text="电力工作台", style="AppTitle.TLabel").pack(anchor="w")
-        self.update_area = ttk.Frame(sidebar, style="Sidebar.TFrame")
-        self.update_area.pack(fill="x")
-        self.update_button = ttk.Button(
-            self.update_area, text="有可用更新", command=self._check_updates,
-            style="NavUpdate.TButton", cursor="hand2",
+        self._tool_ids = {item.name: item.tool_id for item in default_catalog()}
+        self._build_navigation(sidebar)
+
+        self.sidebar_border = ttk.Separator(self, orient="vertical")
+        self.sidebar_border.grid(row=0, column=1, sticky="ns")
+
+        self.center_column = ttk.Frame(self, style="Workspace.TFrame")
+        self.center_column.grid(row=0, column=2, sticky="nsew")
+        self.center_column.columnconfigure(0, weight=1)
+        self.center_column.rowconfigure(0, weight=1)
+
+        self.work_area = ttk.Frame(self.center_column, style="Workspace.TFrame")
+        self.work_area.grid(row=0, column=0, sticky="nsew")
+        self.work_area.columnconfigure(0, weight=1)
+        self.work_area.rowconfigure(0, weight=1)
+        self.page_viewport = Viewport(self.work_area, width=int(800 * self.window_scale),
+                                      style="Workspace.TFrame")
+        self.page_viewport.canvas.bind("<Configure>", self._on_page_viewport_resize, add="+")
+        self.page_viewport.grid(row=0, column=0, sticky="nsew")
+        self.page_host = self.page_viewport.content
+        self.page_host.fixed_actions_parent = self.work_area
+        self.page_host.rowconfigure(0, weight=1)
+        self.page_host.columnconfigure(0, weight=1)
+
+        self.utility_popover = UtilityPopover(
+            self,
+            registry=self.registry,
+            paths=self.paths,
+            open_page=self._open_task_page,
+            retry_task=self.retry_task,
+            on_summary=self._update_task_summary,
+            check_updates=self._check_updates,
+            restart=self.restart_application if source_restart_available() else None,
+            on_visibility_change=self._on_popover_visibility,
         )
+        self.utility_popover.bind_anchor(self.status_pill)
+        self.task_counts = self.utility_popover.task_counts
+        self.task_center = self.utility_popover.task_center
+        self.credentials_panel = self.utility_popover.credentials_panel
+        self.diagnostic_center = self.utility_popover.diagnostic_center
+        self.rail_toggle = self.status_pill
+        self.right_rail = self.utility_popover
+        self.right_rail_visible = False
+        self.update_retry_button = ttk.Button(
+            self.sidebar_footer, text="检查更新", command=self._check_updates, style="GhostAction.TButton",
+        )
+        self.credentials_panel.status_var.trace_add("write", self._update_account_badge)
+        self._update_account_badge()
+
+        if not self._lazy_pages:
+            for name in PAGE_NAMES:
+                self._create_page(name)
+
+        self.show_page(default_catalog()[0].name if self._lazy_pages else PAGE_NAMES[0])
+
+    def _current_tool_requires_qingneng(self) -> bool:
+        tool_id = self._tool_ids.get(self.current_page, "")
+        return bool(tool_id and requires_qingneng(tool_id))
+
+    def _update_account_badge(self, *_args):
+        relevant = self._current_tool_requires_qingneng()
+        kind = self.credentials_panel.status_kind
+        self.status_pill.set_account_state(kind, relevant=relevant)
+        page = self._visible_page
+        sync = getattr(page, "sync_account_context", None)
+        if sync is not None:
+            sync(relevant=relevant, kind=kind, open_account=self.show_credentials)
+
+    def _update_task_summary(self, running, attention, recent, *, completed):
+        self.status_pill.set_task_state(running, attention, completed=completed)
+        popover = getattr(self, "utility_popover", None)
+        if popover is not None and popover.visible:
+            popover.reposition()
+        if recent != self.recent_task_result.get():
+            self.recent_task_result.set(recent)
+
+    def _build_navigation(self, sidebar: ttk.Frame) -> None:
         nav_host = ttk.Frame(sidebar, style="Sidebar.TFrame")
-        nav_host.pack(fill="both", expand=True, pady=(4, 0))
-        nav_width = int(220 * self.window_scale)
+        nav_host.pack(fill="both", expand=True)
+        nav_width = px(self, SIDEBAR_W)
         self.nav_canvas = tk.Canvas(nav_host, background=ttk.Style(self).lookup("Sidebar.TFrame", "background"),
                                     highlightthickness=0, width=nav_width, height=1)
         self.nav_canvas.pack(side="left", fill="both", expand=True)
@@ -169,22 +248,32 @@ class ToolboxApp(tk.Tk):
         self.nav_canvas.bind("<Configure>", self._resize_navigation)
         self.navigation.bind("<Configure>", self._resize_navigation)
 
-        last_category = None
+        self._nav_groups = {}
+        self._nav_categories = {}
+        self._nav_matches = []
+        self._reveal_after_filter = False
+        first_group = True
         for descriptor in default_catalog():
             name = descriptor.name
             if name not in self._factories:
                 raise KeyError(f"缺少页面工厂：{name}")
             category = descriptor.category
-            if category != last_category:
+            if category not in self._nav_groups:
+                top_pad = px(self, SP_1) if first_group else px(self, SP_3)
+                first_group = False
                 label = ttk.Label(self.navigation, text=category, style="Section.TLabel")
-                label.pack(anchor="w", padx=10, pady=(12, 4))
                 label.bind("<MouseWheel>", self._scroll_navigation)
-                last_category = category
-            button = ttk.Button(self.navigation, text=name, style="Nav.TButton", command=lambda value=name: self.request_page(value), width=22)
+                label.pack(anchor="w", padx=px(self, SP_2), pady=(top_pad, px(self, SP_1)))
+                self._nav_groups[category] = label
+            self._nav_categories[name] = category
+            button = ttk.Button(self.navigation, text=name, style="Nav.TButton",
+                                command=lambda value=name: self.request_page(value), width=20)
             button.pack(fill="x", pady=1)
             self.nav_buttons[name] = button
+            self._nav_matches.append(name)
             button.bind("<MouseWheel>", self._scroll_navigation)
-            button.bind("<FocusIn>", self._reveal_navigation_focus)
+            button.bind("<FocusIn>", lambda event: self._reveal_navigation_focus(event.widget))
+            button.bind("<Return>", self._open_navigation_result)
             button.bind("<Up>", lambda event: self._move_navigation_focus(event, -1))
             button.bind("<Down>", lambda event: self._move_navigation_focus(event, 1))
         self._navigation_wheel = WheelAccumulator()
@@ -192,56 +281,41 @@ class ToolboxApp(tk.Tk):
         self.navigation.bind("<MouseWheel>", self._scroll_navigation)
         if os.name == "nt":
             nav_font = font.Font(root=self, font=ttk.Style(self).lookup("Nav.TButton", "font"))
-            # Canvas pixels do not scale with point-size fonts on high-DPI
-            # Windows displays. Keep every original Chinese module name visible.
             self.nav_canvas.configure(width=max(nav_width, max(
-                nav_font.measure(f"❯ {name}") for name in self.nav_buttons) + 28))
-        self.page_viewport = Viewport(self, width=int(800 * self.window_scale))
-        self.page_viewport.canvas.bind("<Configure>", self._on_page_viewport_resize, add="+")
-        self.page_viewport.grid(row=0, column=1, sticky="nsew")
-        self.page_host = self.page_viewport.content
-        self.page_host.rowconfigure(0, weight=1)
-        self.page_host.columnconfigure(0, weight=1)
+                nav_font.measure(name) for name in self.nav_buttons) + px(self, 28)))
+        nav_host.configure(width=int(self.nav_canvas.cget("width")) + self.nav_scrollbar.winfo_reqwidth())
+        nav_host.pack_propagate(False)
 
-        self.right_rail = Viewport(self, width=int(280 * self.window_scale))
-        self.rail_border = ttk.Separator(self, orient="vertical")
-        right_rail = self.right_rail.content
-        self.right_rail_visible = False
-        right_rail.columnconfigure(0, weight=1)
-        self.task_center = TaskCenter(right_rail, self.registry, open_page=self.request_page,
-                                      retry_task=self.retry_task)
-        self.task_center.grid(row=0, column=0, sticky="nsew")
-        ttk.Separator(right_rail, orient="horizontal").grid(row=1, column=0, sticky="ew")
-        self.credentials_panel = CredentialsPanel(right_rail, self.paths.workspace)
-        self.credentials_panel.grid(row=2, column=0, sticky="ew")
-        ttk.Separator(right_rail, orient="horizontal").grid(row=3, column=0, sticky="ew")
-        self.diagnostic_center = DiagnosticCenterPanel(right_rail, self.paths)
-        self.diagnostic_center.grid(row=4, column=0, sticky="ew")
-        if not self._lazy_pages:
-            for name in PAGE_NAMES:
-                self._create_page(name)
+        self.sidebar_footer = ttk.Frame(sidebar, style="Sidebar.TFrame", padding=(0, px(self, SP_2), 0, 0))
+        self.sidebar_footer.pack(fill="x", side="bottom")
+        self.sidebar_footer.columnconfigure(0, weight=1)
+        self.update_button = ttk.Button(self.sidebar_footer, text="有可用更新", command=self._check_updates,
+                                        style="NavUpdate.TButton")
+        self.status_pill = SidebarStatusPill(
+            self.sidebar_footer,
+            version=application_version().removeprefix("版本 "),
+            command=self._toggle_status_popover,
+            source_mode=source_restart_available(),
+        )
+        self.status_pill.grid(row=1, column=0, sticky="ew")
+        self.version_label = self.status_pill.version_label
 
-        status = ttk.Frame(self, style="Status.TFrame", padding=(14, 3))
-        status.grid(row=1, column=0, columnspan=3, sticky="ew")
-        status.columnconfigure(0, weight=1)
-        self.status_bar = ttk.Label(status, textvariable=self.status_var, anchor="w", style="Status.TLabel")
-        self.status_bar.grid(row=0, column=0, sticky="ew")
-        self.rail_toggle = ttk.Button(status, text="显示辅助面板", command=self.toggle_right_rail, style="Quiet.TButton")
-        self.rail_toggle.grid(row=0, column=1, sticky="e")
-        self.update_retry_button = ttk.Button(status, text="检查更新", style="Quiet.TButton", cursor="hand2")
-        self.restart_button = ttk.Button(status, text="重启", style="Quiet.TButton", cursor="hand2",
-                                         command=self.restart_application)
-        if source_restart_available():
-            self.restart_button.grid(row=0, column=3, sticky="e", padx=(14, 0))
-        self.version_label = ttk.Label(status, text=application_version(), anchor="e", style="Status.TLabel")
-        self.version_label.grid(row=0, column=4, sticky="e", padx=(14, 0))
-        self.show_page(default_catalog()[0].name if self._lazy_pages else PAGE_NAMES[0])
+    def _reveal_selected_navigation(self) -> None:
+        if self._selected_nav in self.nav_buttons:
+            self._reveal_navigation_focus(self.nav_buttons[self._selected_nav])
+
+    def _open_navigation_result(self, event) -> str:
+        if event.widget in self.nav_buttons.values():
+            event.widget.focus_set()
+            event.widget.invoke()
+        return "break"
 
     def set_update_available(self, available: bool) -> None:
         if available:
-            self.update_button.pack(anchor="w", pady=(8, 0))
+            self.update_retry_button.grid_remove()
+            self.update_button.grid(row=0, column=0, sticky="ew", pady=(0, px(self, SP_1)))
         else:
-            self.update_button.pack_forget()
+            self.update_button.grid_remove()
 
     def set_update_check_failed(self, failed: bool, *, retry=None) -> None:
         if retry is not None:
@@ -249,18 +323,17 @@ class ToolboxApp(tk.Tk):
         if failed:
             self.update_retry_button.configure(text="检查更新")
             self.update_retry_button.state(["!disabled"])
-            self.update_retry_button.grid(row=0, column=2, sticky="e", padx=(14, 0))
+            self.update_retry_button.grid(row=0, column=0, sticky="ew", pady=(0, px(self, SP_1)))
         else:
             self.update_retry_button.grid_remove()
+            self.update_retry_button.configure(text="检查更新")
+            self.update_retry_button.state(["!disabled"])
 
     def set_update_checking(self, checking: bool) -> None:
-        """Show progress on the footer retry button while a check is running."""
-        if not self.update_retry_button.winfo_manager():
-            return
         if checking:
             self.update_retry_button.configure(text="检查中…")
             self.update_retry_button.state(["disabled"])
-        elif self.update_retry_button.winfo_manager():
+        else:
             self.update_retry_button.configure(text="检查更新")
             self.update_retry_button.state(["!disabled"])
 
@@ -280,17 +353,21 @@ class ToolboxApp(tk.Tk):
                 self.nav_scrollbar.pack_forget()
             if self.nav_canvas.yview()[0] != 0:
                 self.nav_canvas.yview_moveto(0)
+        # pack() changes button positions only after Tk resizes the list.
+        if self._reveal_after_filter and _event is not None and _event.widget is self.navigation:
+            self._reveal_after_filter = False
+            self.after_idle(self._reveal_selected_navigation)
 
     def _move_navigation_focus(self, event, step: int) -> str:
-        buttons = list(self.nav_buttons.values())
-        index = buttons.index(event.widget) + step
-        if 0 <= index < len(buttons):
-            buttons[index].focus_set()
+        buttons = [self.nav_buttons[name] for name in self._nav_matches]
+        if event.widget in buttons:
+            index = buttons.index(event.widget) + step
+            if 0 <= index < len(buttons):
+                buttons[index].focus_set()
         return "break"
 
-    def _reveal_navigation_focus(self, event) -> None:
+    def _reveal_navigation_focus(self, button) -> None:
         canvas = self.nav_canvas
-        button = event.widget
         total = self.navigation.winfo_height()
         if total <= canvas.winfo_height():
             return
@@ -308,83 +385,110 @@ class ToolboxApp(tk.Tk):
                 self.nav_canvas.yview_scroll(units, "units")
         return "break"
 
+    def _on_popover_visibility(self, visible: bool) -> None:
+        self.right_rail_visible = visible
+
+    def _toggle_status_popover(self) -> None:
+        if self.utility_popover.visible:
+            self.utility_popover.close()
+        else:
+            self.utility_popover.open(self.status_pill.preferred_tab())
+
     def toggle_right_rail(self) -> None:
-        self._auto_right_rail = False
-        self._cancel_rail_layout()
-        self.right_rail_visible = not self.right_rail_visible
-        self._layout_right_rail(self.winfo_width(), immediate=True)
+        self.utility_popover.toggle(TAB_TASKS)
+
+    def _close_rail(self) -> None:
+        self.utility_popover.close()
 
     def show_right_rail(self) -> None:
-        if not self.right_rail_visible:
-            self.toggle_right_rail()
+        self.utility_popover.open(TAB_TASKS)
+
+    def show_credentials(self, _trigger=None) -> None:
+        self.utility_popover.open(TAB_ACCOUNT)
+
+    def show_diagnostics(self, _trigger=None) -> None:
+        self.utility_popover.open(TAB_DIAGNOSTICS)
+
+    def _open_task_page(self, name: str) -> None:
+        if self._page_loading_suspended or name not in self.nav_buttons:
+            return
+        self.request_page(name)
+        visible = self.pages.get(name)
+        if self._pending_page != name and (visible is None or visible is not self._visible_page):
+            return
+        self.utility_popover.close()
+        self.nav_buttons[name].focus_set()
+        self.after_idle(self._reveal_selected_navigation)
+
+    def toggle_sidebar(self) -> None:
+        self._sidebar_user_collapsed = not self._sidebar_collapsed
+        self._set_sidebar_collapsed(self._sidebar_user_collapsed)
+
+    def _on_toggle_sidebar_key(self, _event=None):
+        self.toggle_sidebar()
+        return "break"
+
+    def _apply_sidebar_layout(self, width: int) -> None:
+        narrow = width < round(SIDEBAR_COLLAPSE_W * self.window_scale)
+        should_collapse = True if narrow else self._sidebar_user_collapsed
+        self._set_sidebar_collapsed(should_collapse)
+
+    def _set_sidebar_collapsed(self, collapsed: bool) -> None:
+        if self._sidebar_collapsed == collapsed:
+            self._sync_sidebar_toggle_on_page()
+            return
+        self._sidebar_collapsed = collapsed
+        if collapsed:
+            self.sidebar.grid_remove()
+            self.sidebar_border.grid_remove()
+        else:
+            self.sidebar.grid(row=0, column=0, sticky="ns")
+            self.sidebar_border.grid(row=0, column=1, sticky="ns")
+        self.page_viewport.resize_immediately()
+        if self.utility_popover.visible:
+            self.after_idle(self.utility_popover.reposition)
+        self._sync_sidebar_toggle_on_page()
+
+    def _sync_sidebar_toggle_on_page(self) -> None:
+        page = self._visible_page
+        setter = getattr(page, "set_sidebar_toggle", None)
+        if setter is not None:
+            setter(self._sidebar_collapsed, self.toggle_sidebar)
 
     def _on_window_resize(self, event) -> None:
         if event.widget is not self or event.width == self._rail_layout_width:
             return
         self._rail_layout_width = event.width
-        if self._auto_right_rail:
-            self.right_rail_visible = self._right_rail_can_dock(event.width)
-        self._cancel_rail_layout()
-        if self._right_rail_manager(event.width) != self.right_rail.winfo_manager():
-            # Switching managers remaps the rail and reflows the visible page.
-            self._rail_layout_after_id = self.after(RESIZE_SETTLE_MS, self._settle_rail_layout)
+        self._apply_sidebar_layout(event.width)
+        if self.utility_popover.visible:
+            self.utility_popover.reposition()
 
     def _cancel_rail_layout(self) -> None:
         if self._rail_layout_after_id is not None:
             self.after_cancel(self._rail_layout_after_id)
             self._rail_layout_after_id = None
 
-    def _settle_rail_layout(self) -> None:
-        self._rail_layout_after_id = None
-        self._layout_right_rail(self.winfo_width(), immediate=True)
-
     def _on_page_viewport_resize(self, _event) -> None:
         fit = getattr(self._visible_page, "queue_layout_fit", None)
         if fit is not None:
             fit()
 
-    def _dismiss_floating_rail(self, event):
-        if self.right_rail.winfo_manager() != "place":
-            return
-        if event.type == tk.EventType.ButtonPress and (
-            self.right_rail._contains(event.widget) or event.widget in (self.rail_toggle, self.rail_border)
-        ):
-            return
-        self.toggle_right_rail()
-        if event.type == tk.EventType.KeyPress:
-            self.rail_toggle.focus_set()
+    def _dismiss_utility_popover(self, _event=None):
+        if self.utility_popover.visible:
+            self.utility_popover.close()
             return "break"
 
-    def _right_rail_can_dock(self, width: int) -> bool:
-        return width >= round(DOCKED_RAIL_MIN_WIDTH * self.window_scale)
+    def _on_root_click(self, event) -> None:
+        if self.utility_popover.visible and not self.utility_popover.contains_widget(event.widget):
+            self.utility_popover.close()
 
-    def _right_rail_manager(self, width: int) -> str:
-        if not self.right_rail_visible:
-            return ""
-        return "grid" if self._right_rail_can_dock(width) else "place"
-
-    def _layout_right_rail(self, width: int, *, immediate: bool = False) -> None:
-        target = self._right_rail_manager(width)
-        current = self.right_rail.winfo_manager()
-        if target == current:
-            return
-        if immediate and "grid" in (current, target):
-            self.page_viewport.resize_immediately()
-        if current == "grid":
-            self.right_rail.grid_remove()
-        elif current == "place":
-            self.right_rail.place_forget()
-            self.rail_border.place_forget()
-        if target == "grid":
-            self.right_rail.grid(row=0, column=2, sticky="nsew")
-        elif target == "place":
-            rail_width = round(280 * self.window_scale)
-            self.right_rail.place(in_=self.page_viewport, relx=1, anchor="ne", relheight=1, width=rail_width)
-            self.right_rail.lift()
-            self.rail_border.place(in_=self.page_viewport, relx=1, x=-rail_width, anchor="ne",
-                                   relheight=1, width=1)
-            self.rail_border.lift()
-        self.rail_toggle.configure(text="隐藏辅助面板" if target else "显示辅助面板")
+    def _on_primary_shortcut(self, _event=None):
+        if self.utility_popover.visible:
+            return None
+        invoker = getattr(self._visible_page, "invoke_primary", None)
+        if invoker is not None and invoker():
+            return "break"
+        return None
 
     def _fit_initial_window(self) -> int:
         """Size the first window to its content without exceeding the display."""
@@ -394,7 +498,7 @@ class ToolboxApp(tk.Tk):
         scale = window_scale(self)
         self.window_scale = scale
         edge = SCREEN_EDGE_MARGIN * scale
-        required_height = self.sidebar.winfo_reqheight() + self.status_bar.master.winfo_reqheight()
+        required_height = self.sidebar.winfo_reqheight()
         # Windows 上按可用工作区（已排除任务栏）并扣掉标题栏与边框再定量，
         # 否则客户区尺寸刚好等于屏幕时，窗口本体仍会长出屏幕，
         # 右栏与底部状态栏被裁掉。
@@ -468,10 +572,8 @@ class ToolboxApp(tk.Tk):
         if self._selected_nav == name:
             return
         if self._selected_nav in self.nav_buttons:
-            self.nav_buttons[self._selected_nav].configure(text=self._selected_nav)
             self._set_nav_style(self._selected_nav, "Nav.TButton")
         if name in self.nav_buttons:
-            self.nav_buttons[name].configure(text=f"❯ {name}")
             self._set_nav_style(name, "NavSelected.TButton")
         self._selected_nav = name
 
@@ -479,6 +581,8 @@ class ToolboxApp(tk.Tk):
         if self._visible_page is page:
             return
         if self._visible_page is not None:
+            if isinstance(self._visible_page, ToolPage):
+                self._visible_page.map_fixed_actions(False)
             hide = getattr(self._visible_page, "on_navigation_hidden", None)
             if hide is not None:
                 hide()
@@ -492,6 +596,8 @@ class ToolboxApp(tk.Tk):
         page.tkraise()
         self.page_viewport.reset()
         self._visible_page = page
+        if isinstance(page, ToolPage):
+            page.map_fixed_actions(True)
         show = getattr(page, "on_navigation_shown", None)
         if show is not None:
             show()
@@ -507,8 +613,8 @@ class ToolboxApp(tk.Tk):
         from .service import ToolboxService
         from .workflows import validate
 
-        if not snapshot.replay:
-            raise ValueError("该任务没有可重试的运行参数。")
+        if not can_retry_task(snapshot):
+            raise ValueError("请返回所属工具并核对本次目标后重新执行。")
         replay = snapshot.replay
         tool_id, action = replay["tool_id"], replay["action"]
         source = snapshot.source_page
@@ -611,8 +717,13 @@ class ToolboxApp(tk.Tk):
         # page. Stacked mapped pages can otherwise repaint together.
         self._map_page(page)
         self.current_page = name
-        self.status_var.set(f"当前模块 · {name}")
+        category = self._nav_categories.get(name, "")
+        scope = " · 独立任务见本页" if name == "WPS写入工具" else ""
+        prefix = f"{category} / " if category else ""
+        self.status_var.set(f"{prefix}{name}{scope}")
         self._select_navigation(name)
+        self._sync_sidebar_toggle_on_page()
+        self._update_account_badge()
         self._finish_navigation_timing(name)
 
     def _begin_navigation_timing(self, name: str) -> None:
@@ -661,6 +772,10 @@ class ToolboxApp(tk.Tk):
 
     def _confirm_shutdown(self, *, action: str = "关闭") -> bool:
         active = self.registry.active_snapshots()
+        if any(not task.cancellable for task in active):
+            messagebox.showwarning(f"无法立即{action}", f"仍有不可安全中断的任务。请等待任务结束后再{action}。",
+                                   parent=self)
+            return False
         if active or self.registry.has_running_tasks():
             names = "\n".join(f"• {task.name}" for task in active) or "• 后台任务"
             if not messagebox.askyesno("仍有任务运行", f"以下任务仍在运行：\n\n{names}\n\n{action}工具箱将取消这些任务，确定{action}吗？", parent=self):
@@ -703,6 +818,9 @@ class ToolboxApp(tk.Tk):
         self._cancel_page_load()
         if self.surface_cache is not None:
             self.surface_cache.close()
+        for page in self.pages.values():
+            if page.winfo_exists():
+                page.destroy()
         super().destroy()
 
 

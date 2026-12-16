@@ -1,7 +1,6 @@
 import importlib.util
 import json
 import re
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
@@ -12,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 AGENTS_MAX_BYTES = 6144
 USER_GUIDE_MAX_BYTES = 16384
-MAX_CHANGELOG_VERSIONS = 8
+MAX_CHANGELOG_VERSIONS = 5
 
 ALLOWED_ROOT_DOCS = {"README.md", "AGENTS.md", "CHANGELOG.md", "NOTICE.md"}
 ALLOWED_DOCS_FILES = {
@@ -44,23 +43,19 @@ def _load_doc_link_checker():
     return module
 
 
-def _git_visible_markdown_files() -> list[str]:
-    listed = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"],
-        cwd=ROOT,
-    ).decode("utf-8")
-    return sorted(
-        filename
-        for filename in set(filter(None, listed.split("\0")))
-        if (ROOT / PurePosixPath(filename)).is_file()
-    )
-
-
 class MaintenanceDocumentationTests(unittest.TestCase):
+    def test_index_links_to_all_markdown(self):
+        checker = _load_doc_link_checker()
+        index = ROOT / "docs/README.md"
+        registered = {target.resolve() for _, _, target, _ in checker.relative_links(index)}
+        registered.add(index)
+        missing = [name for name in checker.git_visible_markdown_files() if ROOT / name not in registered]
+        self.assertFalse(missing, f"请在 docs/README.md 登记现行文档，历史稿留在 Git 或 Releases：{missing}")
+
     def test_all_markdown_links_and_anchors(self):
         checker = _load_doc_link_checker()
         anchor_cache = {}
-        for filename in _git_visible_markdown_files():
+        for filename in checker.git_visible_markdown_files():
             document = ROOT / PurePosixPath(filename)
             broken = list(checker.missing_links(document, anchor_cache))
             with self.subTest(document=filename):
@@ -109,7 +104,7 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         )
 
     def test_engineering_doc_whitelist_and_no_process_archives(self):
-        md_files = _git_visible_markdown_files()
+        md_files = _load_doc_link_checker().git_visible_markdown_files()
         root_docs = {f for f in md_files if "/" not in f}
         self.assertEqual(root_docs, ALLOWED_ROOT_DOCS)
 

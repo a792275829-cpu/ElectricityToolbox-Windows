@@ -41,6 +41,67 @@ class ToolPageTaskTests(unittest.TestCase):
             time.sleep(0.01)
         return False
 
+    def test_new_run_hides_previous_result_until_new_result_arrives(self) -> None:
+        self.page.show_results("上次结果", ["旧样例.xlsx"])
+        self.assertEqual("grid", self.page.result.winfo_manager())
+        release = threading.Event()
+        try:
+            self.page.run_in_thread(
+                lambda: release.wait(2), status="运行样例",
+                on_success=lambda _value: self.page.show_results("新结果", ["新样例.xlsx"]),
+            )
+            self.assertEqual("", self.page.result.winfo_manager())
+        finally:
+            release.set()
+        self.assertTrue(self.wait_for(lambda: not self.page.busy))
+        self.assertEqual("grid", self.page.result.winfo_manager())
+        self.assertEqual("新结果 · 输出 1 个文件", self.page.result_message.cget("text"))
+
+    def test_background_failure_keeps_error_but_does_not_interrupt_active_page(self) -> None:
+        from toolbox.tasks import TaskSnapshot, TaskState
+
+        self.root.deiconify()
+        self.root.update()
+        snapshot = TaskSnapshot("failed", "样例", TaskState.FAILED, error=FileNotFoundError("文件不存在"))
+        with patch("toolbox.widgets.messagebox.showerror") as dialog:
+            self.page._finish_snapshot(snapshot, None)
+            dialog.assert_not_called()
+            self.assertIn("执行失败", self.page.status_var.get())
+            self.assertIn("找不到输入文件", self.page.log_console.summary.get())
+            self.page.pack()
+            self.root.update()
+            self.page._finish_snapshot(snapshot, None)
+            dialog.assert_called_once()
+
+    def test_task_center_opens_active_and_has_recovery_for_failure(self) -> None:
+        from unittest.mock import Mock
+        from toolbox.tasks import TaskSnapshot, TaskState
+        from toolbox.ui import TaskCenter
+
+        self.registry._snapshots = {
+            "running": TaskSnapshot("running", "仍在导出", TaskState.RUNNING, progress=0.4,
+                                    source_page="导出上网电量"),
+            "failed": TaskSnapshot("failed", "失败的更新", TaskState.FAILED,
+                                   error=FileNotFoundError("文件不存在"), source_page="市场表更新"),
+            "newest": TaskSnapshot("newest", "最新输出", TaskState.SUCCEEDED,
+                                   outputs=("新样例.xlsx",)),
+        }
+        open_page = Mock()
+        center = TaskCenter(self.root, self.registry, open_page=open_page)
+        try:
+            self.assertEqual("running", center._selected_task().task_id)
+            self.assertIn("40%", center.title_var.get())
+            center.table.selection_set("failed")
+            center._sync_cancel_state()
+            self.assertIn("找不到输入文件", center.detail_var.get())
+            self.assertEqual("", center.cancel_button.winfo_manager())
+            center.source_button.invoke()
+            open_page.assert_called_once_with("市场表更新")
+        finally:
+            center.destroy()
+            # These are synthetic snapshots, not registered workers.
+            self.registry._snapshots = {}
+
     def test_background_logs_are_batched_and_trimmed(self) -> None:
         thread = threading.Thread(
             target=lambda: [self.page.append_log(f"line-{i}") for i in range(10_000)]

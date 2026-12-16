@@ -222,10 +222,13 @@ class CalendarInputTests(unittest.TestCase):
                         return sum(isinstance(child, DateInput) + 2 * isinstance(child, DateRangeInput) + count_calendars(child)
                                    for child in widget.winfo_children())
                     self.assertEqual(count_calendars(page), expected_count)
+                    def descendants(widget):
+                        for child in widget.winfo_children():
+                            yield child
+                            yield from descendants(child)
+
                     if page_type is OnlineEnergyPage:
-                        form = next(child for child in page.content.winfo_children()
-                                    if isinstance(child, ttk.LabelFrame))
-                        labels = [child.cget("text") for child in form.winfo_children()
+                        labels = [child.cget("text") for child in descendants(page.content)
                                   if isinstance(child, ttk.Label)]
                         self.assertIn("导出日期", labels)
                         page.start_date.set("2026-5-3")
@@ -242,19 +245,11 @@ class CalendarInputTests(unittest.TestCase):
                         self.assertEqual(run.call_args.args[0][-1], "2026-05-03")
                     elif page_type is MarketReportPage:
                         # 报告日期与其它页面一致：日历控件手动选择，不再由 D 日收益表反推。
-                        form = next(child for child in page.content.winfo_children()
-                                    if isinstance(child, ttk.LabelFrame))
-
-                        def descendants(widget):
-                            for child in widget.winfo_children():
-                                yield child
-                                yield from descendants(child)
-
-                        labels = [child.cget("text") for child in descendants(form)
+                        labels = [child.cget("text") for child in descendants(page.content)
                                   if isinstance(child, ttk.Label)]
                         self.assertIn("报告日期", labels)
                         self.assertIn("D-1 日收益表", labels)
-                        date_entries = [child for child in descendants(form) if isinstance(child, ttk.Entry)
+                        date_entries = [child for child in descendants(page.content) if isinstance(child, ttk.Entry)
                                         and str(child.cget("textvariable")) == str(page.report_date)]
                         self.assertEqual([str(entry.cget("state")) for entry in date_entries], ["normal"])
                         page.report_date.set("2026-5-3")
@@ -390,6 +385,17 @@ class CalendarInputTests(unittest.TestCase):
         next(iter(self.day_buttons(widget.left_days_frame, "20"))).invoke()
         self.root.update()
         self.assertEqual((start.get(), end.get()), ("2026-11-05", "2026-11-20"))
+        self.assertIsNone(widget.popup)
+
+    def test_end_only_rejects_an_earlier_end_without_rewriting_start(self):
+        widget, start, end = self.make_range("2027-01-01", "2027-01-07")
+        widget.open_calendar("end")
+        widget.pick(date(2026, 12, 30))
+        self.assertEqual((start.get(), end.get()), ("2027-01-01", "2027-01-07"))
+        self.assertIsNotNone(widget.popup)
+        self.assertIn("结束日期不能早于开始日期", widget.hint_label.cget("text"))
+        widget.pick(date(2027, 1, 6))
+        self.assertEqual((start.get(), end.get()), ("2027-01-01", "2027-01-06"))
         self.assertIsNone(widget.popup)
 
     def test_clicking_the_other_field_switches_the_step_without_rebuilding(self):
@@ -539,6 +545,22 @@ class CalendarInputTests(unittest.TestCase):
         widget.destroy()
         self.assertIsNone(widget.popup)
         self.assertIsNone(self.root.grab_current())
+
+    def test_online_export_validation_stays_next_to_the_dates(self):
+        from toolbox.pages import OnlineEnergyPage
+        page = OnlineEnergyPage(self.root, ToolPaths(ROOT), TaskRegistry())
+        self.addCleanup(page.destroy)
+        page.start_date.set("2027-01-07")
+        page.end_date.set("2027-01-06")
+        with patch.object(page, "run_process") as run:
+            page.export_button.invoke()
+            run.assert_not_called()
+            message = page.date_inputs.form_row.message
+            self.assertIn("结束日期不能早于", message.cget("text"))
+            page.end_date.set("2027-01-08")
+            self.assertNotIn("结束日期不能早于", message.cget("text"))
+            page.export_button.invoke()
+            self.assertEqual(1, run.call_count)
 
     def test_date_range_input_manual_entry_normalizes_each_field(self):
         start = tk.StringVar(master=self.root, value="")

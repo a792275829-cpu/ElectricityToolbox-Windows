@@ -139,8 +139,7 @@ class WpsTitleDialogTests(unittest.TestCase):
 
         def fill_region(*args, **kwargs):
             region = original(*args, **kwargs)
-            combo = next(w for w in region.winfo_children()
-                         if isinstance(w, ttk.Combobox) and str(w.cget('textvariable')) == str(region.vars['source_sheet']))
+            combo = region.fields['source_sheet']
             self.assertEqual(list(combo['values']), ['来源一', '来源二'])
             combo.current(1)
             for field, value in {'source_start': 'A1', 'source_end': 'A2', 'target_sheet': '目标',
@@ -164,7 +163,7 @@ class WpsTitleDialogTests(unittest.TestCase):
               mock.patch.object(self.module.RegionDialog, 'wait_window')):
             region = self.module.RegionDialog(dialog, '添加区域', sheet_provider=dialog._region_sheet_choices)
         try:
-            combo = next(w for w in region.winfo_children() if isinstance(w, ttk.Combobox))
+            combo = region.fields['source_sheet']
             self.assertEqual(list(combo['values']), [])
             request = dialog._request_ids['source']
             dialog._pending_online_reads['source'] = (request, SECOND)

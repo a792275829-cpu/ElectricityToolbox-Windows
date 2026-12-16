@@ -207,42 +207,36 @@ class GuangdongPageTests(unittest.TestCase):
                 self.assertEqual("0", command[command.index("--training-months") + 1])
                 self.assertEqual("2026-10-10", command[command.index("--as-of") + 1])
                 self.assertEqual("predict", run.call_args.kwargs["action"])
+                self.assertNotIn("--historical-only", command)
                 page.forecast_days.set(15)
                 page.training_months.set(1)
+                page.historical_only.set(True)
                 with mock.patch.object(page, "run_process") as run:
                     page.start_prediction()
                 command = run.call_args.args[0]
                 self.assertEqual("15", command[command.index("--forecast-days") + 1])
                 self.assertEqual("1", command[command.index("--training-months") + 1])
-                page.training_months.set("1.5")
-                with mock.patch.object(page, "run_process") as run, mock.patch("toolbox.pages.messagebox.showerror") as error:
-                    page.start_prediction()
-                run.assert_not_called()
-                self.assertEqual("训练窗口无效", error.call_args.args[0])
+                self.assertIn("--historical-only", command)
+                self.assertTrue(run.call_args.kwargs["request"][1]["historical_only"])
                 page.training_months.set(0)
-                page.forecast_days.set("abc")
-                with mock.patch.object(page, "run_process") as run, mock.patch("toolbox.pages.messagebox.showerror") as error:
-                    page.start_prediction()
-                run.assert_not_called()
-                self.assertEqual("预测天数无效", error.call_args.args[0])
-                page.forecast_days.set(16)
-                with mock.patch.object(page, "run_process") as run, mock.patch("toolbox.pages.messagebox.showerror") as error:
-                    page.start_prediction()
-                run.assert_not_called()
-                error.assert_called_once()
                 page.forecast_days.set(1)
-                page.training_months.set(0)
-                page.prediction_output_dir.set("")
-                with mock.patch.object(page, "run_process") as run, mock.patch("toolbox.pages.messagebox.showerror") as error:
-                    page.start_prediction()
-                run.assert_not_called()
-                error.assert_called_once()
-                page.prediction_output_dir.set("自选/预测")
-                page.run_date.set("无效日期")
-                with mock.patch.object(page, "run_process") as run, mock.patch("toolbox.pages.messagebox.showerror") as error:
-                    page.start_prediction()
-                run.assert_not_called()
-                error.assert_called_once()
+                for variable, invalid, control, message in (
+                    (page.training_months, "1.5", page.training_months_entry, "至少 1 个月"),
+                    (page.forecast_days, "abc", page.forecast_days_entry, "1 至 15"),
+                    (page.forecast_days, "16", page.forecast_days_entry, "1 至 15"),
+                    (page.prediction_output_dir, "", page.prediction_picker, "请选择文件夹"),
+                    (page.run_date, "无效日期", page.run_date_input, "有效年月日"),
+                ):
+                    with self.subTest(value=invalid):
+                        previous = variable.get()
+                        variable.set(invalid)
+                        with mock.patch.object(page, "run_process") as run, \
+                                mock.patch("toolbox.pages.messagebox.showerror") as error:
+                            page.start_prediction()
+                        run.assert_not_called()
+                        error.assert_not_called()
+                        self.assertIn(message, control.form_row.message.cget("text"))
+                        variable.set(previous)
                 root.update_idletasks()
         finally:
             root.destroy()
@@ -509,11 +503,13 @@ class GuangdongWorkflowTests(unittest.TestCase):
                 "prediction_output_dir": folder,
                 "training_months": 1,
                 "forecast_days": 15,
+                "historical_only": True,
             }
             resolved = workflows.validate(paths, "guangdong-price", "predict", values)
             ((command, _cwd),) = workflows.plan(paths, "guangdong-price", "predict", resolved)
             self.assertEqual("15", command[command.index("--forecast-days") + 1])
             self.assertEqual("1", command[command.index("--training-months") + 1])
+            self.assertIn("--historical-only", command)
             with self.assertRaisesRegex(ValueError, "预测天数必须在 1 至 15 之间"):
                 workflows.validate(
                     paths, "guangdong-price", "predict", {**values, "forecast_days": 16}

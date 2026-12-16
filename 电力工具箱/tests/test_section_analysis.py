@@ -110,11 +110,13 @@ class SectionAnalysisPageTests(unittest.TestCase):
         )
 
         actions = [widget.cget("text") for widget in page.actions.winfo_children()]
-        self.assertEqual(actions, ["开始分析", "打开结果目录"])
+        self.assertEqual(actions, ["开始分析", "打开输出目录"])
+        self.assertTrue(page.open_output_button.winfo_manager())
+        self.assertFalse(page.output_button.folder_button.winfo_manager())
         self.assertEqual("编辑拓扑", page.browser_editor_button.cget("text"))
-        self.assertEqual(0, int(page.browser_editor_button.grid_info()["row"]))
+        self.assertEqual(0, int(page.browser_editor_button.master.grid_info()["row"]))
         page.set_files([])
-        self.assertEqual("未添加文件", page.file_count.get())
+        self.assertFalse(page.file_card.table.get_children())
         self.assertFalse(hasattr(page, "open_latest_button"))
         self.assertEqual(page.threshold.get(), "80")
         self.assertFalse(hasattr(page, "rule_summary"))

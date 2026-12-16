@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from gd_pdf_tool import parse_pdf, write_quote_excel
+from gd_pdf_tool.parser import extract_report_date
 from gd_pdf_tool.uploader import build_upload_plan, upload_report_files, verify_quote_workbook
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -66,7 +67,6 @@ def process_report(
         raise ValueError(f"不支持的执行功能：{mode}")
     if mode == "upload":
         if output_path is None:
-            from gd_pdf_tool.parser import extract_report_date
             output_path = default_output_path(pdf_path, extract_report_date(Path(pdf_path)))
         output = Path(output_path).expanduser().resolve()
     else:

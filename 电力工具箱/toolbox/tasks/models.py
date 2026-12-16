@@ -49,6 +49,9 @@ class TaskSnapshot:
     log_path: str | None = None
     replay: dict | None = None
     finished_at: datetime | None = None
+    started_at: datetime | None = None
+    pending_verification: bool = False
+    warnings: tuple[str, ...] = ()
 
     def transition(self, state: TaskState, **changes: Any) -> "TaskSnapshot":
         return replace(self, state=state, **changes)

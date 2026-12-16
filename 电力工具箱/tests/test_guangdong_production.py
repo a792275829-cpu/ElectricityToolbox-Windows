@@ -79,16 +79,36 @@ class ProductionForecastTests(unittest.TestCase):
         self.assertIn('[降级告警]',summary['fallback_warning'])
         self.assertIsNone(summary['snapshot_cutoff'])
 
-    def test_fetch_failure_stops_forecast(self):
+    def test_operational_fetch_failure_falls_back(self):
         frame, _, _ = self.sample()
-        for error in (TimeoutError('network timeout'), PermissionError('token expired'), TypeError('bad result')):
+        for error in (TimeoutError('network timeout'), PermissionError('token expired')):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as folder, mock.patch(
                 'train_d1_forecast.fetch_forecast_snapshot', side_effect=error
             ) as fetch:
-                with self.assertRaises(type(error)):
-                    self.run_forecast(frame, folder)
+                config = Path(folder) / 'configured.json'
+                summary = self.run_forecast(frame, folder, config_path=config)
                 fetch.assert_called_once()
-                self.assertFalse((Path(folder) / 'D+1日前电价.xlsx').exists())
+                self.assertEqual(config, fetch.call_args.kwargs['config_path'])
+                self.assertEqual(.25, summary['model_weight'])
+                self.assertEqual(type(error).__name__, summary['snapshot_error_type'])
+                self.assertTrue((Path(folder) / 'D+1日前电价.xlsx').is_file())
+
+    def test_multiday_uses_published_then_lagged_model(self):
+        frame, snap, receipt = self.sample()
+        with tempfile.TemporaryDirectory() as folder:
+            summary = self.run_forecast(frame, folder, forecast_days=3,
+                                        future_snapshot=snap, snapshot_receipt=receipt)
+            self.assertEqual(['published', 'lagged', 'lagged'], list(summary['forecast_modes'].values()))
+            with (Path(folder) / 'D+1至D+3日前电价.xlsx').open('rb') as stream:
+                book = load_workbook(stream, read_only=True, data_only=True)
+                try:
+                    self.assertEqual([f'D+{i}日前电价' for i in (1, 2, 3)], book.sheetnames)
+                    for sheet in book:
+                        rows = list(sheet.values)[1:]
+                        self.assertEqual(96, len(rows))
+                        self.assertTrue(all(np.isfinite(row[2]) for row in rows))
+                finally:
+                    book.close()
 
     def test_historical_only_never_calls_remote_api(self):
         frame, _, _ = self.sample()

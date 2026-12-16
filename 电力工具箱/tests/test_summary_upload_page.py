@@ -26,13 +26,25 @@ class SummaryUploadPageTests(unittest.TestCase):
         self.root.withdraw()
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.folder = Path(self.temporary.name) / "10-10"
+        self.folder = Path(self.temporary.name).resolve() / "10-10"
         self.folder.mkdir()
         self.page = SummaryUploadPage(
             self.root, ToolPaths(Path(__file__).resolve().parents[2]), TaskRegistry(),
             today=date(2026, 10, 9), review_root=self.folder.parent,
         )
         self.page.file_dialogs.settings_path = self.folder.parent / "dialogs.json"
+        self._read_patch = mock.patch.object(self.page._preview_read, "start", side_effect=self.read_now)
+        self._read_patch.start()
+        self.addCleanup(self._read_patch.stop)
+
+    @staticmethod
+    def read_now(read, finish):
+        try:
+            result = read()
+        except (ValueError, OSError) as error:
+            finish(None, str(error))
+        else:
+            finish(result, None)
 
     def tearDown(self) -> None:
         self.page._defaults_thread.join(timeout=2)
@@ -164,9 +176,11 @@ class SummaryUploadPageTests(unittest.TestCase):
         self.page.mode.set(mode)
         with (
             mock.patch.object(self.page, "run_in_thread") as run,
-            mock.patch("toolbox.summary_upload_page.messagebox.askokcancel", return_value=True),
+            mock.patch.object(self.page, "confirm_submission", return_value=True),
             mock.patch("toolbox.summary_upload_page.node_executable", return_value="node"),
         ):
+            if mode != "summary":
+                self.page.preview_upload()
             self.page.start_selected()
         run.assert_called_once()
         return run.call_args.args[0], run.call_args.kwargs
@@ -177,12 +191,13 @@ class SummaryUploadPageTests(unittest.TestCase):
             # 与 mac 版一致：汇总输出固定按复盘目录自动命名，不再有独立的
             # 「输出文件」输入行，因此页面不该再暴露 summary_form。
             self.assertFalse(hasattr(self.page, "summary_form"))
-            self.assertEqual(bool(self.page.preview_button.winfo_manager()), upload)
-            self.assertEqual(bool(self.page.open_button.winfo_manager()), summary)
-            self.assertEqual(bool(self.page.mode_summary.winfo_manager()), summary)
+            self.assertFalse(self.page.preview_button.winfo_manager())
+            self.assertEqual(self.page.run_button.cget("text"), "预览上传文件" if upload else "开始汇总")
+            self.assertTrue(bool(self.page.source_button.folder_button.winfo_manager()))
+            self.assertEqual(bool(self.page.mode_summary.get()), summary)
             if summary:
                 self.assertEqual(
-                    f"汇总表  {Path(self.page.output_file.get()).name}", self.page.mode_summary.cget("text")
+                    f"汇总表  {Path(self.page.output_file.get()).name}", self.page.mode_summary.get()
                 )
             self.assertEqual(Path(self.page.input_dir.get()), self.folder)
 
@@ -200,11 +215,11 @@ class SummaryUploadPageTests(unittest.TestCase):
         with (
             mock.patch.object(self.page, "run_in_thread") as run,
             mock.patch("toolbox.summary_upload_page.node_executable", side_effect=AssertionError("Node required")),
-            mock.patch("toolbox.summary_upload_page.messagebox.askokcancel") as confirm,
+            mock.patch.object(self.page, "confirm_submission", return_value=True) as confirm,
         ):
             self.page.start_selected()
             output = run.call_args.args[0](CancellationToken())
-        confirm.assert_not_called()
+        confirm.assert_called_once()
         self.assertTrue(run.call_args.kwargs.get("cancellable", True))
         self.assertEqual(output, self.folder / "10-10_汇总.xlsx")
         workbook = load_workbook(output, data_only=True)
@@ -228,6 +243,7 @@ class SummaryUploadPageTests(unittest.TestCase):
         )
 
     def test_upload_does_not_load_summary_or_require_output(self) -> None:
+        self.prepare_summary_inputs()
         self.page.output_file.set("invalid-output")
         worker, options = self.start_worker("upload")
         with (
@@ -236,8 +252,9 @@ class SummaryUploadPageTests(unittest.TestCase):
         ):
             self.assertIsNone(worker(CancellationToken()))
         command = runner.return_value.run.call_args.args[0]
-        self.assertEqual(command[-3:], ["--execute", "--source", str(self.folder.resolve())])
-        self.assertTrue(options.get("cancellable", True))
+        self.assertEqual(command[2:5], ["--execute", "--source", str(self.folder.resolve())])
+        self.assertEqual(command[5], "--review-manifest")
+        self.assertFalse(options["cancellable"])
         self.assertTrue(runner.return_value.run.call_args.kwargs["cooperative"])
 
     def test_both_completes_summary_before_uploading_original_directory(self) -> None:
@@ -246,19 +263,23 @@ class SummaryUploadPageTests(unittest.TestCase):
 
         def upload(command, **_kwargs):
             self.assertTrue((self.folder / "10-10_汇总.xlsx").is_file())
-            self.assertEqual(command[-1], str(self.folder.resolve()))
+            self.assertEqual(command[command.index("--source") + 1], str(self.folder.resolve()))
+            self.assertTrue(Path(command[-1]).is_file())
 
         with mock.patch("toolbox.summary_upload_page.ProcessRunner") as runner:
             runner.return_value.run.side_effect = upload
             output = worker(CancellationToken())
         runner.return_value.run.assert_called_once()
         self.assertEqual(output, self.folder / "10-10_汇总.xlsx")
-        self.assertTrue(options.get("cancellable", True))
+        self.assertFalse(options["cancellable"])
         self.assertTrue(runner.return_value.run.call_args.kwargs["cooperative"])
 
     def test_failed_summary_prevents_upload(self) -> None:
+        self.prepare_summary_inputs()
         worker, _ = self.start_worker("both")
-        with mock.patch("toolbox.summary_upload_page.ProcessRunner") as runner:
+        with (mock.patch("toolbox.summary_upload_page.ProcessRunner") as runner,
+              mock.patch("toolbox.summary_upload_page.load_module") as summary):
+            summary.return_value.run_summary.side_effect = ValueError("没有找到可汇总")
             with self.assertRaisesRegex(ValueError, "没有找到可汇总"):
                 worker(CancellationToken())
         runner.assert_not_called()
@@ -274,24 +295,42 @@ class SummaryUploadPageTests(unittest.TestCase):
         self.assertTrue((self.folder / "10-10_汇总.xlsx").is_file())
 
     def test_declining_upload_starts_neither_operation(self) -> None:
+        self.prepare_summary_inputs()
         self.page.mode.set("both")
+        self.page.run_button.invoke()
+        self.assertEqual(self.page.run_button.cget("text"), "开始汇总并上传")
+        self.assertTrue(self.page.preview_button.winfo_manager())
         with (
-            mock.patch("toolbox.summary_upload_page.messagebox.askokcancel", return_value=False),
+            mock.patch.object(self.page, "confirm_submission", return_value=False) as confirm,
             mock.patch.object(self.page, "run_in_thread") as run,
         ):
             self.page.start_selected()
         run.assert_not_called()
+        confirm.assert_called_once()
 
-    def test_preview_uses_plan_without_starting_summary(self) -> None:
+    def test_preview_lists_flat_files_without_moving_or_opening_uploader(self) -> None:
+        self.prepare_summary_inputs()
+        station = self.folder / "汕头"
+        for path in station.iterdir():
+            path.rename(self.folder / path.name)
+        station.rmdir()
+        self.page.mode.set("both")
+        before = sorted(self.folder.iterdir())
         with (
             mock.patch.object(self.page, "run_in_thread") as run,
-            mock.patch("toolbox.summary_upload_page.node_executable", return_value="node"),
             mock.patch("toolbox.summary_upload_page.ProcessRunner") as runner,
         ):
             self.page.preview_upload()
-            run.call_args.args[0](CancellationToken())
-        self.assertEqual(runner.return_value.run.call_args.args[0][-3:], ["--plan", "--source", str(self.folder.resolve())])
-        self.assertEqual(runner.return_value.run.call_args.kwargs["cwd"], self.page.paths.private_uploader_dir)
+        run.assert_not_called()
+        runner.assert_not_called()
+        self.assertEqual(before, sorted(self.folder.iterdir()))
+        table = self.page.review_panel.table
+        self.assertEqual(len(table.get_children()), 2)
+        self.assertTrue(table.set(table.get_children()[0], "c1").startswith("汕头"))
+        self.page.mode.set("upload")
+        self.assertIsNone(self.page._review)
+        self.assertFalse(table.get_children())
+        self.assertEqual("参数已变更，请重新预览", self.page.review_panel.summary.cget("text"))
 
     def test_flat_workbooks_are_classified_before_summary_and_upload(self) -> None:
         self.prepare_summary_inputs()
@@ -304,7 +343,8 @@ class SummaryUploadPageTests(unittest.TestCase):
             output = worker(CancellationToken())
         self.assertTrue(output.is_file())
         prepared = self.folder
-        self.assertEqual(runner.return_value.run.call_args.args[0][-1], str(prepared.resolve()))
+        command = runner.return_value.run.call_args.args[0]
+        self.assertEqual(command[command.index("--source") + 1], str(prepared.resolve()))
         self.assertEqual(len(list(prepared.glob("汕头/*.xlsx"))), 2)
         self.assertEqual(len(list(self.folder.glob("*交易结果查询*.xlsx"))), 0)
         self.assertFalse((self.folder / "已归类").exists())
@@ -319,12 +359,23 @@ class SummaryUploadPageTests(unittest.TestCase):
         workbook = Workbook()
         workbook.save(self.folder / "日前交易结果查询(2026-10-10).xlsx")
         workbook.close()
-        worker, _ = self.start_worker("both")
-        with mock.patch("toolbox.summary_upload_page.ProcessRunner") as runner:
-            with self.assertRaisesRegex(ValueError, "自动归类已停止"):
-                worker(CancellationToken())
+        self.page.mode.set("both")
+        with (mock.patch.object(self.page, "run_in_thread") as runner,
+              mock.patch("toolbox.summary_upload_page.messagebox.showerror") as showerror):
+            self.page.preview_upload()
         runner.assert_not_called()
+        self.assertIn("自动归类已停止", showerror.call_args.args[1])
         self.assertFalse((self.folder / "10-10_汇总.xlsx").exists())
+
+    def test_changed_files_after_confirmation_stop_before_classification(self) -> None:
+        self.prepare_summary_inputs()
+        worker, _ = self.start_worker("both")
+        path = next((self.folder / "汕头").glob("*.xlsx"))
+        path.unlink()
+        with mock.patch("toolbox.summary_upload_page.apply_review_plan") as apply:
+            with self.assertRaisesRegex(ValueError, "汇总目标已变化"):
+                worker(CancellationToken())
+        apply.assert_not_called()
 
     def test_missing_stations_appear_in_completion_message(self) -> None:
         self.prepare_summary_inputs()
@@ -345,7 +396,10 @@ class SummaryUploadPageTests(unittest.TestCase):
             mock.patch.object(self.page, "run_in_thread") as run,
         ):
             self.page.start_selected()
-        error.assert_called_once()
+        error.assert_not_called()
+        row = self.page.source_button.form_row
+        self.assertIn("请选择文件夹", row.message.cget("text"))
+        self.assertTrue(row.fields[0].instate(("invalid",)))
         confirm.assert_not_called()
         run.assert_not_called()
 

@@ -415,7 +415,7 @@ class LogConsoleTests(unittest.TestCase):
 
         module = load_module("wps_remote_log_test", Path(__file__).resolve().parents[2] / "wps自动/wps_excel_to_kdocs_gui.py")
         trace = "Traceback (most recent call last):\nTimeoutError: original remote timeout\n"
-        def fail(_action, _config, _indexes, log, *, token):
+        def fail(_action, _config, _indexes, log, *, operation, token):
             self.assertFalse(token.cancelled)
             log(trace)
             raise RemoteTaskError("命令退出码 1\n" + trace, trace)
@@ -426,7 +426,13 @@ class LogConsoleTests(unittest.TestCase):
             frame.task_registry = registry
             frame.configs = [module.DocumentConfig("测试写入", "", "", [])]
             try:
-                with patch.object(frame, "selected_config_indexes", return_value=[0]), patch.object(frame, "current_runtime_config", return_value={}), patch.object(frame, "save_current_config"), patch.object(frame, "_start_tracked_thread", side_effect=lambda worker, **_kw: worker()), patch.object(module.messagebox, "askyesno", return_value=True):
+                with (
+                    patch.object(frame, "selected_config_indexes", return_value=[0]),
+                    patch.object(frame, "current_runtime_config", return_value={}),
+                    patch.object(frame, "save_current_config"),
+                    patch.object(frame, "_start_tracked_thread", side_effect=lambda worker, **_kw: worker()),
+                    patch("电力工具箱.toolbox.page_support.confirm_submission", return_value=True),
+                ):
                     frame.write()
                 frame.drain_logs()
                 contents = frame.log_console.contents()
@@ -453,7 +459,7 @@ class LogConsoleTests(unittest.TestCase):
                                                "来源", "A1", "目标", "A1", "A1", 1, 1, [[9]])
         for result, expected in (
             ({"saved": False, "results": []}, "WPS 未确认保存成功"),
-            ({"saved": True, "results": [{"index": 1, "value": 9}]}, "写入完成"),
+            ({"saved": True, "results": [{"index": 1, "value": 9, "expected": [[9]]}]}, "写入完成"),
         ):
             with (
                 self.subTest(result=result),
@@ -528,21 +534,26 @@ class LogConsoleTests(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
         registry = Mock(remote_business=True)
 
-        def write(_action, _config, _indexes, _log, *, token):
+        def preview(action, _config, _indexes, _log, *, operation, token):
+            self.assertEqual("preview", action)
             started.set()
             if not release.wait(3):
                 raise TimeoutError("test worker was not released")
             token.raise_if_cancelled()
-            raise AssertionError("write should not continue after cancellation")
+            raise AssertionError("preview should not continue after cancellation")
 
-        registry.wps_action.side_effect = write
+        registry.wps_action.side_effect = preview
         with patch.object(module.WpsWriterFrame, "load_initial_config"), patch.object(module, "LOG_DIR", Path(self.temp.name)):
             frame = module.WpsWriterFrame(self.root)
             frame.task_registry = registry
             frame.configs = [module.DocumentConfig("测试写入", "", "", [])]
             try:
-                with patch.object(frame, "selected_config_indexes", return_value=[0]), patch.object(frame, "current_runtime_config", return_value={}), patch.object(frame, "save_current_config"), patch.object(module.messagebox, "askyesno", return_value=True):
-                    frame.write()
+                with (
+                    patch.object(frame, "selected_config_indexes", return_value=[0]),
+                    patch.object(frame, "current_runtime_config", return_value={}),
+                    patch.object(frame, "save_current_config"),
+                ):
+                    frame.preview()
                 self.assertTrue(started.wait(3))
                 self.assertEqual(str(frame.cancel_button.cget("state")), "normal")
                 frame.cancel_button.invoke()
@@ -573,7 +584,8 @@ class LogConsoleTests(unittest.TestCase):
             self.assertIn("超时", page.log_console.summary.get())
             self.assertIn("命令退出码 1", page.log_console.contents())
             self.assertIn("TimeoutError", page.log_console.contents())
-            popup.assert_called_once()
+            popup.assert_not_called()
+            self.assertIn("超时", page.result_message.cget("text"))
         page.destroy()
 
     def test_failure_details_are_saved_without_becoming_the_preview(self):
@@ -620,7 +632,7 @@ class LogConsoleTests(unittest.TestCase):
                         self.assertFalse(page.busy)
                         self.assertIn(expected, page.log_console.summary.get())
                         self.assertIn("命令退出码 1", page.log_console.contents())
-                        popup.assert_called_once()
-                        self.assertIn(expected, popup.call_args.args[1])
+                        popup.assert_not_called()
+                        self.assertIn(expected, page.result_message.cget("text"))
                 finally:
                     page.destroy()

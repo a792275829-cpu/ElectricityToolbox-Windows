@@ -311,7 +311,7 @@ class DateRangeInput(ttk.Frame):
     选择分两步：先点任意一张月历里的日期定开始日期，再点任意一张月历里的日期定
     结束日期，选完结束日期弹层自动收起。两张月历都可以点，所以起止落在同一个月
     时也能在同一个面板里连点两下选完；相邻月份补位的浅色日期同样可点，跨月边界
-    不用先翻页。从结束日期框打开弹层时直接进入第二步，点一下即收起。
+    不用先翻页。从结束日期框打开弹层时只改结束日期；早于开始日期时提示并保留原区间。
 
     默认翻月联动，翻任意一张月历时两张一起推进、始终相邻；取消联动后各自翻页，
     适合跨较远月份反复核对起止日期。
@@ -339,6 +339,8 @@ class DateRangeInput(ttk.Frame):
         self.link_var = tk.BooleanVar(master=self, value=self.link_months)
         # "start"：下一次点日期是在定开始日期；"end"：在定结束日期。
         self.stage = "start"
+        self._end_only = False
+        self._range_error = ""
         self.left_month = date.today().replace(day=1)
         self.right_month = shift_month(self.left_month, 1)
         self.start_entry = ttk.Entry(self, textvariable=start_variable, width=width)
@@ -409,12 +411,16 @@ class DateRangeInput(ttk.Frame):
             return
         if self.popup is not None and self.popup.winfo_exists():
             # 弹层已经打开时点另一个日期框：只切换这一步改开始还是结束，不重建弹层。
-            if source in ("start", "end") and source != self.stage:
+            if source in ("start", "end"):
+                self._end_only = source == "end"
+                self._range_error = ""
                 self.stage = source
                 self._render()
             return
         start, end = self.selected_dates()
         self.stage = source if source in ("start", "end") else self._initial_stage(start)
+        self._end_only = source == "end"
+        self._range_error = ""
         self._calendar_day = (start if self.stage == "start" else end) or start or end or date.today()
         left = (start or end or date.today()).replace(day=1)
         right = shift_month(left, 1)
@@ -541,6 +547,8 @@ class DateRangeInput(ttk.Frame):
             return
         if self.stage == "start":
             text = "第 1 步 · 选择开始日期（左右月历都可点）"
+        elif self._end_only:
+            text = "只修改结束日期" if start is None else f"只修改结束日期，开始 {start.isoformat()}"
         elif start is None:
             text = "第 2 步 · 选择结束日期"
         else:
@@ -549,6 +557,10 @@ class DateRangeInput(ttk.Frame):
 
     def _update_hint(self, start: date | None, end: date | None) -> None:
         if self.hint_label is None:
+            return
+        if self._range_error:
+            self.hint_label.configure(text=self._range_error)
+            self.hint_label.pack(fill="x", pady=(8, 0), before=self.footer_separator)
             return
         if start is None and end is None:
             self.hint_label.pack_forget()
@@ -587,6 +599,16 @@ class DateRangeInput(ttk.Frame):
     def pick(self, day: date) -> None:
         """点月历里的任意一天：第一步定开始日期，第二步定结束日期并收起弹层。"""
         start, end = self.selected_dates()
+        if self._end_only:
+            if start is not None and day < start:
+                self._range_error = "结束日期不能早于开始日期，原日期未更改。"
+                self._render()
+                self._focus_day(day)
+                return
+            self.end_variable.set(day.isoformat())
+            self.close_calendar()
+            self.end_entry.focus_set()
+            return
         if self.stage == "start":
             start = day
             if end is None or end < start:
@@ -612,6 +634,9 @@ class DateRangeInput(ttk.Frame):
 
     def select_today(self) -> None:
         today = date.today()
+        if self._end_only:
+            self.pick(today)
+            return
         self._set_values(today, today)
         self._ensure_visible(today)
         self.close_calendar()

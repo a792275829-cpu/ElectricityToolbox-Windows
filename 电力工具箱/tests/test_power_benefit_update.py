@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import tkinter as tk
 import unittest
@@ -173,6 +174,29 @@ class PowerBenefitTests(unittest.TestCase):
         self.assertIn(b'<c r="L4" s="42"><v>300</v></c>', result)
         self.assertIn(b'<c r="M4" s="43"><v>12</v></c>', result)
         self.assertIn(b'<c r="O4" s="39"><f>M4-K4</f><v>0</v></c>', result)
+
+    def test_omitted_target_uses_workbook_default_style_and_format(self):
+        m = self.module
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.make_template(folder)
+            book = openpyxl.load_workbook(path)
+            book._cell_styles[0].numFmtId = 2
+            book["10月"]["L4"]._style = None
+            book.save(path)
+            book.close()
+            day = date(2026, 10, 1)
+            for mode in ("stream", "full"):
+                with self.subTest(mode=mode), patch.dict(os.environ, TOOLBOX_BENEFIT_INSPECT_BACKEND=mode,
+                                                       TOOLBOX_BENEFIT_VERIFY_BACKEND=mode):
+                    plan = m.inspect_workbook(path, start_date=day, end_date=day)
+                    item = m.prepare_workbook(plan, {day: {"L": (1.25,) * 24}})
+                    book = openpyxl.load_workbook(item.temporary)
+                    try:
+                        cell = book["10月"]["L4"]
+                        self.assertEqual((1.25, "0.00", 0), (cell.value, cell.number_format, cell.style_id))
+                    finally:
+                        book.close()
+                        item.temporary.unlink()
 
     def test_two_workbooks_rollback_on_second_verification_failure(self):
         m=self.module

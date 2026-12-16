@@ -41,7 +41,7 @@
 
 ## 文档与版本卫生（CI 强约束）
 
-- `CHANGELOG.md` 是逐版本用户可见更新的唯一来源（先记 `[Unreleased]`，内部整理不凑条目，工作树滚动保留最近 5 版、CI 限 ≤ 8 版，更早历史见 Git / Releases）；发版、打包与验收细则严格按 [docs/maintenance.md](docs/maintenance.md) 执行。
+- `CHANGELOG.md` 是逐版本用户可见更新的唯一来源（先记 `[Unreleased]`，内部整理不凑条目，CI 限最近 5 个已发布版本，更早历史见 Git / Releases）；发版、打包与验收细则严格按 [docs/maintenance.md](docs/maintenance.md) 执行。
 - 文档分工与防漂移：`docs/windows-user-guide.md` 仅作终端用户轻量速查（CI 限 ≤ 16 KB，不逐按钮复述 UI）；复杂业务字段口径/CLI 就近放各自业务目录 `README.md`（简单工具不建）；跨模块“不能这样改”的负向约束写进 `docs/architecture.md`，模块级踩坑绑定到回归测试 docstring 与对应业务 `README.md`（不另建 `decisions.md`）。
-- 现行工程文档集中在 `docs/`（受白名单校验），禁止在根目录、`desktop/`、`packaging/`、`native/` 新增未登记文档，禁止创建 `docs/releases/`、`docs/reviews/` 等历史过程归档目录；新增/改动工具页须同步 `docs/project-structure.md` 映射表（CI 自动校验 `catalog.py` 一致性）。
+- 新增 Markdown 必须在 [文档索引](docs/README.md) 直接链接。现行工程文档集中在 `docs/`（受白名单校验），禁止在根目录、`desktop/`、`packaging/`、`native/` 新增未登记文档，禁止创建 `docs/releases/`、`docs/reviews/` 等历史过程归档目录；新增/改动工具页须同步 `docs/project-structure.md` 映射表（CI 自动校验 `catalog.py` 一致性）。
 - 纯文档改动或标题变更后，必须运行 `check_doc_links.py` 与 `run_tests.py --module test_maintenance_docs`。

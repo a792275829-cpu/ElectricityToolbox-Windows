@@ -28,6 +28,7 @@ BASE_URL = "https://xhxt.chng.com.cn"
 APP_URL = f"{BASE_URL}/gdfire/PrivateDataManageCE/SpotBasicInfoSubmit"
 API_URL = f"{BASE_URL}/gdfire/api/data/personal/newEnergy/basic/query/v1"
 from toolbox_task_output import record_task_output
+from toolbox_dates import WIND_FORECAST_DAYS
 from toolbox_storage import data_path, wind_forecast_output_dir
 
 PROFILE_DIR = data_path(SCRIPT_DIR / ".browser-profile")
@@ -42,7 +43,7 @@ DEFAULT_ORG_NAME = "华能广东汕头海上风电有限责任公司"
 DEFAULT_UNIT_ID = "e4d5a0e78ecbe1f5018eeb93cff4392c"
 DEFAULT_UNIT_NAME = "广澳海风场"
 EXPECTED_POINT_COUNT = 96
-EXPECTED_DAY_COUNT = 7
+EXPECTED_DAY_COUNT = WIND_FORECAST_DAYS
 
 
 class ForecastDataUnavailable(RuntimeError):
@@ -176,12 +177,20 @@ def select_seven_rows(raw_rows: Any) -> list[ForecastRow]:
     rows = [by_date[key] for key in sorted(by_date)[:EXPECTED_DAY_COUNT]]
     if len(rows) != EXPECTED_DAY_COUNT:
         detail = f"；数据不完整的原因：{errors[0]}" if errors else ""
+        available = "、".join(row.forecast_date for row in rows)
+        if available:
+            detail = f"；已有完整日期：{available}{detail}"
         raise ForecastDataUnavailable(f"接口中只有 {len(rows)} 个完整预测日期，生成截图需要连续7天完整数据{detail}")
 
     dates = [datetime.strptime(row.forecast_date, "%Y-%m-%d").date() for row in rows]
     for previous, current in zip(dates, dates[1:]):
         if current != previous + timedelta(days=1):
-            raise ForecastDataUnavailable(f"预测日期不连续：{previous.isoformat()} 后为 {current.isoformat()}，生成截图需要连续7天完整数据。")
+            first_missing, last_missing = previous + timedelta(days=1), current - timedelta(days=1)
+            missing = first_missing.isoformat() if first_missing == last_missing else f"{first_missing} 至 {last_missing}"
+            raise ForecastDataUnavailable(
+                f"预测日期不连续：{previous.isoformat()} 后为 {current.isoformat()}，缺少 {missing}。"
+                "生成截图需要连续7天完整数据。"
+            )
     return rows
 
 

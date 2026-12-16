@@ -72,7 +72,7 @@ class DailyDataStartupTests(unittest.TestCase):
                 self.assertEqual(workbook["汇总"]["B2"].value, "2026-11-12")
                 self.assertEqual(workbook["汇总"]["B3"].value, "2026-11-11")
                 self.assertEqual(workbook["汇总"]["B6"].value,
-                                 "123万千瓦 / 未抓取（早报采用报告日快报(日前)A41原文）")
+                                 "123万千瓦 / 未抓取（早报采用报告日快报(日前)中的日前简析原文）")
                 self.assertEqual(workbook["汇总"]["B6"].number_format, "General")
                 raw = json.loads(workbook["原始JSON"]["A1"].value)
                 self.assertIsNone(raw["operationPublicData"]["startupCount"]["selected"]["maxStartupCount"])

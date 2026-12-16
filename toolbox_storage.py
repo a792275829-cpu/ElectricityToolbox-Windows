@@ -68,6 +68,24 @@ def online_energy_output_dir(output_dir: str | Path | None = None) -> Path:
     return Path.home() / "Downloads" / "上网电量"
 
 
+def online_energy_filename(run_date: str) -> str:
+    return f"上网电量汇总_{run_date}.xlsx"
+
+
+def prediction_filename(forecast_days: int) -> str:
+    return "D+1日前电价.xlsx" if forecast_days == 1 else f"D+1至D+{forecast_days}日前电价.xlsx"
+
+
+def report_filename(date_text: str) -> str:
+    day = datetime.strptime(date_text, "%Y-%m-%d")
+    return f"每日生产经营情况汇报（{day.month}月{day.day}日）.docx"
+
+
+def market_report_stem(date_text: str, *, print_edition: bool = False) -> str:
+    edition = "_打印版" if print_edition else ""
+    return f"{date_text}_南方分公司电力市场日报{edition}"
+
+
 def wind_forecast_output_dir(
     output_dir: str | Path | None = None, *, script_dir: Path | None = None,
 ) -> Path:

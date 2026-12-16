@@ -58,7 +58,10 @@ class UpdateUiTests(unittest.TestCase):
 
     def test_background_result_only_shows_badge_manual_check_opens_notes(self):
         self.controller.checked(self.release, None)
-        self.assertEqual(self.app.update_button.winfo_manager(), "pack")
+        self.assertIn(self.app.update_button.winfo_manager(), ("grid", ""))
+        if not self.app.update_button.winfo_manager():
+            menu = self.app.toolbar.menu
+            self.assertIn("有可用更新", [menu.entrycget(index, "label") for index in range(menu.index("end") + 1)])
         self.assertIsNone(self.controller.window)
         self.updater.check.return_value = self.release
         self.controller.check(manual=True)

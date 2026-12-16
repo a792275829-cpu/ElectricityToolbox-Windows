@@ -15,6 +15,7 @@ from toolbox_credentials import write_private_json
 from toolbox_platform import directory_lock
 from toolbox_redaction import redact
 from toolbox_task_output import TaskOutput
+from ..page_contracts import is_external_submission
 
 from .events import EventBuffer
 from .models import CancellationToken, TaskCancelled, TaskEvent, TaskEventKind, TaskSnapshot, TaskState
@@ -56,6 +57,22 @@ def result_paths(result):
     else:
         values = ()
     return tuple(dict.fromkeys(str(value) for value in values if isinstance(value, (str, Path))))
+
+
+def result_warnings(result):
+    if isinstance(result, TaskOutput):
+        return result.warnings
+    if isinstance(result, Mapping):
+        return tuple(value for value in (result.get("warnings") or ()) if isinstance(value, str))
+    return ()
+
+
+def needs_verification(replay, error):
+    if not replay or not is_external_submission(replay["tool_id"], replay["action"], replay["values"]):
+        return False
+    detail = getattr(error, "error_detail", {})
+    return not (detail.get("stage") in {"login", "validation"} or getattr(error, "login_kind", None)
+                or detail.get("code") in {"input", "dependency"} or isinstance(error, (ValueError, FileNotFoundError)))
 
 
 def _history_records(path):
@@ -136,6 +153,8 @@ class TaskEngine:
                         source_page=record.get("source_page"), outputs=tuple(record.get("outputs", ())),
                         log_path=record.get("log_path"), replay=record.get("replay"),
                         finished_at=datetime.fromisoformat(record["finished_at"]),
+                        pending_verification=bool(record.get("pending_verification")),
+                        warnings=tuple(record.get("warnings") or ()),
                     )
                 except (KeyError, ValueError, TypeError):
                     continue
@@ -167,6 +186,10 @@ class TaskEngine:
                       message=redact(snapshot.message)[:4000], source_page=snapshot.source_page,
                       outputs=list(snapshot.outputs), log_path=snapshot.log_path, replay=snapshot.replay,
                       finished_at=snapshot.finished_at.isoformat())
+        if snapshot.pending_verification:
+            record["pending_verification"] = True
+        if snapshot.warnings:
+            record["warnings"] = [redact(value) for value in snapshot.warnings]
         path = self._history_path
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -204,6 +227,9 @@ class TaskEngine:
     def start_callable(self, name: str, worker: Worker, *, on_done: DoneCallback | None = None, cancellable: bool = True, source_page: str | None = None, log_path: Path | None = None, replay: dict | None = None, _task_id: str | None = None) -> str:
         task_id = _task_id or uuid4().hex
         token = CancellationToken()
+        external_submission = bool(replay and is_external_submission(
+            replay.get("tool_id"), replay.get("action"), replay.get("values") or {},
+        ))
         created = TaskSnapshot(task_id=task_id, name=name, cancellable=cancellable, source_page=source_page,
                                log_path=str(log_path) if log_path is not None else None, replay=replay)
 
@@ -218,12 +244,15 @@ class TaskEngine:
                 if current.state is TaskState.CANCELLING:
                     if state is TaskState.RUNNING:
                         return current
-                    if state is TaskState.SUCCEEDED:
+                    if state is TaskState.SUCCEEDED and not external_submission:
                         state = TaskState.CANCELLED
                         changes = {"message": "任务已取消", "error": TaskCancelled("任务已取消")}
                 if state not in ACTIVE_STATES:
                     changes["finished_at"] = datetime.now()
                     changes["outputs"] = result_paths(changes.get("result"))
+                    changes["warnings"] = result_warnings(changes.get("result"))
+                elif state is TaskState.RUNNING:
+                    changes["started_at"] = datetime.now()
                 updated = current.transition(state, **changes)
                 self._snapshots[task_id] = updated
                 if updated.finished_at is not None:
@@ -238,20 +267,26 @@ class TaskEngine:
             return updated
 
         def target() -> None:
+            started = False
             try:
                 token.raise_if_cancelled()
                 transition(TaskState.RUNNING)
                 token.raise_if_cancelled()
+                started = True
                 result = worker(token, emit)
-                token.raise_if_cancelled()
+                if not external_submission:
+                    token.raise_if_cancelled()
             except TaskCancelled as exc:
-                final = transition(TaskState.CANCELLED, message=str(exc), error=exc)
+                final = transition(TaskState.CANCELLED, message=str(exc), error=exc,
+                                   pending_verification=started and external_submission)
             except BaseException as exc:
                 emit(TaskEvent(task_id, TaskEventKind.ERROR, message=str(exc), payload=exc))
-                final = transition(TaskState.FAILED, message=str(exc), error=exc)
+                final = transition(TaskState.FAILED, message=str(exc), error=exc,
+                                   pending_verification=needs_verification(replay, exc))
             else:
-                emit(TaskEvent(task_id, TaskEventKind.RESULT, payload=result))
                 final = transition(TaskState.SUCCEEDED, result=result)
+                if final.state is TaskState.SUCCEEDED:
+                    emit(TaskEvent(task_id, TaskEventKind.RESULT, payload=result))
             finally:
                 with self._lock:
                     self._threads.pop(task_id, None)

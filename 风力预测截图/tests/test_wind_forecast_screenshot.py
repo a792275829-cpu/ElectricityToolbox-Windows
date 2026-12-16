@@ -141,7 +141,7 @@ class WindForecastScreenshotTests(unittest.TestCase):
     def test_nonconsecutive_forecast_explains_the_gap(self) -> None:
         start = date(2026, 8, 21)
         raw = [api_row(start + timedelta(days=index)) for index in (0, 1, 2, 4, 5, 6, 7)]
-        with self.assertRaisesRegex(MODULE.ForecastDataUnavailable, "2026-08-23 后为 2026-08-25"):
+        with self.assertRaisesRegex(MODULE.ForecastDataUnavailable, "2026-08-23 后为 2026-08-25，缺少 2026-08-24"):
             MODULE.select_seven_rows(raw)
 
     def test_selects_first_seven_dates_and_builds_24_hour_values(self) -> None:

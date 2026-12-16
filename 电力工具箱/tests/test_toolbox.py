@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk
 import unittest
 import runpy
 import os
@@ -1061,7 +1062,7 @@ class PageAdapterTests(unittest.TestCase):
                         page.destroy()
                         restored = page_type(self.root, paths, self.registry)
                         self.assertEqual(restored.files, files)
-                        restored.listbox.selection_set(0)
+                        restored.file_card.table.selection_set("0")
                         restored.remove_selected()
                         restored.destroy()
                         remaining = page_type(self.root, paths, self.registry)
@@ -1238,7 +1239,7 @@ class PageAdapterTests(unittest.TestCase):
         module.LOG_SINK = original_sink
 
         with (
-            mock.patch("toolbox.pages.messagebox.askokcancel", return_value=True),
+            mock.patch.object(page, "confirm_submission", return_value=True),
             mock.patch("toolbox.pages.load_module", return_value=module),
             mock.patch("toolbox.pages.run_group_upload_with_staging") as staged_upload,
             mock.patch.object(page, "run_in_thread") as run_in_thread,
@@ -1249,6 +1250,7 @@ class PageAdapterTests(unittest.TestCase):
             worker()
 
         run_process.assert_not_called()
+        self.assertFalse(run_in_thread.call_args.kwargs["cancellable"])
         staged_upload.assert_called_once_with(
             module,
             selected,
@@ -1289,20 +1291,18 @@ class PageAdapterTests(unittest.TestCase):
             self.assertEqual(copied_output.read_bytes(), b"updated-province")
             self.assertTrue(any("复制回原目录" in line for line in logs))
 
-    def test_market_mapping_panel_is_complete_and_scrollable(self) -> None:
+    def test_market_mapping_panel_is_collapsed_copyable_and_has_no_inner_scrollbar(self) -> None:
         from toolbox.pages import MarketTableUpdatePage
 
         page = MarketTableUpdatePage(self.root, self.paths, self.registry)
-        text = page.mapping_text.get("1.0", "end")
-
-        self.assertEqual(page.mapping_text.cget("state"), "disabled")
-        self.assertEqual(page.mapping_text.cget("wrap"), "word")
-        self.assertTrue(page.mapping_text.cget("yscrollcommand"))
-        self.assertTrue(page.mapping_scrollbar.cget("command"))
-        for index, description in enumerate(
-            page.MAPPING_DESCRIPTIONS, start=1
-        ):
-            self.assertIn(f"{index}. {description}", text)
+        mapping = page.mapping_copy.master
+        self.assertEqual(mapping.winfo_manager(), "")
+        self.assertFalse(any(isinstance(child, (tk.Text, ttk.Scrollbar)) for child in mapping.winfo_children()))
+        expected = tuple(f"{index}. {description}" for index, description in enumerate(page.MAPPING_DESCRIPTIONS, 1))
+        self.assertEqual(tuple(label.cget("text") for label in page.mapping_labels), expected)
+        with mock.patch.object(page, "clipboard_clear"), mock.patch.object(page, "clipboard_append") as copy:
+            page.mapping_copy.invoke()
+        copy.assert_called_once_with("\n".join(expected))
 
     def test_wps_writer_page_embeds_writer_frame(self) -> None:
         from toolbox.pages import WpsWriterPage

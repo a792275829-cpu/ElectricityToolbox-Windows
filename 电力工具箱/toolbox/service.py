@@ -61,7 +61,7 @@ class ToolboxService:
         return [dict(id=s.task_id, tool_id=self._tasks.get(s.task_id) or (s.replay or {}).get("tool_id", ""), name=s.name,
                      state=s.state.value, cancellable=s.cancellable, message=redact(s.message),
                      result=s.result, outputs=s.outputs, log_path=s.log_path,
-                     can_retry=bool(s.replay and s.state in {TaskState.FAILED, TaskState.CANCELLED}),
+                     can_retry=self._retry_available(s),
                      error=redact(str(s.error)) if s.error else None,
                      error_detail=error_detail(s.error, tool_id=self._tasks.get(s.task_id, ""), stage="worker") if s.error else None)
                 for s in self.registry.snapshots()]
@@ -162,6 +162,15 @@ class ToolboxService:
             self._requests = {key: value for key, value in self._requests.items() if value[1] in retained}
             return task_id
 
+    @staticmethod
+    def _retry_available(snapshot) -> bool:
+        from .page_contracts import is_external_submission
+
+        replay = snapshot.replay or {}
+        return (bool(replay) and snapshot.state in {TaskState.FAILED, TaskState.CANCELLED}
+                and not snapshot.pending_verification
+                and not is_external_submission(replay.get("tool_id"), replay.get("action"), replay.get("values") or {}))
+
     def retry_request(self, task_id, *, confirmed=False):
         try:
             snapshot = self.registry.snapshot(task_id)
@@ -169,6 +178,8 @@ class ToolboxService:
             raise ValueError("找不到该任务的运行记录。") from None
         if snapshot.state not in {TaskState.FAILED, TaskState.CANCELLED} or not snapshot.replay:
             raise ValueError("该任务没有可重试的运行参数。")
+        if not self._retry_available(snapshot):
+            raise ValueError("请先核对目标系统中的记录，再从所属工具重新核对并提交。")
         return dict(snapshot.replay, request_id=uuid4().hex, confirmed=confirmed)
 
     def retry(self, task_id, *, confirmed=False):
@@ -181,7 +192,9 @@ class ToolboxService:
 
     @staticmethod
     def cancellable(tool_id, action, p):
-        return True
+        from .page_contracts import is_external_submission
+
+        return not is_external_submission(tool_id, action, p)
 
     @staticmethod
     def confirmation(tool_id, action, p):
@@ -191,7 +204,7 @@ class ToolboxService:
             return f"确认将 {len(p.get('files') or [])} 个文件上传到「{p.get('unit', '')}」？"
         if tool_id == "group-upload" and action == "run":
             return "确认上传当前选择的数据文件？"
-        if tool_id == "summary-upload":
+        if tool_id == "summary-upload" and action == "run":
             return "混放的日前、实时文件会先移入六个单元文件夹。确认继续归类" + ("并上传？" if action == "run" and p["mode"] != "summary" else "？")
         if tool_id == "daily-pdf-parser" and p["mode"] != "upload" and Path(p["output_path"]).exists():
             return "输出 Excel 已存在，确认覆盖？"

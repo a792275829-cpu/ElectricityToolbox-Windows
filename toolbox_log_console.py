@@ -135,6 +135,7 @@ class LogConsole(ttk.Frame):
         self._expanded_source = self._log
         self._expanded_start = 0
         self._expanded_follow = True
+        self.inline_text = None
         self.columnconfigure(0, weight=1)
         self.header = ttk.Frame(self)
         self.header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
@@ -153,7 +154,7 @@ class LogConsole(ttk.Frame):
         self.copy_button.grid(row=0, column=2, padx=(0, 6))
         if compact:
             self.copy_button.grid_remove()
-        self.expand_button = ttk.Button(self.header, text="查看日志", command=self.expand)
+        self.expand_button = ttk.Button(self.header, text="完整日志", command=self.expand)
         self.expand_button.grid(row=0, column=3)
 
         self.summary = tk.StringVar(self, "")
@@ -173,6 +174,36 @@ class LogConsole(ttk.Frame):
         self.bind("<Configure>", self._resize_labels)
         self._handle = None
         self.bind("<Destroy>", self._on_destroy)
+
+    def add_inline_view(self):
+        self.inline_text = ttk.Label(self, justify="left", font="TkTextFont", style="Card.TLabel", wraplength=1)
+        self.inline_text.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        self.bind("<Configure>", self._fit_inline_view, add="+")
+
+    def _fit_inline_view(self, event=None):
+        width = event.width if event is not None else self.winfo_width()
+        if width <= 1:
+            width = self.master.winfo_width()
+        inset = round(16 * window_scale(self))
+        wrap = max(1, width - inset)
+        if str(self.inline_text.cget("wraplength")) != str(wrap):
+            self.inline_text.configure(wraplength=wrap)
+
+    def refresh_inline_view(self, *, first_issue=False):
+        if self.inline_text is None:
+            return
+        end = self._log.length
+        start = max(0, end - 3000)
+        if first_issue:
+            matches = [self._log.find(term, ignore_case=True)
+                       for term in ("traceback (", "error:", "失败", "原因：", "警告", "warning")]
+            first = min((offset for offset in matches if offset >= 0), default=start)
+            start, end = max(0, first - 120), min(end, first + 1600)
+        lines = self._log.slice(start, end).splitlines()
+        if not first_issue:
+            lines = lines[-12:]
+        self._fit_inline_view()
+        self.inline_text.configure(text="\n".join(lines))
 
     def _close_log_handle(self):
         handle = getattr(self, "_handle", None)
@@ -229,6 +260,8 @@ class LogConsole(ttk.Frame):
                     render=False)
         if render:
             self.notice.set(self.storage_error)
+            if self.inline_text is not None and self.inline_text.winfo_ismapped():
+                self.refresh_inline_view()
         if self._expanded_text is not None and self._expanded_text.winfo_exists() and getattr(self, "_view_current", True):
             self._expanded_source = self._log
             if render:
@@ -253,9 +286,12 @@ class LogConsole(ttk.Frame):
                     self.notice.set(self.storage_error)
         if not render:
             return
+        inline = self.inline_text
+        if inline is not None and inline.winfo_ismapped() and not self.failure:
+            self.refresh_inline_view()
         # A queue batch can contain many lines. Keep blank separators from
         # replacing the latest message, and bound the cost of word wrapping.
-        if preview:
+        if preview and inline is None:
             latest = next((line for line in reversed(content.splitlines()) if line.strip()), "")
             if latest:
                 is_error = any(x in latest.lower() for x in ("error", "失败", "超时", "traceback", "不一致"))

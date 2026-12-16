@@ -86,20 +86,22 @@ class RestartButtonTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.app.destroy()
 
-    def test_restart_button_sits_left_of_the_right_aligned_version(self) -> None:
-        self.assertEqual(self.app.restart_button.cget("text"), "重启")
-        self.assertEqual(self.app.restart_button.winfo_manager(), "grid")
-        self.assertEqual(int(self.app.restart_button.grid_info()["column"]), 3)
-        self.assertEqual(int(self.app.version_label.grid_info()["column"]), 4)
-        self.assertLess(self.app.restart_button.winfo_rootx(), self.app.version_label.winfo_rootx())
+    def test_restart_entry_lives_in_diagnostics_and_version_in_sidebar_footer(self) -> None:
+        self.app.show_diagnostics()
+        self.app.update_idletasks()
+        restart = self.app.utility_popover.restart_button
+        self.assertTrue(restart.winfo_viewable())
+        self.assertEqual("重启应用", restart.cget("text"))
+        self.assertIs(self.app.version_label.master, self.app.status_pill)
+        self.assertIs(self.app.status_pill.master, self.app.sidebar_footer)
 
     def test_desktop_host_hides_the_restart_button(self) -> None:
         with mock.patch.dict(os.environ, {"TOOLBOX_HOST_PID": "12345"}, clear=False):
             desktop_app = self._build_app()
         try:
             desktop_app.update()
-            self.assertNotEqual(desktop_app.restart_button.winfo_manager(), "grid")
-            self.assertEqual(int(desktop_app.version_label.grid_info()["column"]), 4)
+            self.assertIsNone(desktop_app.utility_popover.restart_button)
+            self.assertIs(desktop_app.version_label.master, desktop_app.status_pill)
         finally:
             desktop_app.destroy()
 
