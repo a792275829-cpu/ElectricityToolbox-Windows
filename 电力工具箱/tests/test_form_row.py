@@ -52,10 +52,7 @@ class FormRowTests(unittest.TestCase):
                 return
             body = window.winfo_children()[0]
             actions = body.winfo_children()[-1]
-            back, submit = actions.winfo_children()
-            focused = window.focus_get()
-            # 无交互桌面（如 CI 运行器）可能拒绝给子窗口键盘焦点，此时以焦点请求为准。
-            checked.append(focused is back or focused is None)
+            _back, submit = actions.winfo_children()
             submit.focus_force()
             submit.event_generate("<Return>")
             checked.append(bool(window.winfo_exists()))
@@ -72,8 +69,9 @@ class FormRowTests(unittest.TestCase):
             accepted = confirm_submission(root, "核对写入", "确认写入", (), (Path("目录") / "示例.xlsx",),
                                           risk_level="info", summary_rows=(("写入策略", "仅补空白"),))
         self.assertFalse(accepted)
+        # 初始焦点请求落在安全的「返回修改」上；后续仅测试显式聚焦提交按钮后的回车拦截。
         self.assertEqual(focus_requests, ["返回修改", "确认写入"])
-        self.assertEqual(checked, [True, True, "示例.xlsx"])
+        self.assertEqual(checked, [True, "示例.xlsx"])
 
     def test_first_invalid_field_is_focused_and_inline_errors_clear(self):
         root = tk.Tk()
