@@ -47,7 +47,7 @@ class FormRowTests(unittest.TestCase):
             body = window.winfo_children()[0]
             actions = body.winfo_children()[-1]
             back, submit = actions.winfo_children()
-            checked.append(root.focus_get() is back)
+            checked.append(window.focus_get() is back)
             submit.focus_force()
             submit.event_generate("<Return>")
             checked.append(bool(window.winfo_exists()))
