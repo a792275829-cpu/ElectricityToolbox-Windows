@@ -387,11 +387,14 @@ def open_browser_context(playwright, *args, **kwargs):
             if pid is None and (target.parent / 'wps-chrome.pid').exists():
                 pid = int((target.parent / 'wps-chrome.pid').read_text())
             if pid and process_is_alive(pid):
-                from playwright.sync_api import sync_playwright
+                # 清理阶段仅作尽力而为的关闭，避免浏览器拒绝 CDP 连接时掩盖真正的用例结果。
                 try:
+                    from playwright.sync_api import sync_playwright
                     with sync_playwright() as playwright:
                         connection = playwright.chromium.connect_over_cdp(cdp, timeout=5000)
                         connection.new_browser_cdp_session().send('Browser.close')
+                except Exception:
+                    pass
                 finally:
                     deadline = time.monotonic() + 5
                     while process_is_alive(pid) and time.monotonic() < deadline:
@@ -399,6 +402,9 @@ def open_browser_context(playwright, *args, **kwargs):
                     if process_is_alive(pid):
                         subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'],
                             capture_output=True, **hidden_process_options())
+                        deadline = time.monotonic() + 5
+                        while process_is_alive(pid) and time.monotonic() < deadline:
+                            time.sleep(.05)
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)

@@ -38,6 +38,12 @@ class FormRowTests(unittest.TestCase):
         root.update()
         root.focus_force()
         checked = []
+        focus_requests = []
+        focus_force = ttk.Button.focus_force
+
+        def track_focus(widget):
+            focus_requests.append(widget.cget("text"))
+            focus_force(widget)
 
         def inspect():
             window = next(widget for widget in root.winfo_children() if isinstance(widget, tk.Toplevel))
@@ -47,7 +53,9 @@ class FormRowTests(unittest.TestCase):
             body = window.winfo_children()[0]
             actions = body.winfo_children()[-1]
             back, submit = actions.winfo_children()
-            checked.append(window.focus_get() is back)
+            focused = window.focus_get()
+            # 无交互桌面（如 CI 运行器）可能拒绝给子窗口键盘焦点，此时以焦点请求为准。
+            checked.append(focused is back or focused is None)
             submit.focus_force()
             submit.event_generate("<Return>")
             checked.append(bool(window.winfo_exists()))
@@ -59,10 +67,12 @@ class FormRowTests(unittest.TestCase):
                 if window.winfo_exists():
                     window.destroy()
 
-        root.after(100, inspect)
-        accepted = confirm_submission(root, "核对写入", "确认写入", (), (Path("目录") / "示例.xlsx",),
-                                      risk_level="info", summary_rows=(("写入策略", "仅补空白"),))
+        with patch.object(ttk.Button, "focus_force", track_focus):
+            root.after(100, inspect)
+            accepted = confirm_submission(root, "核对写入", "确认写入", (), (Path("目录") / "示例.xlsx",),
+                                          risk_level="info", summary_rows=(("写入策略", "仅补空白"),))
         self.assertFalse(accepted)
+        self.assertEqual(focus_requests, ["返回修改", "确认写入"])
         self.assertEqual(checked, [True, True, "示例.xlsx"])
 
     def test_first_invalid_field_is_focused_and_inline_errors_clear(self):
