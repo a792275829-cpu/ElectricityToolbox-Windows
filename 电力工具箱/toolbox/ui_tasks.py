@@ -159,10 +159,10 @@ class RemoteTaskRegistry(TaskRegistry):
                 raise RemoteTaskError(snapshot["error"] or "业务任务失败", "".join(first_trace), details=snapshot.get("error_detail"))
             time.sleep(0.15)
 
-    def prepare_page_worker(self, page, status, *, command=None, process=False, action="run"):
+    def prepare_page_worker(self, page, status, *, command=None, process=False, action="run", request=None):
         # tool_id 由页面类声明，字段清单以 page_contracts.PageBinding 为唯一来源；
         # 这里再抄一份字段表就会在新增开关时静默漏传（服务模式收不到该参数）。
-        tool_id, values = page_request(page, action)
+        tool_id, values = request if request is not None else page_request(page, action)
 
         def worker(token):
             result = self.execute_remote(tool_id, action, values, token, page.append_log)
@@ -171,7 +171,7 @@ class RemoteTaskRegistry(TaskRegistry):
             if process:
                 return 0
             if tool_id == "trade-analysis":
-                return [Path(v) for v in result.get("outputs", [])]
+                return TaskOutput.from_result(result)
             if tool_id == "guangdong-price":
                 return {k: Path(v) for k, v in result.get("values", {}).items()}
             if tool_id == "summary-upload":

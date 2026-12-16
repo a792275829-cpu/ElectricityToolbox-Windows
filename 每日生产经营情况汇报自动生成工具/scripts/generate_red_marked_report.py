@@ -32,7 +32,7 @@ if str(APP_ROOT.parent) not in sys.path:
 from toolbox_task_output import record_task_output
 from toolbox_clearing_layout import brief_row_index, qingyuan_plan_values
 from toolbox_dates import normalize_date_input
-from toolbox_storage import data_path, save_office_atomic
+from toolbox_storage import data_path, report_filename, save_office_atomic
 
 OUTPUT_DIR = data_path(APP_ROOT / "\u8f93\u51fa")
 CLEARING_WORKBOOK_DIR = Path.home() / "Downloads"
@@ -152,11 +152,6 @@ def day_number(date_text: str) -> str:
     return str(datetime.strptime(date_text, "%Y-%m-%d").day)
 
 
-def report_filename(date_text: str) -> str:
-    dt = datetime.strptime(date_text, "%Y-%m-%d")
-    return f"\u6bcf\u65e5\u751f\u4ea7\u7ecf\u8425\u60c5\u51b5\u6c47\u62a5\uff08{dt.month}\u6708{dt.day}\u65e5\uff09.docx"
-
-
 def previous_report_path(report_date: str, output_dir: Path) -> Path:
     previous_day = datetime.strptime(report_date, "%Y-%m-%d").date() - timedelta(days=1)
     return output_dir / report_filename(previous_day.strftime("%Y-%m-%d"))
@@ -170,7 +165,7 @@ WORKBOOK_DATE_TARGETS = (
 
 # 这些小节里只有首段由接口生成，其余段落或有其他数据源、或沿用上一份报告。
 MANUAL_SECTION_SPECS = (
-    ("三、现货交易策略", "首段由接口数据生成，三厂策略取自 D 日「快报（日前）」A39；其余段落沿用上一份报告，需人工核对。"),
+    ("三、现货交易策略", "首段由接口数据生成，三厂策略取自 D 日「快报（日前）」中的日前简析；其余段落沿用上一份报告，需人工核对。"),
     ("五、短期市场预测", "首段天气由接口更新，段内「预计统调最高负荷…」为手写；其后负荷与均价区间沿用上一份报告，需人工核对。"),
 )
 
@@ -250,7 +245,7 @@ def resolve_day_ahead_workbook(workbook_path: Path | None,
 
 def load_plant_strategies(workbook_path: Path | None, *,
                           date_text: str | None = None) -> dict[str, str]:
-    """读取 D 日「快报（日前）」的日前简析（A39），解析三厂策略。
+    """读取 D 日「快报（日前）」的日前简析，解析三厂策略。
 
     未显式传工作簿时按报告日自动定位（与其他取数函数一致）；以前这里直接
     return {}，导致命令行不传 --day-ahead-workbook 时明明 A39 有内容却报「找不到」。
@@ -296,7 +291,7 @@ def load_plant_strategies(workbook_path: Path | None, *,
                     text = value
                     break
         if not text:
-            log(f"三厂策略：{source.name}「快报（日前）」中未找到日前简析（A39），保留模板原文")
+            log(f"三厂策略：{source.name}「快报（日前）」中未找到日前简析，保留模板原文")
     finally:
         workbook.close()
     return extract_plant_strategies(text)
@@ -1168,6 +1163,20 @@ def _renewable_row(sheet, row: int) -> dict[str, float | None]:
     return {name: _cell_number(sheet, row, column) for name, column in RENEWABLE_COLUMNS.items()}
 
 
+def _renewable_subtotal(sheet, rows: list[int]) -> dict[str, float | None]:
+    """新版分公司合计含花都，按原三场站未取整的数值重算，综合电价分母取 Z 列。"""
+    parts = [_renewable_row(sheet, row) for row in rows]
+    total = {key: _add(*(part[key] for part in parts))
+             for key in RENEWABLE_COLUMNS if not key.endswith("电价")}
+    for prefix in ("中长期", "日前", "实时", "实时偏差", "实际"):
+        total[prefix + "电价"] = _weighted_price([
+            (part[prefix + "电量"], part[prefix + "电价"]) for part in parts
+        ])
+    energy = _price_denominator([_cell_number(sheet, row, 26) for row in rows])
+    total["综合电价"] = _energy_price(total["总电费"], 0, energy)
+    return total
+
+
 def _fire_table_values(source: dict[str, float | None], *, spot_income: float | None,
                        total_fee: float | None, energy_price: float | None,
                        composite_price: float | None, blank_online: bool = False,
@@ -1343,8 +1352,20 @@ def load_daily_clearing_inputs(date_text: str,
                 "鮀莲": _locate_row(brief, label="鮀莲光伏", start=heading),
                 "归湖": _locate_row(brief, label="归湖光伏", start=heading),
             }
+            has_huadu = False
+            for number in range(heading + 1, brief.max_row + 1):
+                name = str(brief.cell(number, 1).value or "").strip()
+                if name.startswith(("备注", "日前简析", "实时简析", "时刻")):
+                    break
+                if name in ("花都光伏", "花都"):
+                    has_huadu = True
+                    break
             for label, row in renewable_rows.items():
-                rows.append((label, None, _renewable_table_values(_renewable_row(brief, row))))
+                if has_huadu and label == "分公司新能源":
+                    data = _renewable_subtotal(brief, [renewable_rows[k] for k in ("海风", "鮀莲", "归湖")])
+                else:
+                    data = _renewable_row(brief, row)
+                rows.append((label, None, _renewable_table_values(data)))
         else:
             log("快报中未找到新能源区，新能源各行保留模板原值")
 
@@ -2045,8 +2066,8 @@ def subject_by_code(payload: dict[str, Any], code: str) -> dict[str, Any]:
     raise KeyError(code)
 
 
-def read_day_ahead_brief(source: Path) -> tuple[str, str]:
-    """读取快报（日前）A41 的首项市场简析。"""
+def read_day_ahead_brief(source: Path) -> tuple[str, str, str]:
+    """读取快报（日前）中日前简析的第一项。"""
     workbook = _open_clearing_workbook(source)
     try:
         sheet_name = next(
@@ -2054,24 +2075,36 @@ def read_day_ahead_brief(source: Path) -> tuple[str, str]:
         )
         if sheet_name is None:
             raise ValueError(f"{source.name} 中未找到快报（日前）工作表")
-        value = workbook[sheet_name].cell(row=41, column=1).value
+        # 新版增加花都光伏，简析下移。旧版无标题时仅回退 A41，避免误取其他段落。
+        cell, value = "A41", None
+        for number, (candidate,) in enumerate(
+            workbook[sheet_name].iter_rows(max_row=80, max_col=1, values_only=True), 1
+        ):
+            if number == 41:
+                value = candidate
+            if isinstance(candidate, str) and candidate.lstrip().startswith("日前简析"):
+                cell, value = f"A{number}", candidate
+                break
         # 先隔离首项市场简析，避免缺句时误读后面的厂级策略。
         text = re.split(r"\n\s*[2-9]\d*[.、．]", str(value or ""), maxsplit=1)[0]
-        return sheet_name, re.sub(r"\s+", "", text)
+        return sheet_name, cell, re.sub(r"\s+", "", text)
     finally:
         workbook.close()
 
 
-def load_day_ahead_market_summary(date_text: str, workbook_path: Path | None = None) -> str:
-    """直接采用指定日期快报（日前）A41 的市场开机及全省日前均价原文。"""
+def load_day_ahead_market_summary(date_text: str, workbook_path: Path | None = None,
+                                  *, source_info: dict | None = None) -> str:
+    """直接采用指定日期快报（日前）中的市场开机及全省日前均价原文。"""
     source = resolve_day_ahead_workbook(workbook_path, date_text)
     if source is None:
-        raise FileNotFoundError(f"未找到 {date_text} 的出清情况工作簿，无法读取市场简析 A41")
-    _, text = read_day_ahead_brief(source)
+        raise FileNotFoundError(f"未找到 {date_text} 的出清情况工作簿，无法读取市场简析")
+    sheet, cell, text = read_day_ahead_brief(source)
+    if source_info is not None:
+        source_info.update(file=str(source), sheet=sheet, cell=cell)
     startup = re.search(r"市场(?:机组)?开机", text)
     price = re.search(r"(?:全省)?日前(?:出清)?(?:均价|平均电价|平均价)", text)
     if startup is None or price is None:
-        raise ValueError(f"{source.name}「快报（日前）」A41 缺少市场开机或全省日前均价整句")
+        raise ValueError(f"{source.name}「快报（日前）」{cell} 缺少市场开机或全省日前均价整句")
 
     def sentence_end(start: int) -> int:
         # 英文句号只在不是小数点时作为句末；不解析数字、单位和涨跌措辞。
@@ -2103,7 +2136,7 @@ PROVINCE_DAY_AHEAD_PRICE = re.compile(
 def compare_strategy_day_ahead_price(
     summary: str, previous_date: str, previous_workbook: Path | None,
 ) -> tuple[str, dict[str, Any]]:
-    """用 D-1 快报（日前）A41 重算策略段全省日前均价环比。"""
+    """用 D-1 快报（日前）的日前简析重算策略段全省日前均价环比。"""
     source = previous_workbook if previous_workbook is not None else find_clearing_workbook(previous_date)
     actual_date = read_workbook_run_date(source)
     if actual_date is not None and actual_date != previous_date:
@@ -2114,11 +2147,11 @@ def compare_strategy_day_ahead_price(
         }
         if filename_dates != {tuple(map(int, previous_date.split("-")))}:
             raise ValueError(f"无法确认 {source.name} 是 {previous_date} 的收益表")
-    sheet, previous_brief = read_day_ahead_brief(source)
+    sheet, cell, previous_brief = read_day_ahead_brief(source)
     current_matches = list(PROVINCE_DAY_AHEAD_PRICE.finditer(summary))
     previous_matches = list(PROVINCE_DAY_AHEAD_PRICE.finditer(previous_brief))
     if len(current_matches) != 1 or len(previous_matches) != 1:
-        raise ValueError("报告日或前一日快报（日前）A41 缺少唯一的全省日前均价")
+        raise ValueError("报告日或前一日快报（日前）的日前简析缺少唯一的全省日前均价")
     current, previous = current_matches[0], previous_matches[0]
     current_price = Decimal(current["price"].replace(",", ""))
     previous_price = Decimal(previous["price"].replace(",", ""))
@@ -2134,7 +2167,7 @@ def compare_strategy_day_ahead_price(
         "", suffix, count=1,
     )
     return f"{summary[:current.end()]}，{comparison}{suffix}", {
-        "file": str(source), "date": previous_date, "sheet": sheet, "cell": "A41",
+        "file": str(source), "date": previous_date, "sheet": sheet, "cell": cell,
         "previousPrice": float(previous_price), "difference": float(delta),
     }
 
@@ -2458,7 +2491,10 @@ def generate(
         output_dir,
         prefer_previous_report=prefer_previous_template,
     )
-    market_summary = load_day_ahead_market_summary(plan["dayAheadDate"], day_ahead_workbook)
+    market_source, daily_source = {}, {}
+    market_summary = load_day_ahead_market_summary(
+        plan["dayAheadDate"], day_ahead_workbook, source_info=market_source
+    )
     market_price_comparison = None
     market_price_comparison_error = None
     try:
@@ -2472,7 +2508,7 @@ def generate(
         daily_clearing_workbook, plan["dailyClearingDate"]
     )
     daily_market_summary = load_day_ahead_market_summary(
-        plan["dailyClearingDate"], daily_clearing_workbook
+        plan["dailyClearingDate"], daily_clearing_workbook, source_info=daily_source
     )
     payload = run_daily_data(
         selected_date=plan["loadAndPriceSelectedDate"],
@@ -2558,7 +2594,7 @@ def generate(
     filled_plants = fill_plant_strategies(doc, plant_strategies)
     missing_plants = [p for p in PLANT_STRATEGY_LABELS if p not in filled_plants]
     if missing_plants:
-        log("以下厂策略未从 D 日「快报（日前）」A39 解析出，保留模板原文：" + "、".join(missing_plants))
+        log("以下厂策略未从 D 日「快报（日前）」中的日前简析 解析出，保留模板原文：" + "、".join(missing_plants))
     table_title = find_paragraph(doc, lambda text: text.startswith("表1"))
     replace_paragraph(table_title, f"表1  {date_label(plan['dailyClearingDate'])}分公司日清分情况")
     # 两个表格各自从新页开始，避免标题与表格被分页切断。
@@ -2572,7 +2608,7 @@ def generate(
     clear_auto_section_red(doc, spot_filled=spot_filled)
     day_ahead_heading = find_exact_paragraph(doc, "1.日前市场")
     day_ahead_paragraph = next_nonempty_paragraph(doc, day_ahead_heading)
-    # 日清分两天前的日前均价和环比是 A41 的同一组数据。
+    # 日清分两天前的日前均价和环比是日前简析中的同一组数据。
     replace_paragraph(day_ahead_paragraph, build_day_ahead_market_text(payload, market_summary=daily_market_summary))
     highlight_negative_numbers(day_ahead_paragraph)
     actual_heading = find_exact_paragraph(doc, "2.实时市场")
@@ -2652,10 +2688,10 @@ def generate(
         "plantStrategiesFilled": filled_plants,
         "plantStrategiesMissing": missing_plants,
         "plantStrategiesSource": str(plant_strategy_source) if plant_strategy_source else None,
-        "dayAheadMarketSummarySource": {"file": str(day_ahead_workbook), "sheet": "快报(日前)", "cell": "A41"},
+        "dayAheadMarketSummarySource": market_source,
         "dayAheadMarketPriceComparison": market_price_comparison,
         "dayAheadMarketPriceComparisonError": market_price_comparison_error,
-        "dailyClearingMarketSummarySource": {"file": str(daily_clearing_workbook), "date": plan["dailyClearingDate"], "sheet": "快报(日前)", "cell": "A41", "note": "市场开机、全省日前均价和对应环比均取原文"},
+        "dailyClearingMarketSummarySource": {**daily_source, "date": plan["dailyClearingDate"], "note": "市场开机、全省日前均价和对应环比均取原文"},
         "onlineEnergyError": online_energy_error,
         "dailyClearingPrices": (
             {"file": str(daily_clearing_workbook), "date": plan["dailyClearingDate"], "RT": {"sheet": "快报", "label": "实时简析", "value": daily_realtime_price}}

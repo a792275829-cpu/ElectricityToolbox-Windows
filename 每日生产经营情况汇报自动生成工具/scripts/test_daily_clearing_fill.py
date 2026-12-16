@@ -184,6 +184,23 @@ class DailyClearingFillTests(unittest.TestCase):
                 self.assertEqual(dict(((name, unit), values) for name, unit, values in data["rows"])[("分公司火电", None)][23], "559")
                 self.assertEqual(target.read_bytes(), before)
 
+    def test_huadu_is_excluded_from_renewable_totals(self):
+        book = load_workbook(self.workbook_path)
+        sheet = book["快报"]
+        sheet["A35"] = "花都光伏"
+        for row, energy, price in [(32, 10, 100), (33, 20, 200), (34, 10, 300), (35, 50, 900)]:
+            sheet.cell(row, 7).value = energy
+            sheet.cell(row, 8).value = price
+            sheet.cell(row, 14).value = energy * price / 1000
+            sheet.cell(row, 26).value = energy
+        sheet["G31"] = 90
+        book.save(self.workbook_path)
+        book.close()
+        data = load_daily_clearing_inputs("2026-12-09", self.workbook_path)
+        rows = {label: values for label, _, values in data["rows"]}
+        self.assertNotIn("花都", rows)
+        self.assertEqual([rows["分公司新能源"][i] for i in (5, 6, 22, 24)], ["40", "200", "8", "200"])
+
     def test_excel_errors_do_not_become_zero_anywhere_in_table(self) -> None:
         for error in ("#DIV/0!", "#VALUE!", "#N/A", None):
             with self.subTest(error=error):

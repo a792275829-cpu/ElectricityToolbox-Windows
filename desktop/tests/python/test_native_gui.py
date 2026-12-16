@@ -116,15 +116,15 @@ class NativeLifecycleTests(unittest.TestCase):
             with self.subTest(method=method), self.assertRaises(ValueError):
                 self.service.call(method, {})
 
-    def test_update_badge_belongs_to_sidebar_and_starts_hidden(self):
+    def test_update_badge_belongs_to_toolbar_and_starts_hidden(self):
         self.assertEqual(self.app.update_button.cget("text"), "有可用更新")
-        self.assertIs(self.app.update_area.master, self.app.sidebar)
+        self.assertIs(self.app.update_button.master, self.app.sidebar_footer)
         self.app.set_update_available(False)
         self.assertEqual(self.app.update_button.winfo_manager(), "")
         self.app.set_update_available(True)
         try:
             self.app.update_idletasks()
-            self.assertTrue(self.app.update_button.winfo_ismapped())
+            self.assertEqual(self.app.update_button.winfo_manager(), "grid")
         finally:
             self.app.set_update_available(False)
 

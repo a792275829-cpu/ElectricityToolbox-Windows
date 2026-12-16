@@ -27,14 +27,14 @@ class WheelAccumulator:
 
 
 class Viewport(ttk.Frame):
-    def __init__(self, parent: tk.Misc, *, width: int) -> None:
-        super().__init__(parent)
+    def __init__(self, parent: tk.Misc, *, width: int, style: str = "TFrame") -> None:
+        super().__init__(parent, style=style)
         self.rowconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
         self.canvas = tk.Canvas(self, width=width, height=1,
-                                background=ttk.Style(self).lookup("TFrame", "background"), highlightthickness=0)
+                                background=ttk.Style(self).lookup(style, "background"), highlightthickness=0)
         self.canvas.grid(row=0, column=0, sticky="nsew")
-        self.content = ttk.Frame(self.canvas)
+        self.content = ttk.Frame(self.canvas, style=style)
         self.window = self.canvas.create_window(0, 0, anchor="nw", window=self.content)
         self.vertical = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.horizontal = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
@@ -148,8 +148,10 @@ class Viewport(ttk.Frame):
         axis = "xview" if horizontal else "yview"
         if event.widget is not self.canvas:
             native_view = getattr(event.widget, axis, None)
-            if native_view is not None and tuple(native_view()) != (0.0, 1.0):
-                return
+            if native_view is not None:
+                first, last = native_view()
+                if (event.delta > 0 and first > 0.0) or (event.delta < 0 and last < 1.0):
+                    return
         bar = self.horizontal if horizontal else self.vertical
         if bar.winfo_manager():
             units = self._wheel[horizontal].units(int(event.delta))
@@ -159,7 +161,9 @@ class Viewport(ttk.Frame):
             return "break"
 
     def _reveal_focus(self, event) -> None:
-        widget = event.widget
+        self.reveal(event.widget)
+
+    def reveal(self, widget) -> None:
         if not self._contains(widget) or widget in (self.canvas, self.horizontal, self.vertical):
             return
         for axis, position, extent, view, move in (

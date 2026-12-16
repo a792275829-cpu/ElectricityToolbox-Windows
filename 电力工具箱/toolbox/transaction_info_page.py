@@ -3,22 +3,21 @@ from __future__ import annotations
 from . import commands
 
 import tkinter as tk
-from toolbox_ui_palette import FORM_PADDING
-from toolbox_choices import SettingCheckbutton
 
 from datetime import date, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .file_dialogs import FileDialogState
-from .page_support import DateRangeInput, DATE_INPUT_ERROR, parse_date_input
-from .page_support import add_path_row, open_directory
+from .page_support import parse_date_input
+from .ui.form import validate_rows
+from .page_support import open_directory
 from .runtime import TaskRegistry, ToolPaths, python_executable
-from .widgets import ToolPage
+from .workbook_ui import WorkbookUpdatePage
 from toolbox_workbook_defaults import annual_workbook, default_workbook_directory
 
 
-class TransactionInfoUpdatePage(ToolPage):
+class TransactionInfoUpdatePage(WorkbookUpdatePage):
     tool_id = 'transaction-info'
     def __init__(
         self,
@@ -47,51 +46,42 @@ class TransactionInfoUpdatePage(ToolPage):
         self.overwrite = tk.BooleanVar(master=self, value=True)
         self.create_backup = tk.BooleanVar(master=self, value=False)
 
-        form = ttk.LabelFrame(self.content, text="更新设置", padding=FORM_PADDING)
-        form.grid(row=0, column=0, sticky="ew")
-        form.columnconfigure(1, weight=1)
-        self.workbook_button = add_path_row(
-            form,
-            row=0,
-            label="目标工作簿",
-            variable=self.workbook,
-            command=self.choose_workbook,
-            button_text="选择文件",
-        )
-        ttk.Label(form, text="日前日期范围（开始可留空）").grid(row=1, column=0, sticky="w", pady=4)
-        DateRangeInput(
-            form, start_variable=self.start_date, end_variable=self.end_date, start_optional=True,
-        ).grid(row=1, column=1, columnspan=2, sticky="w", pady=4)
-        options = ttk.Frame(form)
-        options.grid(row=2, column=0, columnspan=3, sticky="w", pady=(7, 0))
-        SettingCheckbutton(options, text="覆盖非空单元格", variable=self.overwrite).pack(side="left")
-        SettingCheckbutton(options, text="写入前生成时间戳备份",
-                           variable=self.create_backup).pack(side="left", padx=(16, 0))
-
-        mapping = self.disclosure(self.content, 1, "更新口径")
-        ttk.Label(
-            mapping,
-            text=(
+        self.date_scope = tk.StringVar(self)
+        self.build_update_form("日前日期范围", start_optional=True, hint=self.date_scope)
+        self.add_workbook_target()
+        self.add_write_options(
+            rules_text=(
                 "日前 D，实际 D-3，按日期接续更新 Sheet1。\n"
                 "左侧日前：统调、B类、A类、地方电、粤港联络线；西电行保留但数值留空。\n"
                 "日前 B 类直接取网站数值，不扣减实际西电。\n"
                 "右侧实际：写入六类数据。每类依次为最大、最小、平均、总电量。"
             ),
-            justify="left",
-        ).grid(row=0, column=0, sticky="w")
+        )
+        for variable in (self.start_date, self.end_date):
+            variable.trace_add("write", self._update_date_scope)
+        self._update_date_scope()
 
-        self.update_button = ttk.Button(
-            self.actions, text="抓取并更新", command=self.start_update
-        )
-        self.update_button.pack(side="left")
-        ttk.Button(
-            self.actions,
-            text="打开工作簿目录",
-            command=self.open_workbook_directory,
-        ).pack(side="left", padx=(8, 0))
-        self.register_busy_widgets(
-            self.workbook_button, self.update_button
-        )
+        self.add_update_actions()
+
+    def _update_date_scope(self, *_args) -> None:
+        try:
+            start = parse_date_input(self.start_date.get()) if self.start_date.get().strip() else None
+            end = parse_date_input(self.end_date.get())
+            ahead, actual = self._date_scopes(start, end)
+        except (ValueError, OverflowError):
+            self.date_scope.set("请核对日前日期范围。")
+            return
+        optional = " · 开始日期留空时自动补空并接续更新" if start is None else ""
+        self.date_scope.set(f"日前 D  {ahead}\n实际 D-3  {actual}{optional}")
+
+    @staticmethod
+    def _date_scopes(start, end):
+        if start is not None and start > end:
+            raise ValueError("结束日期早于开始日期。")
+        shift = timedelta(days=3)
+        ahead = f"{start} 至 {end}" if start else f"从表内日期接续至 {end}"
+        actual = f"{start - shift} 至 {end - shift}" if start else f"从表内日期接续至 {end - shift}"
+        return ahead, actual
 
     def choose_workbook(self) -> None:
         selected = filedialog.askopenfilename(
@@ -122,36 +112,25 @@ class TransactionInfoUpdatePage(ToolPage):
         )
 
     def start_update(self) -> None:
+        if self.busy or self._source_task_running():
+            return
+        if not validate_rows(self.dates, self.workbook_button):
+            return
         workbook = Path(self.workbook.get().strip()).expanduser()
-        if not workbook.is_file():
-            messagebox.showerror(
-                "文件无效", f"请选择有效的 Excel 工作簿：\n{workbook}", parent=self
-            )
-            return
         start_text = self.start_date.get().strip()
+        start_date = parse_date_input(start_text) if start_text else None
+        end_date = parse_date_input(self.end_date.get())
         try:
-            start_date = (
-                parse_date_input(start_text) if start_text else None
-            )
-            end_date = parse_date_input(self.end_date.get())
-        except ValueError:
-            messagebox.showerror(
-                "日期格式错误", DATE_INPUT_ERROR, parent=self
-            )
+            ahead, actual = self._date_scopes(start_date, end_date)
+        except OverflowError:
+            messagebox.showerror("日期范围错误", "日期过早，无法计算实际 D-3。", parent=self)
             return
-        if start_date is not None and end_date < start_date:
-            messagebox.showerror(
-                "日期范围错误", "结束日期不能早于开始日期。", parent=self
-            )
+        overwrite = self.overwrite.get()
+        scope = f"目标工作表  Sheet1\n日前 D  {ahead}\n实际 D-3  {actual}"
+        confirm = self.confirm_workbook_overwrite if overwrite else self.confirm_workbook_write
+        options = {} if overwrite else {"overwrite": False}
+        if not confirm((workbook,), scope, backup=self.create_backup.get(), **options):
             return
-        if self.overwrite.get():
-            ahead = f"{start_date} 至 {end_date}" if start_date else f"补空及接续至 {end_date}"
-            actual_end = end_date - timedelta(days=3)
-            actual = f"{start_date - timedelta(days=3)} 至 {actual_end}" if start_date else f"接续至 {actual_end}"
-            if not self.confirm_workbook_overwrite(
-                (workbook,), f"日前 D  {ahead}\n实际 D-3  {actual}", backup=self.create_backup.get(),
-            ):
-                return
         self.clear_log()
         self.run_process(
             self.build_update_command(

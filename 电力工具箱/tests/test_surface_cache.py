@@ -166,7 +166,7 @@ class SurfaceCacheTests(unittest.TestCase):
             app.show_page("出清结果汇总上传")
             self.assertEqual("/示例/复盘", summary.input_dir.get())
             self.assertEqual("upload", summary.mode.get())
-            self.assertEqual("开始上传", summary.run_button.cget("text"))
+            self.assertIn("预览上传文件", summary.run_button.cget("text"))
             self.assertFalse(hasattr(summary, "summary_form"))
         finally:
             app.destroy()

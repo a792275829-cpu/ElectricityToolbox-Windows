@@ -2,8 +2,10 @@
 from pathlib import Path
 import unicodedata
 
-from toolbox_cancellation import checkpoint
+from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_native_excel import excel_session
+from toolbox_log_console import user_error_text
+from toolbox_task_output import TaskOutput
 
 
 def plan_batch_outputs(xlsx_paths, output_dir, *, suffix="_分析报告.html"):
@@ -36,9 +38,26 @@ def iter_batch_reports(xlsx_paths, output_dir, render, *, continue_on_error=Fals
             checkpoint()
             try:
                 result = render(source, out_path=output)
+            except TaskCancelled:
+                raise
             except Exception as exc:
                 if not continue_on_error:
                     raise
                 yield source, output, None, exc
             else:
                 yield source, output, result, None
+
+
+def run_toolbox_batch(xlsx_paths, output_dir, render, log):
+    outputs, failures = [], []
+    for source, output, _, error in iter_batch_reports(xlsx_paths, output_dir, render, continue_on_error=True):
+        if error is None:
+            outputs.append(output)
+            log(f"完成：{source.name} → {output.name}")
+        else:
+            message = f"{source.name}：{user_error_text(error, fallback='无法生成分析报告')}"
+            failures.append(message)
+            log(message)
+    if failures and not outputs:
+        raise RuntimeError("所有输入文件均分析失败。\n" + "\n".join(failures))
+    return TaskOutput(tuple(outputs), tuple(failures))

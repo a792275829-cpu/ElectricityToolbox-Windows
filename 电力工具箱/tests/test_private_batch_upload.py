@@ -277,12 +277,13 @@ class PrivateBatchPageTests(unittest.TestCase):
         path = self.folder / "日前.xlsx"
         path.write_bytes(b"0")
         self.page.apply_files([path])
-        with patch.object(self.page, "run_process") as runner, patch(
-            "toolbox.private_batch_upload_page.messagebox.askokcancel", return_value=True,
+        with patch.object(self.page, "run_process") as runner, patch.object(
+            self.page, "confirm_submission", return_value=True,
         ):
             self.page.confirm_upload()
         runner.assert_called_once()
         self.assertNotIn("action", runner.call_args.kwargs)
+        self.assertFalse(runner.call_args.kwargs["cancellable"])
         self.assertIn("--batch", runner.call_args.args[0])
 
     def test_start_login_marks_action_as_login(self) -> None:

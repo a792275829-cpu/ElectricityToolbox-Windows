@@ -146,7 +146,7 @@ class ReportTextTests(unittest.TestCase):
                                     day_ahead_workbook=day_source if explicit else None,
                                     daily_clearing_workbook=clearing_source if explicit else None)
                 self.assertEqual(load.call_args_list, [
-                    call("2026-11-12", day_source), call("2026-11-10", clearing_source)])
+                    call("2026-11-12", day_source, source_info={}), call("2026-11-10", clearing_source, source_info={})])
                 compare.assert_called_once_with("市场原文", "2026-11-11", previous_source)
 
     def test_strategy_recalculates_stale_flat_comparison_from_previous_a41(self) -> None:
@@ -191,6 +191,22 @@ class ReportTextTests(unittest.TestCase):
             workbook.close()
             with clearing_input_cache(), self.assertRaisesRegex(ValueError, "A41 缺少"):
                 load_day_ahead_market_summary("2026-11-12", path)
+
+    def test_huadu_brief_moves_below_notes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "新版.xlsx"
+            book = Workbook()
+            sheet = book.active
+            sheet.title = "快报（日前）"
+            sheet["A41"] = "备注"
+            expected = "市场开机台数462台，全省日前出清均价536.35元/兆瓦时。"
+            sheet["A42"] = "日前简析：\n1." + expected
+            book.save(path)
+            book.close()
+            info = {}
+            with clearing_input_cache():
+                self.assertEqual(load_day_ahead_market_summary("2026-12-09", path, source_info=info), expected)
+            self.assertEqual(info["cell"], "A42")
 
     def test_market_summary_copies_whole_sentences_with_varied_wording(self) -> None:
         samples = (

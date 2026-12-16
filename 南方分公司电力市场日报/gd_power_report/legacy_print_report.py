@@ -9,6 +9,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from playwright.sync_api import Browser
 from gd_power_report.pdf_export import pdf_browser
 from pypdf import PdfReader
+from toolbox_storage import market_report_stem
 
 from gd_power_report.legacy_concise_report import _sync_metric_card_heights, prepare_legacy_concise_context
 from gd_power_report.print_tables import split_print_table_blocks
@@ -42,13 +43,11 @@ def render_print_report(
     template_dir = Path(__file__).parent / "templates"
     environment = Environment(
         loader=FileSystemLoader(template_dir),
-        autoescape=select_autoescape(["html"]),
+        autoescape=select_autoescape(["html", "j2"]),
     )
     template = environment.get_template("legacy_print_report.html.j2")
     analysis_date = context["analysis_date"]
-    path = output_dir / (
-        f"{analysis_date.isoformat()}_南方分公司电力市场日报_打印版.html"
-    )
+    path = output_dir / f"{market_report_stem(analysis_date.isoformat(), print_edition=True)}.html"
     rendered = template.render(**context)
     path.write_text(
         "\n".join(line.rstrip() for line in rendered.splitlines()) + "\n",

@@ -88,6 +88,7 @@ function parseArgs(argv) {
     else if (arg === '--headed') args.headless = false;
     else if (arg === '--headless') args.headless = true;
     else if (arg === '--source') args.source = argv[++i];
+    else if (arg === '--review-manifest') args.reviewManifest = argv[++i];
     else if (arg === '--config') args.configPath = argv[++i];
     else if (arg === '--unit') args.unit = argv[++i];
     else if (arg === '--files') {
@@ -201,6 +202,25 @@ async function collectPlan(sourceDir) {
   }
 
   return plan;
+}
+
+async function collectReviewedPlan(sourceDir, filename) {
+  const grouped = new Map();
+  const seen = new Set();
+  for (const [station, relative] of await readJson(filename)) {
+    const target = resolveTarget(station);
+    const file = path.resolve(sourceDir, relative);
+    const member = path.relative(sourceDir, file);
+    if (!member || path.isAbsolute(member) || member.split(path.sep)[0] === '..'
+        || !isExcelFile(path.basename(file)) || seen.has(file)
+        || !(await fs.lstat(file)).isFile()) {
+      throw new Error('核对过的文件清单已变化，请重新预览。');
+    }
+    seen.add(file);
+    if (!grouped.has(target.key)) grouped.set(target.key, { target, files: [] });
+    grouped.get(target.key).files.push(file);
+  }
+  return [...grouped.values()].map(({ target, files }) => ({ target, files, duplicates: findDuplicateKinds(files) }));
 }
 
 function fileKind(filePath) {
@@ -792,7 +812,9 @@ async function main() {
     return;
   }
 
-  const plan = await collectPlan(config.sourceDir);
+  const plan = args.reviewManifest
+    ? await collectReviewedPlan(config.sourceDir, args.reviewManifest)
+    : await collectPlan(config.sourceDir);
   printPlan(plan);
 
   if (args.mode === 'plan') {

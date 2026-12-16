@@ -120,6 +120,8 @@ class TradingBatchSafetyTests(unittest.TestCase):
                         self.module.generate_batch(sources, output)
                     render.assert_not_called()
                 fake = SimpleNamespace(files=sources, output_dir=Mock(get=Mock(return_value=str(output))),
+                    busy=False, _source_task_running=lambda: False,
+                    output_picker=SimpleNamespace(form_row=Mock(validate=Mock(return_value=None))),
                     run_in_thread=Mock(), clear_log=Mock(), run_button=Mock(), status=Mock(), append_log=Mock())
                 with patch.object(pages.messagebox, "showerror") as error:
                     pages.TradeAnalysisPage.start_analysis(fake)

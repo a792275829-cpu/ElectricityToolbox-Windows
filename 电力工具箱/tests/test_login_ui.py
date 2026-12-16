@@ -41,12 +41,14 @@ class AccountPanelTests(unittest.TestCase):
         self.root.withdraw()
 
     def tearDown(self):
+        self.root.update_idletasks()
         self.root.destroy()
         gc.collect()
 
     def test_six_pages_and_account_panel_have_no_manual_login_controls(self):
         from toolbox.app import ToolboxApp
         from tests.screen_layout import skip_if_window_does_not_fit
+        self.root.update_idletasks()
         self.root.destroy()
         with tempfile.TemporaryDirectory() as directory:
             app = ToolboxApp(workspace=Path(directory))
@@ -76,8 +78,12 @@ class AccountPanelTests(unittest.TestCase):
             app.deiconify()
             app.update()
             skip_if_window_does_not_fit(self, app)
-            self.assertGreater(app.task_center.listbox.winfo_height(), 20)
-            self.assertLessEqual(panel.winfo_rooty() + panel.winfo_height(), app.status_bar.winfo_rooty())
+            app.show_right_rail()
+            app.update()
+            self.assertTrue(app.task_center._compact_empty_label.winfo_viewable())
+            app.show_credentials()
+            app.update()
+            self.assertLessEqual(panel.winfo_rooty() + panel.winfo_height(), app.winfo_rooty() + app.winfo_height())
 
     def test_diagnostics_hide_normal_checks_and_show_all_issues(self):
         from toolbox.ui.diagnostic_center import DiagnosticCenterPanel

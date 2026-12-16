@@ -88,7 +88,7 @@ class UpdateController:
         self.worker(self.updater.check, self.checked)
 
     def _checking_state(self, checking):
-        # The footer button also carries progress; a slow API + release-page
+        # The update control also carries progress; a slow API + release-page
         # fallback can take tens of seconds, so never leave it looking dead.
         notify = getattr(self.app, "set_update_checking", None)
         if callable(notify):

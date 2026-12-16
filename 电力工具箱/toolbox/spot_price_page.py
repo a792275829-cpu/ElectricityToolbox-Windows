@@ -1,27 +1,26 @@
 from __future__ import annotations
 
-from toolbox_ui_palette import FORM_PADDING
 from toolbox_log_console import user_error_text
 
 from . import commands
 
 import tkinter as tk
-from toolbox_choices import SettingCheckbutton
-from toolbox_file_button import FileSelectButton
 
 from datetime import date, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .file_dialogs import FileDialogState
-from .page_support import DATE_INPUT_ERROR, add_date_row, parse_date_input
+from .page_support import parse_date_input
+from .ui.form import validate_rows
+from .ui.tokens import CARD_PAD, px, wrap_to_width
 from toolbox_platform import open_path
 from .runtime import TaskRegistry, ToolPaths, python_executable
-from .widgets import ToolPage
+from .workbook_ui import WorkbookUpdatePage
 from toolbox_workbook_defaults import annual_workbook
 
 
-class SpotPriceUpdatePage(ToolPage):
+class SpotPriceUpdatePage(WorkbookUpdatePage):
     tool_id = 'spot-price'
     def __init__(
         self,
@@ -64,47 +63,19 @@ class SpotPriceUpdatePage(ToolPage):
         self.overwrite = tk.BooleanVar(master=self, value=True)
         self.create_backup = tk.BooleanVar(master=self, value=False)
 
-        form = ttk.LabelFrame(self.content, text="更新设置", padding=FORM_PADDING)
-        form.grid(row=0, column=0, sticky="ew")
-        form.columnconfigure(1, weight=1)
-        dates = add_date_row(
-            form, row=0, start_variable=self.start_date, end_variable=self.end_date,
-            label="更新日期",
+        self.build_update_form("更新日期")
+        self.add_station_targets(
+            (name, self.selected_stations[name], value,
+             lambda n=name, v=value, k=key: self.choose_workbook(n, v, k))
+            for name, value, key in (
+                ("归湖", self.guihu_workbook, "spot_price_guihu"),
+                ("鮀莲", self.tuolian_workbook, "spot_price_tuolian"),
+                ("海风", self.haifeng_workbook, "spot_price_haifeng"),
+            )
         )
-
-        self.station_checkbuttons = []
-        file_buttons = []
-        workbook_entries = []
-        for row, (station, workbook, key) in enumerate((
-            ("归湖", self.guihu_workbook, "spot_price_guihu"),
-            ("鮀莲", self.tuolian_workbook, "spot_price_tuolian"),
-            ("海风", self.haifeng_workbook, "spot_price_haifeng"),
-        ), start=1):
-            check = SettingCheckbutton(form, text=station, variable=self.selected_stations[station])
-            check.grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
-            self.station_checkbuttons.append(check)
-            entry = ttk.Entry(form, textvariable=workbook, width=12)
-            entry.grid(row=row, column=1, sticky="ew", pady=4)
-            workbook_entries.append(entry)
-            picker = FileSelectButton(form, text=f"选择{station}工作簿",
-                                      command=lambda name=station, value=workbook, field=key:
-                                      self.choose_workbook(name, value, field))
-            picker.grid(row=row, column=2, sticky="w", padx=(8, 0), pady=4)
-            file_buttons.append(picker)
-        self.guihu_button, self.tuolian_button, self.haifeng_button = file_buttons
-
-        options = ttk.Frame(form)
-        options.grid(row=5, column=0, columnspan=5, sticky="w", pady=(5, 0))
-        # 并排显示，避免多占一行把页面顶出视口（超出后每次切换都要整幅重绘）
-        SettingCheckbutton(options, text="覆盖非空单元格", variable=self.overwrite).pack(side="left")
-        SettingCheckbutton(options, text="写入前生成时间戳备份", variable=self.create_backup).pack(
-            side="left", padx=(16, 0)
-        )
-
-        mapping = self.disclosure(self.content, 1, "更新口径")
-        ttk.Label(
-            mapping,
-            text=(
+        self.guihu_button, self.tuolian_button, self.haifeng_button = self.station_file_buttons
+        self.add_write_options(
+            rules_text=(
                 "华能（潮州潮安）新能源有限责任公司 → 归湖；"
                 "华能（汕头金平）新能源有限责任公司 → 鮀莲。\n"
                 "华能广东汕头海上风电有限责任公司（广澳海风场）→ 海风。\n"
@@ -112,34 +83,8 @@ class SpotPriceUpdatePage(ToolPage):
                 "超出表尾时连续接续日期行并沿用格式；已有日期按覆盖设置处理。\n"
                 "日前、实时逐日独立更新；缺少完整 24 点的数据跳过，详情见日志。"
             ),
-            justify="left",
-        ).grid(row=0, column=0, sticky="w")
-
-        # Keep the form inside the viewport: a page taller than the canvas sends
-        # every switch through Tk's clipped-canvas repaint (measured ~3x).
-        self.update_button = ttk.Button(self.actions, text="抓取并更新", command=self.start_update)
-        self.update_button.pack(side="left")
-        ttk.Button(self.actions, text="打开工作簿目录", command=self.open_workbook_directory).pack(side="left", padx=(8, 0))
-        selection = tk.StringVar(self, value="请选择要更新的场站")
-        ttk.Label(self.actions, textvariable=selection, style="Muted.TLabel").pack(side="left", padx=(12, 0))
-
-        def update_selection(*_args):
-            names = [name for name, selected in self.selected_stations.items() if selected.get()]
-            selection.set("待更新 " + "、".join(names) if names else "请选择要更新的场站")
-
-        for selected in self.selected_stations.values():
-            selected.trace_add("write", update_selection)
-        self.register_busy_widgets(
-            self.guihu_button,
-            self.tuolian_button,
-            self.haifeng_button,
-            *self.station_checkbuttons,
-            *workbook_entries,
-            *options.winfo_children(),
-            dates.start_entry,
-            dates.end_entry,
-            self.update_button,
         )
+        self.add_update_actions()
 
     def open_workbook_directory(self) -> None:
         try:
@@ -199,24 +144,22 @@ class SpotPriceUpdatePage(ToolPage):
         return workbooks
 
     def start_update(self) -> None:
-        try:
-            start_date = parse_date_input(self.start_date.get())
-            end_date = parse_date_input(self.end_date.get())
-        except ValueError:
-            messagebox.showerror("日期格式错误", DATE_INPUT_ERROR, parent=self)
+        if self.busy or self._source_task_running():
             return
-        if end_date < start_date:
-            messagebox.showerror("日期范围错误", "结束日期不能早于开始日期。", parent=self)
+        if not validate_rows(self.dates, *self.station_file_buttons):
             return
+        start_date, end_date = parse_date_input(self.start_date.get()), parse_date_input(self.end_date.get())
         try:
             workbooks = self.selected_workbooks()
         except ValueError as exc:
             messagebox.showerror("场站设置错误", user_error_text(exc, fallback="请检查输入后重试。"), parent=self)
             return
 
-        if self.overwrite.get() and not self.confirm_workbook_overwrite(
-            workbooks.values(), f"更新日期  {start_date} 至 {end_date}", backup=self.create_backup.get(),
-        ):
+        overwrite, backup = self.overwrite.get(), self.create_backup.get()
+        scope = f"更新日期  {start_date} 至 {end_date}\n场站  {'、'.join(workbooks)}（日前、实时）"
+        confirm = self.confirm_workbook_overwrite if overwrite else self.confirm_workbook_write
+        options = {} if overwrite else {"overwrite": False}
+        if not confirm(workbooks.values(), scope, backup=backup, **options):
             return
         self.clear_log()
         self.run_process(
@@ -226,8 +169,8 @@ class SpotPriceUpdatePage(ToolPage):
                 Path(self.guihu_workbook.get().strip()).expanduser(),
                 Path(self.tuolian_workbook.get().strip()).expanduser(),
                 Path(self.haifeng_workbook.get().strip()).expanduser(),
-                overwrite=self.overwrite.get(),
-                create_backup=self.create_backup.get(),
+                overwrite=overwrite,
+                create_backup=backup,
                 selected_stations=tuple(workbooks),
             ),
             action='run', cwd=self.paths.spot_price_update_dir,

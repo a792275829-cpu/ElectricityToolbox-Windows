@@ -161,7 +161,7 @@ def open_browser_context(playwright, *args, **kwargs):
         self.assertFalse(registry._wps_operation_lock.locked())
         task = self.call('tasks')[-1]
         self.assertEqual(task['state'], 'failed', task)
-        self.assertTrue(task['cancellable'])
+        self.assertFalse(task['cancellable'])
         self.assertIn('WPS_OPERATION_TIMEOUT', task['error'])
         self.assertTrue(any('正在等待 WPS 保存完成' in line for line in logs))
         self.call('shutdown', {'cancel': True})
@@ -218,7 +218,7 @@ def open_browser_context(playwright, *args, **kwargs):
         streamed = "".join(row["message"] for row in events["events"] if row["kind"] == "log")
         self.assertNotIn("Traceback", RemoteTaskError(task["error"], streamed).log_details)
 
-    def test_private_batch_upload_cancels_after_the_in_progress_batch(self):
+    def test_private_batch_upload_disables_cancel_while_external_write_runs(self):
         # Run a disposable Node uploader, never the real website uploader.
         from toolbox.runtime import ToolPaths
         uploader = ToolPaths(self.workspace).private_uploader
@@ -226,30 +226,32 @@ def open_browser_context(playwright, *args, **kwargs):
         marker = self.workspace / "batch-completed.txt"
         next_batch = self.workspace / "next-batch.txt"
         ready = self.workspace / "batch-started.txt"
+        release = self.workspace / "batch-release.txt"
         uploader.write_text(
             "import fs from 'node:fs';\n"
             "const cancel = process.env.TOOLBOX_TASK_CANCEL_FILE;\n"
             f"fs.writeFileSync({json.dumps(str(ready))}, cancel);\n"
-            "for (let i = 0; i < 300 && !fs.existsSync(cancel); i++) {\n"
+            f"for (let i = 0; i < 500 && !fs.existsSync({json.dumps(str(release))}); i++) {{\n"
             "  await new Promise(resolve => setTimeout(resolve, 20));\n"
             "}\n"
             f"fs.writeFileSync({json.dumps(str(marker))}, 'complete');\n"
             "if (fs.existsSync(cancel)) process.exit(130);\n"
-            f"fs.writeFileSync({json.dumps(str(next_batch))}, 'unexpected');\n", encoding="utf-8")
+            f"fs.writeFileSync({json.dumps(str(next_batch))}, 'retained');\n", encoding="utf-8")
         file = self.workspace / "sample.xlsx"
         file.write_bytes(b'isolated fixture')
         task_id = self.start(tool_id='private-batch-upload', values=dict(files=[str(file)]), confirmed=True)
         snapshot = next(task for task in self.call('tasks') if task['id'] == task_id)
-        self.assertTrue(snapshot['cancellable'])
+        self.assertFalse(snapshot['cancellable'])
         deadline = time.monotonic() + 10
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         self.assertTrue(ready.exists())
-        self.assertTrue(self.call('cancel', dict(task_id=task_id)))
+        self.assertFalse(self.call('cancel', dict(task_id=task_id)))
+        release.write_text('go', encoding='utf-8')
         result = self.finish(task_id)
-        self.assertEqual(result['state'], 'cancelled', result)
+        self.assertEqual(result['state'], 'succeeded', result)
         self.assertEqual(marker.read_text(), 'complete')
-        self.assertFalse(next_batch.exists())
+        self.assertEqual(next_batch.read_text(), 'retained')
         self.assertFalse(Path(ready.read_text(encoding="utf-8")).exists())
 
     def test_cli_login_errors_reach_snapshot_and_ui_classification(self):
@@ -385,11 +387,14 @@ def open_browser_context(playwright, *args, **kwargs):
             if pid is None and (target.parent / 'wps-chrome.pid').exists():
                 pid = int((target.parent / 'wps-chrome.pid').read_text())
             if pid and process_is_alive(pid):
-                from playwright.sync_api import sync_playwright
+                # 清理阶段仅作尽力而为的关闭，避免浏览器拒绝 CDP 连接时掩盖真正的用例结果。
                 try:
+                    from playwright.sync_api import sync_playwright
                     with sync_playwright() as playwright:
                         connection = playwright.chromium.connect_over_cdp(cdp, timeout=5000)
                         connection.new_browser_cdp_session().send('Browser.close')
+                except Exception:
+                    pass
                 finally:
                     deadline = time.monotonic() + 5
                     while process_is_alive(pid) and time.monotonic() < deadline:
@@ -397,6 +402,9 @@ def open_browser_context(playwright, *args, **kwargs):
                     if process_is_alive(pid):
                         subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'],
                             capture_output=True, **hidden_process_options())
+                        deadline = time.monotonic() + 5
+                        while process_is_alive(pid) and time.monotonic() < deadline:
+                            time.sleep(.05)
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)

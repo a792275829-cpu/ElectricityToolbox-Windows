@@ -29,19 +29,20 @@ _STATUS_ICON = {
 class DiagnosticCenterPanel(ttk.Frame):
     """常驻右侧的只读运行诊断摘要，不介入任何业务脚本。"""
 
-    def __init__(self, parent: tk.Misc, paths: ToolPaths) -> None:
-        super().__init__(parent, padding=(12, 10))
+    def __init__(self, parent: tk.Misc, paths: ToolPaths, *, show_title: bool = True) -> None:
+        super().__init__(parent, padding=(12, 10), style="Panel.TFrame")
         self.paths = paths
         self.report: DiagnosticReport | None = None
         self._summary_text = ""
         self._copy_feedback_id = None
         self._visible_checks: list[DiagnosticCheck] = []
 
-        header = ttk.Frame(self)
+        header = ttk.Frame(self, style="Panel.TFrame")
         header.pack(fill="x")
-        ttk.Label(header, text="运行诊断", style="PanelTitle.TLabel").pack(side="left")
-        self.refresh_button = ttk.Button(header, text="重新检查", command=self.refresh)
-        self.refresh_button.pack(side="right")
+        if show_title:
+            ttk.Label(header, text="运行诊断", style="PanelTitle.TLabel").pack(side="left")
+        self.refresh_button = ttk.Button(header, text="重新检查", command=self.refresh, style="GhostAction.TButton")
+        self.refresh_button.pack(side="right" if show_title else "left")
         self._environment_read = BackgroundRead(self)
         self._file_read = BackgroundRead(self)
         self._high_contrast = windows_high_contrast()

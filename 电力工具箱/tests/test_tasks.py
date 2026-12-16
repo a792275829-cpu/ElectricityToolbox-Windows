@@ -525,6 +525,31 @@ class TaskEngineTests(unittest.TestCase):
             if accepted:
                 self.assertEqual(TaskState.CANCELLED, engine.snapshot(task_id).state)
 
+    def test_completed_external_submission_keeps_result_after_cancel_race(self) -> None:
+        from toolbox.tasks import TaskEngine, TaskState
+
+        engine = TaskEngine()
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def worker(_token, _emit):
+            started.set()
+            release.wait(2)
+            return {"receipt": "已提交"}
+
+        task_id = engine.start_callable(
+            "外部写入", worker, on_done=lambda _snapshot: finished.set(),
+            replay={"tool_id": "group-upload", "action": "run", "values": {}},
+        )
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertTrue(engine.cancel(task_id))
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(2))
+        snapshot = engine.snapshot(task_id)
+        self.assertEqual(TaskState.SUCCEEDED, snapshot.state)
+        self.assertEqual({"receipt": "已提交"}, snapshot.result)
+
 
 class ErrorClassificationTests(unittest.TestCase):
     def test_errors_have_actionable_categories(self) -> None:

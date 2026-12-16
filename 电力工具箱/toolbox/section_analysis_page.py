@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from .ui.collapsible_summary import ConfigSummaryRow
+from .ui.file_list import FileListCard
+from .ui.tokens import CARD_GAP, SP_2, px
+from .ui.form import FormCard, FormRow, options_row, validate_rows
 from . import commands
 
 import webbrowser
@@ -7,13 +11,11 @@ import queue
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from toolbox_ui_palette import FORM_PADDING
 from toolbox_section_topology import applied_path
 from toolbox_log_console import user_error_text
-from toolbox_choices import SettingCheckbutton
 
 from .file_dialogs import FileDialogState
-from .page_support import add_path_row, confirm_clear_files, open_directory, show_file_list_scrollbar
+from .page_support import add_path_chip_row, confirm_clear_files, open_directory
 from .runtime import TaskRegistry, ToolPaths
 from .widgets import ToolPage
 from .workflows import number
@@ -56,76 +58,79 @@ class SectionAnalysisPage(ToolPage):
                 applied_path() if applied_path().exists() else paths.section_analysis_topology,
             ),
         )
-        files_frame = ttk.LabelFrame(self.content, text="节点电价文件（支持批量）", padding=FORM_PADDING)
-        files_frame.grid(row=0, column=0, sticky="ew")
-        files_frame.columnconfigure(0, weight=1)
-        file_actions = ttk.Frame(files_frame)
-        file_actions.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-        self.add_button = ttk.Button(file_actions, text="添加电价文件", command=self.add_files)
-        self.add_button.pack(side="left")
-        self.remove_button = ttk.Button(file_actions, text="移除选中", command=self.remove_selected)
-        self.remove_button.pack(side="left", padx=(8, 0))
-        self.clear_button = ttk.Button(file_actions, text="清空列表", command=self.clear_files)
-        self.clear_button.pack(side="left", padx=(8, 0))
-        self.listbox = tk.Listbox(files_frame, selectmode=tk.EXTENDED, height=4, width=1)
-        self.listbox.grid(row=1, column=0, sticky="ew")
-        scrollbar = ttk.Scrollbar(files_frame, orient="vertical", command=self.listbox.yview)
-        scrollbar.grid(row=1, column=1, sticky="ns")
-        self.file_count = tk.StringVar(self)
-        ttk.Label(file_actions, textvariable=self.file_count, style="Muted.TLabel").pack(
-            side="left", padx=(8, 0)
+        self.file_card = FileListCard(
+            self.content,
+            text="节点电价文件（支持批量）",
+            add=self.add_files,
+            changed=self._save_selected_files,
+            empty_prompt="点击添加日前或实时节点电价 Excel 文件",
         )
-        self.listbox.configure(yscrollcommand=scrollbar.set)
-        self._file_list_buttons = (self.remove_button, self.clear_button)
-        self.listbox.bind("<<ListboxSelect>>", lambda _event: self._refresh_file_count())
-        self.listbox.bind("<Delete>", lambda _event: self.remove_selected())
-        show_file_list_scrollbar(self.listbox, files_frame, row=3)
+        self.file_card.grid(row=0, column=0, sticky="ew")
         self.set_files(self.file_dialogs.last_files("section_analysis_input"))
 
-        settings = ttk.LabelFrame(self.content, text="分析设置", padding=FORM_PADDING)
-        settings.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        topology_button = add_path_row(
+        def summarize_section():
+            topo = Path(self.topology_path.get().strip() or "拓扑名单").name
+            out = Path(self.output_root.get().strip() or "Downloads").name
+            extra = " · 保留清洗表" if self.keep_processed.get() else ""
+            return f"拓扑 {topo} · 阈值 {self.threshold.get().strip() or '80'} · 输出至 {out}{extra}"
+
+        self.config_summary = ConfigSummaryRow(
+            self.content,
+            summary_fn=summarize_section,
+            watch=(self.topology_path, self.output_root, self.threshold, self.keep_processed),
+            relayout=self.refresh_viewport,
+        )
+        self.config_summary.grid(row=1, column=0, sticky="ew", pady=(px(self, SP_2), 0))
+        settings = self.config_summary.content
+        self.topology_button = add_path_chip_row(
             settings,
             row=0,
             label="拓扑名单",
             variable=self.topology_path,
             command=self.choose_topology,
-            button_text="选择文件",
+            required=True,
+            extra_action=("编辑拓扑", self.open_browser_editor),
         )
-        output_button = add_path_row(
+        self.output_button = add_path_chip_row(
             settings,
             row=1,
             label="结果目录",
             variable=self.output_root,
             command=self.choose_output_root,
-            button_text="选择目录",
+            kind="dir", writable=True, allow_new=True,
         )
-        self.browser_editor_button = ttk.Button(settings, text="编辑拓扑", command=self.open_browser_editor)
-        self.browser_editor_button.grid(row=0, column=3, sticky="w", padx=(8, 0), pady=5)
-        ttk.Label(settings, text="价差阈值（元/MWh，严格大于）").grid(row=2, column=0, sticky="w", pady=5)
-        ttk.Entry(settings, textvariable=self.threshold, width=12).grid(row=2, column=1, sticky="w", pady=5)
-        keep = SettingCheckbutton(settings, text="同时交付清洗工作簿", variable=self.keep_processed)
-        keep.grid(row=2, column=2, columnspan=2, sticky="w", pady=5)
+        self.browser_editor_button = self.topology_button.extra_action
+        threshold_row = FormRow(settings, 2, "价差阈值", required=True, hint="元/MWh，严格大于")
+        self.threshold_entry = entry = ttk.Entry(threshold_row.body, textvariable=self.threshold, width=12)
+        entry.form_row = threshold_row
+        entry.grid(row=0, column=0, sticky="w")
+
+        def validate_threshold():
+            try:
+                number(self.threshold.get(), "价差阈值")
+            except ValueError as error:
+                return entry, str(error)
+            return None, None
+
+        threshold_row.bind_fields((entry,), (self.threshold,), validate_threshold)
+        keep, = options_row(settings, row=3, label="输出选项",
+                            options=(("同时交付清洗工作簿", self.keep_processed),))
         self.run_button = ttk.Button(self.actions, text="开始分析", command=self.start_analysis)
-        self.run_button.pack(side="left")
         self.open_output_button = ttk.Button(
-            self.actions, text="打开结果目录",
+            self.actions, text="打开输出目录",
             command=lambda: open_directory(Path(self.output_root.get()).expanduser()),
         )
-        self.open_output_button.pack(side="left", padx=(8, 0))
+        self.output_button.use_footer_folder()
+        self._output_directory = self.output_button.folder_path
+        self.place_page_actions(self.run_button, self.open_output_button)
         self.register_busy_widgets(
-            self.add_button,
-            self.remove_button,
-            self.clear_button,
             self.run_button,
             self.browser_editor_button,
-            topology_button,
-            output_button,
+            self.topology_button,
+            self.output_button,
             keep,
-            *(child for child in settings.winfo_children() if isinstance(child, ttk.Entry)),
+            entry,
         )
-        if not self.files:
-            self.append_log("请添加日前或实时节点电价 Excel 后开始分析。")
 
     def confirm_close(self) -> bool:
         browser = getattr(self, '_browser_editor', None)
@@ -172,22 +177,17 @@ class SectionAnalysisPage(ToolPage):
         super().destroy()
 
     def set_files(self, paths: list[Path]) -> None:
+        self._reset_retry_label()
         self.files = list(paths)
-        self.listbox.delete(0, "end")
-        for path in self.files:
-            self.listbox.insert("end", f"{path.name} ({path.parent})")
-        self._refresh_file_count()
+        self.file_card.set_paths(self.files)
+
+    def _save_selected_files(self, paths):
+        self.set_files(paths)
+        self.file_dialogs.remember_files("section_analysis_input", self.files)
 
     def set_busy(self, busy: bool, status: str = "") -> None:
         super().set_busy(busy, status)
-        self.listbox.configure(state="disabled" if busy else "normal")
-        self._refresh_file_count()
-
-    def _refresh_file_count(self) -> None:
-        remove, clear = self._file_list_buttons
-        remove.state(["!disabled" if not self.busy and self.listbox.curselection() else "disabled"])
-        clear.state(["!disabled" if not self.busy and self.files else "disabled"])
-        self.file_count.set(f"{len(self.files)} 个文件" if self.files else "未添加文件")
+        self.file_card.set_busy(busy)
 
     def add_files(self) -> None:
         selected = filedialog.askopenfilenames(
@@ -196,33 +196,20 @@ class SectionAnalysisPage(ToolPage):
             filetypes=[("Excel 文件", "*.xlsx"), ("所有文件", "*.*")],
             parent=self,
         )
-        existing = {path.resolve() for path in self.files}
+        if not selected:
+            return
+        paths = {path.resolve(): path for path in self.files}
         for item in selected:
             path = Path(item)
-            if path.resolve() not in existing:
-                self.files.append(path)
-                self.listbox.insert("end", f"{path.name} ({path.parent})")
-                existing.add(path.resolve())
-        if selected:
-            self._refresh_file_count()
-            self.file_dialogs.remember_files("section_analysis_input", self.files)
+            paths.setdefault(path.resolve(), path)
+        self._save_selected_files(list(paths.values()))
 
     def remove_selected(self) -> None:
-        if self.busy:
-            return
-        indices = self.listbox.curselection()
-        for index in reversed(indices):
-            del self.files[index]
-            self.listbox.delete(index)
-        if indices:
-            self._refresh_file_count()
-            self.file_dialogs.remember_files("section_analysis_input", self.files)
+        self.file_card.remove_selected()
 
     def clear_files(self) -> None:
-        if self.busy or not confirm_clear_files(self, len(self.files)):
-            return
-        self.set_files([])
-        self.file_dialogs.remember_files("section_analysis_input", self.files)
+        if not self.busy and confirm_clear_files(self, len(self.files)):
+            self._save_selected_files([])
 
     def choose_topology(self) -> None:
         selected = filedialog.askopenfilename(
@@ -262,27 +249,32 @@ class SectionAnalysisPage(ToolPage):
                                          keep_processed=keep_processed)
 
     def start_analysis(self) -> None:
+        if self.busy or self._source_task_running():
+            return
         if not self.files:
             messagebox.showwarning("缺少文件", "请先添加至少一个节点电价 Excel。", parent=self)
             return
-        topology_path = Path(self.topology_path.get().strip()).expanduser()
-        if not topology_path.is_file():
-            messagebox.showerror("拓扑文件不存在", str(topology_path), parent=self)
+        if not validate_rows(self.topology_button, self.output_button, self.threshold_entry):
             return
+        topology_path = Path(self.topology_path.get().strip()).expanduser()
         output_root = Path(self.output_root.get().strip()).expanduser()
-        try:
-            threshold = number(self.threshold.get(), "价差阈值")
-        except ValueError as exc:
-            messagebox.showerror("价差阈值无效", str(exc), parent=self)
+        threshold = number(self.threshold.get(), "价差阈值")
+        selected_files = list(self.files)
+        keep_processed = self.keep_processed.get()
+        results = [output_root / result_html_name(source) for source in selected_files]
+        cleaned = [output_root / f"{source.stem}_500kV去重.xlsx" for source in selected_files] if keep_processed else []
+        existing = tuple(path for path in (*results, *cleaned) if path.exists())
+        if existing and not self.confirm_submission(
+            "覆盖已有断面分析结果", "确认覆盖并分析", (f"本次分析 {len(selected_files)} 份节点电价 Excel。",),
+            existing,
+        ):
             return
         try:
             output_root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self.log_console.append(str(exc), preview=False)
-            messagebox.showerror("无法创建结果目录", user_error_text(exc, fallback="请检查路径及访问权限。"), parent=self)
+            self.output_button.form_row.reject(user_error_text(exc, fallback="请检查路径及访问权限。"))
             return
-        selected_files = list(self.files)
-        keep_processed = self.keep_processed.get()
         self.clear_log()
         command = self.build_command(
             selected_files,
@@ -293,10 +285,11 @@ class SectionAnalysisPage(ToolPage):
         )
 
         def on_success(_code: int) -> None:
-            results = [output_root / result_html_name(source) for source in selected_files]
             existing = [path for path in results if path.is_file()]
-            cleaned = [output_root / f"{source.stem}_500kV去重.xlsx" for source in selected_files] if keep_processed else []
-            self.show_results(f"已找到 {len(existing)} / {len(results)} 份分析网页。", [*existing, *cleaned])
+            primary = existing[0] if len(results) == len(existing) == 1 else None
+            self.show_results(f"已找到 {len(existing)} / {len(results)} 份分析网页。",
+                              [*existing, *(path for path in cleaned if path.is_file())],
+                              primary=primary, labels={primary: "打开分析网页"} if primary else {})
             self.append_log(f"已生成 {len(existing)} 个分析网页。")
             if not self.open_results_automatically:
                 return

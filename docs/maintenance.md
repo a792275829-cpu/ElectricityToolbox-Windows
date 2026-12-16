@@ -36,11 +36,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start_source_test.ps1 -Smo
 npm --prefix desktop test                                              # 桌面前端 Vitest
 ```
 
-### 日常修改步骤
-1. 先跑 `git status --short`，保留用户已有改动；查 `docs/project-structure.md` 确认调用方、GUI 入口与载荷收录规则。
-2. 允许短期 `codex/*` 工作分支，`main` 为唯一长期集成主线。
-3. 按风险运行最小充分验证；用户可见变化记入 `CHANGELOG.md` 的 `[Unreleased]`，内部整理不凑条目。
-4. 仅在用户要求时提交/推送；只暂存本任务文件，推送后回读远端提交。
+日常改动遵循 [工作约定](../AGENTS.md)。修改文档后，除链接校验外还需运行 `.venv\Scripts\python.exe tools\run_tests.py --module test_maintenance_docs`，检查索引、白名单、篇幅和版本数量。
 
 ## 2. 上游对齐（按需执行）
 
@@ -71,6 +67,7 @@ npm --prefix desktop test                                              # 桌面�
   .venv\Scripts\python.exe packaging/windows/prune_build_archive.py --keep 1 --apply
   ```
 - **环境防误删**：`.toolbox/standalone-python` 可能是 `.venv` 基础解释器，`runtime/node` 为便携 Node，清理前须核对；复制/移动源码后重建 `.venv`，不手改 `pyvenv.cfg`。
+- **分享源码**建议导出所需 Git 提交。若需打包整个源码目录，先排除本地配置、缓存、日志和登录态，包括 `wps-auth-state.json`、`wps-browser-profile/` 以及其他模块独立的会话文件。
 
 ## 4. 正式发行 SOP（仅用户要求时执行）
 
@@ -81,10 +78,11 @@ Windows 版本单调递增，已公开的稳定版和暂停分发的版本都占
 - **MAJOR** 用于需要用户迁移的破坏性变更，例如工作区结构、受支持接口或运行平台边界变化。发布正文说明兼容性、迁移步骤和回退方式，首次升级使用完整包重设增量补丁基线。
 
 ### 4.1 发行命令序列
-1. 同步远端并回读：`git fetch origin main --tags`。整理 `CHANGELOG.md` 的 `[Unreleased]`（若已发布版本段落超过 8 个，滚动裁剪最旧段落，保留最近 5 个版本；更早历史与长篇发布稿由 Git 历史与 GitHub Releases 承载）。
+1. 同步远端并回读：`git fetch origin main --tags`。整理 `CHANGELOG.md` 的 `[Unreleased]`。
 2. 在短期分支执行版本同步与全量校验，提 PR 并等待 `windows` 检查。合并后等待该提交的 `main` push CI 通过，再从已回读的提交打附注标签：
    ```powershell
    .venv\Scripts\python.exe packaging/tauri/version.py set X.Y.Z --from-unreleased
+   # 校验前手动裁剪 CHANGELOG.md，仅保留 [Unreleased] 和最近 5 个已发布版本
    .venv\Scripts\python.exe packaging/tauri/version.py check --tag vX.Y.Z --require-notes
    .venv\Scripts\python.exe tools/run_tests.py full --strict
    npm --prefix desktop test

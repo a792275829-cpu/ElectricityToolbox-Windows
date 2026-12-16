@@ -22,7 +22,8 @@ from gd_price_forecast.future_inputs import (
     attach_forecast_snapshot, fetch_forecast_snapshot, validate_forecast_snapshot,
 )
 
-from toolbox_cancellation import checkpoint
+from toolbox_cancellation import TaskCancelled, checkpoint
+from toolbox_storage import prediction_filename
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MAX_FORECAST_DAYS = 15
@@ -122,6 +123,7 @@ def _recursive_prediction(
     prediction_dates: list[pd.Timestamp] | None = None,
     feature_options: dict[str, Any] | None = None,
     prepared_features: tuple[pd.DataFrame, pd.DataFrame] | None = None,
+    later_model: tuple[Any, float, dict[str, Any]] | None = None,
 ) -> pd.DataFrame:
     working = frame.copy()
     dates = prediction_dates or sorted(
@@ -135,6 +137,7 @@ def _recursive_prediction(
     outputs = []
     for index, day in enumerate(dates):
         checkpoint()
+        day_model, day_weight, day_options = later_model if index and later_model is not None else (model, blend_weight, options)
         if index == 0 and prepared_features is not None:
             X, identity = prepared_features
         else:
@@ -147,11 +150,11 @@ def _recursive_prediction(
                 if position:
                     start = min(start, historical_dates[max(0, position - 14)])
                 window = working.loc[working["日期"].between(start, day)]
-            X, _, identity = build_features(window, **options)
+            X, _, identity = build_features(window, **day_options)
         rows = identity["日期"].eq(day)
-        model_prediction = predict_model(model, X.loc[rows])
+        model_prediction = predict_model(day_model, X.loc[rows])
         baseline = X.loc[rows, "price_lag_1d"].to_numpy(dtype=float)
-        blended = np.where(np.isfinite(baseline), blend_weight * model_prediction + (1 - blend_weight) * baseline, model_prediction)
+        blended = np.where(np.isfinite(baseline), day_weight * model_prediction + (1 - day_weight) * baseline, model_prediction)
         working.loc[working["日期"].eq(day), TARGET] = blended
         part = identity.loc[rows].copy()
         part["模型预测"] = model_prediction
@@ -176,6 +179,7 @@ def run_pipeline(
     use_future_inputs: bool = True,
     future_snapshot: pd.DataFrame | None = None,
     snapshot_receipt: dict[str, Any] | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
     if not 1 <= forecast_days <= MAX_FORECAST_DAYS:
         raise ValueError(f"预测天数必须在 1 至 {MAX_FORECAST_DAYS} 之间")
@@ -200,17 +204,25 @@ def run_pipeline(
     snapshot_error_type = None
     verified_snapshot = None
     if use_future_inputs:
+        live_snapshot = (future_snapshot is None and snapshot_receipt is None
+                         and data_end.date() == datetime.now(ZoneInfo('Asia/Shanghai')).date())
         try:
-            if (future_snapshot is None and snapshot_receipt is None
-                    and data_end.date() == datetime.now(ZoneInfo('Asia/Shanghai')).date()):
+            if live_snapshot:
                 capture = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%dT%H%M%S%f')
                 future_snapshot, snapshot_receipt = fetch_forecast_snapshot(
-                    str(target_day.date()), output_dir / '预测日快照' / capture
+                    str(target_day.date()), output_dir / '预测日快照' / capture, config_path=config_path,
                 )
             verified_snapshot = validate_forecast_snapshot(future_snapshot, snapshot_receipt, str(target_day.date()))
         except ForecastNotPublished as exc:
             snapshot_error_type = type(exc).__name__
             fallback_reason = str(exc)
+        except TaskCancelled:
+            raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            if not live_snapshot:
+                raise
+            snapshot_error_type = type(exc).__name__
+            fallback_reason = f'实时供需快照抓取或核验失败（{snapshot_error_type}）'
     else:
         fallback_reason = '已禁用预测日供需抓取'
     published = verified_snapshot is not None
@@ -235,8 +247,8 @@ def run_pipeline(
     print(f'采用方案：{strategy}；训练窗口={months}个月；模型权重={weight:.0%}；预测天数={forecast_days}', flush=True)
     if not published:
         print(f'[降级告警] {fallback_reason}', flush=True)
-    if forecast_days > 1:
-        print('多日预测：D+2 起没有已发布供需，供需特征由模型填补，误差随天数放大', flush=True)
+    if published and forecast_days > 1:
+        print('D+1 使用已发布供需，D+2 起改用历史供需模型递推', flush=True)
     X_all, y_all, identity_all = build_features(frame, **feature_options)
     labeled = y_all.notna()
     X = X_all.loc[labeled].reset_index(drop=True)
@@ -266,9 +278,19 @@ def run_pipeline(
     final_train = training_indices(identity, y, target_day, months)
     checkpoint()
     final_model = fit_model(X.iloc[final_train], y.iloc[final_train], best_config)
+    later_model = None
+    if published and forecast_days > 1:
+        later_options = dict(exogenous_mode='lagged')
+        later_months = 3 if training_months in (None, 0) else months
+        later_weight = .25 if blend_weight is None else weight
+        later_X, later_y, later_identity = build_features(source, **later_options)
+        later_train = training_indices(later_identity, later_y, target_day, later_months)
+        checkpoint()
+        later_model = (fit_model(later_X.iloc[later_train], later_y.iloc[later_train], best_config),
+                       later_weight, later_options)
     future = _recursive_prediction(
         frame, final_model, weight, prediction_dates=prediction_dates, feature_options=feature_options,
-        prepared_features=(X_all, identity_all),
+        prepared_features=(X_all, identity_all), later_model=later_model,
     )
     expected_points = 96 * forecast_days
     if len(future) != expected_points or not np.isfinite(future['预测日前电价']).all():
@@ -285,6 +307,10 @@ def run_pipeline(
         'target_date': str(target_day.date()),
         'forecast_days': forecast_days,
         'target_dates': [str(day.date()) for day in prediction_dates],
+        'forecast_modes': {
+            str(day.date()): 'published' if index == 0 and published else 'lagged'
+            for index, day in enumerate(prediction_dates)
+        },
         'holdout_start': str(holdout_start.date()),
         'holdout_end': str(identity.iloc[holdout]['日期'].max().date()),
         'holdout_points': len(holdout),
@@ -296,7 +322,7 @@ def run_pipeline(
         'fallback_warning': None if published else f'[降级告警] {fallback_reason}',
         'snapshot_error_type': snapshot_error_type,
     }
-    name = "D+1日前电价.xlsx" if forecast_days == 1 else f"D+1至D+{forecast_days}日前电价.xlsx"
+    name = prediction_filename(forecast_days)
     operational_path = output_dir / name
     checkpoint()
     write_price_workbook(operational_path, future)
@@ -334,7 +360,9 @@ def main() -> None:
         if args.fetch_future_inputs:
             if as_of != datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat():
                 raise ValueError('实时快照只适用于当天基准日；历史回测必须使用历史归档快照')
-            snapshot,_=fetch_forecast_snapshot(str((pd.Timestamp(as_of)+pd.Timedelta(days=1)).date()),output/'预测日快照')
+            target = str((pd.Timestamp(as_of) + pd.Timedelta(days=1)).date())
+            snapshot, receipt = fetch_forecast_snapshot(target, output / '预测日快照', config_path=args.config)
+            snapshot = validate_forecast_snapshot(snapshot, receipt, target)
         print(json.dumps(run_comparison(master_workbook,
                                        output,as_of=as_of,future_snapshot=snapshot), ensure_ascii=False, indent=2))
         return
@@ -347,6 +375,7 @@ def main() -> None:
                 training_months=args.training_months,
                 as_of=as_of,
                 use_future_inputs=not args.historical_only,
+                config_path=args.config,
             ),
             ensure_ascii=False,
             indent=2,

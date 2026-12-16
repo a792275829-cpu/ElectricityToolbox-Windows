@@ -79,7 +79,7 @@ class NativeLayerTests(unittest.TestCase):
                 self.assertFalse(page.busy)
                 self.assertIn('REMOTE_UI_SAMPLE_OK', page.log_console.contents())
                 self.assertEqual(page.status_var.get(), '已完成')
-                self.assertIn('已导出 1 份', page.result_message.cget('text'))
+                self.assertIn('上网电量导出完成 · 输出 1 个文件', page.result_message.cget('text'))
                 with patch.object(page, '_open_result_path') as open_result:
                     page.result_single.invoke()
                 open_result.assert_called_once_with(output.resolve())

@@ -84,6 +84,7 @@ def forecast_fields(day):
         field("prediction_output_dir", "预测输出目录（留空使用现有配置）", "directory"),
         TRAINING_MONTHS.form_field(),
         FORECAST_DAYS.form_field(),
+        field("historical_only", "仅用历史供需", "boolean", False),
     ]
 
 

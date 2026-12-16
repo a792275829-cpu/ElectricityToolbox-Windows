@@ -49,16 +49,16 @@ class UiRefreshTests(unittest.TestCase):
         task = TaskSnapshot("task", "导出电量", TaskState.RUNNING)
         self.registry._snapshots[task.task_id] = task
         center = TaskCenter(self.root, self.registry)
-        center.listbox.selection_set(0)
-        with patch.object(center.listbox, "delete", wraps=center.listbox.delete) as delete:
+        center.table.selection_set("task")
+        with patch.object(center.table, "delete", wraps=center.table.delete) as delete:
             for _ in range(5):
                 center._refresh()
         delete.assert_not_called()
-        self.assertEqual((0,), center.listbox.curselection())
+        self.assertEqual(("task",), center.table.selection())
         self.registry._snapshots[task.task_id] = task.transition(TaskState.SUCCEEDED)
         center._refresh()
-        self.assertIn("完成", center.listbox.get(0))
-        self.assertEqual("disabled", str(center.cancel_button.cget("state")))
+        self.assertIn("完成", center.table.set(center.table.get_children()[0], "status"))
+        self.assertTrue(center.cancel_button.instate(["disabled"]))
 
     def test_task_center_subscribes_and_stops_timer_when_idle(self) -> None:
         import threading
@@ -70,7 +70,7 @@ class UiRefreshTests(unittest.TestCase):
         self.registry.start_callable("样本任务", lambda *_: release.wait(3))
         try:
             self.root.update()
-            self.assertIn("运行中", center.listbox.get(0))
+            self.assertIn("运行中", center.table.set(center.table.get_children()[0], "status"))
             self.assertIsNotNone(center._after_id)
         finally:
             release.set()
@@ -78,36 +78,34 @@ class UiRefreshTests(unittest.TestCase):
         while center._after_id is not None and time.monotonic() < deadline:
             self.root.update()
             time.sleep(.02)
-        self.assertIn("已完成", center.listbox.get(0))
+        self.assertIn("已完成", center.table.set(center.table.get_children()[0], "status"))
         self.assertIsNone(center._after_id)
 
     def test_cancellation_permission_change_still_updates_button(self) -> None:
         task = TaskSnapshot("task", "写入数据", TaskState.RUNNING)
         self.registry._snapshots[task.task_id] = task
         center = TaskCenter(self.root, self.registry)
-        center.listbox.selection_set(0)
+        center.table.selection_set("task")
         center._sync_cancel_state()
-        self.assertEqual("normal", str(center.cancel_button.cget("state")))
+        self.assertFalse(center.cancel_button.instate(["disabled"]))
         self.registry._snapshots[task.task_id] = task.transition(TaskState.RUNNING, cancellable=False)
         center._refresh()
-        self.assertEqual("disabled", str(center.cancel_button.cget("state")))
+        self.assertTrue(center.cancel_button.instate(["disabled"]))
 
     def test_description_reflow_only_happens_when_width_changes(self) -> None:
         from toolbox.widgets import ToolPage
 
         page = ToolPage(self.root, registry=self.registry, description="页面说明")
-        # 没有视口时退回事件宽度；换行宽度比控件宽度小一圈，避免说明文字自己
-        # 把页面撑到需要横向滚动条。
+        # 独立页面按页头实际宽度换行，同一宽度不重复配置标签。
         with patch.object(page.description_label, "configure", wraps=page.description_label.configure) as configure:
-            page._resize_description(SimpleNamespace(width=608))
-            page._resize_description(SimpleNamespace(width=608))
-            configure.assert_called_once_with(wraplength=564)
-            page._resize_description(SimpleNamespace(width=508))
+            page._fit_description(608)
+            page._fit_description(608)
+            configure.assert_called_once_with(text="页面说明", wraplength=608)
+            page._fit_description(508)
             self.assertEqual(2, configure.call_count)
-            self.assertEqual(464, int(page.description_label.cget("wraplength")))
-            page._resize_description(SimpleNamespace(width=2000))
-        # 宽窗口不再继续放宽，避免说明文字把页面撑得比设计宽度更大。
-        self.assertEqual(820, int(page.description_label.cget("wraplength")))
+            self.assertEqual(508, int(page.description_label.cget("wraplength")))
+            page._fit_description(2000)
+        self.assertEqual(2000, int(page.description_label.cget("wraplength")))
 
     def test_viewport_coalesces_canvas_size_changes(self) -> None:
         from toolbox.ui.viewport import Viewport
@@ -382,7 +380,7 @@ class UiRefreshTests(unittest.TestCase):
         error.assert_called_once()
         self.assertEqual(names[2], app.current_page)
         self.assertTrue(app.pages[names[2]].winfo_exists())
-        self.assertEqual(f"当前模块 · {names[2]}", app.status_var.get())
+        self.assertEqual(f"数据采集 / {names[2]}", app.status_var.get())
 
     def test_leaving_wps_before_import_pauses_loading_and_return_imports_only_once(self):
         from toolbox.pages import WpsWriterPage
@@ -525,16 +523,19 @@ class ContentLabelWrapTests(unittest.TestCase):
         self.page.destroy()
         self.root.destroy()
 
-    def test_unwrapped_labels_follow_viewport_with_floor_and_cap(self) -> None:
+    def test_unwrapped_labels_follow_the_available_viewport_width(self) -> None:
+        from toolbox.ui.tokens import CARD_PAD, PAGE_PAD, SP_2, px
+
+        inset = px(self.page, 2 * (PAGE_PAD + CARD_PAD + SP_2))
         self.page._fit_content_labels()
-        self.assertEqual(700, int(self.plain.cget("wraplength")))
+        self.assertEqual(900 - inset, int(self.plain.cget("wraplength")))
         self.assertEqual(520, int(self.fixed.cget("wraplength")))
         self.width = 500
         self.page._fit_content_labels()
-        self.assertEqual(400, int(self.plain.cget("wraplength")))
+        self.assertEqual(500 - inset, int(self.plain.cget("wraplength")))
         self.width = 200
         self.page._fit_content_labels()
-        self.assertEqual(240, int(self.plain.cget("wraplength")))
+        self.assertEqual(200 - inset, int(self.plain.cget("wraplength")))
         self.assertEqual(520, int(self.fixed.cget("wraplength")))
 
     def test_repeated_fit_does_not_reconfigure_without_a_width_change(self) -> None:

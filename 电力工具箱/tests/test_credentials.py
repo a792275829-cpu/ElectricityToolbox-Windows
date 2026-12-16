@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import tkinter as tk
 from types import SimpleNamespace
 import unittest
@@ -211,6 +212,7 @@ class CredentialsPanelTests(unittest.TestCase):
         self.root.withdraw()
 
     def tearDown(self):
+        self.root.update_idletasks()
         self.root.destroy()
         gc.collect()
 
@@ -279,9 +281,10 @@ class CredentialsPanelTests(unittest.TestCase):
             self.assertEqual(panel.winfo_reqheight(), baseline)
             panel.destroy()
 
-    def test_app_places_account_below_tasks_without_clipping(self):
+    def test_app_switches_from_tasks_to_account_without_clipping(self):
         from toolbox.app import PAGE_NAMES, ToolboxApp
 
+        self.root.update_idletasks()
         self.root.destroy()
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch("toolbox.app.windows_work_area", return_value=(0, 0, 1280, 720)):
@@ -292,19 +295,34 @@ class CredentialsPanelTests(unittest.TestCase):
             app.update()
             panel = app.credentials_panel
             self.assertEqual(panel.master, app.task_center.master)
-            self.assertLess(int(app.task_center.grid_info()["row"]), int(panel.grid_info()["row"]))
-            self.assertLess(int(panel.grid_info()["row"]), int(app.diagnostic_center.grid_info()["row"]))
-            self.assertGreater(app.task_center.listbox.winfo_height(), 20)
-            canvas = app.right_rail.canvas
-            bottom = canvas.winfo_rooty() + canvas.winfo_height()
-            self.assertLessEqual(bottom, app.status_bar.winfo_rooty())
+            self.assertTrue(app.task_center._compact_empty_label.winfo_viewable())
+            completed = threading.Event()
+            app.registry.start_callable("布局测试", lambda _token, _emit: None,
+                                        on_done=lambda _snapshot: completed.set())
+            self.assertTrue(completed.wait(timeout=2))
+            app.task_center._refresh()
+            app.update()
+            self.assertGreater(app.task_center.table.winfo_height(), 20)
+            app.show_credentials()
+            app.update()
+            self.assertFalse(app.task_center.winfo_manager())
+            self.assertTrue(panel.winfo_viewable())
+            popover = app.utility_popover
+            bottom = popover.winfo_rooty() + popover.winfo_height()
+            self.assertLessEqual(bottom, app.winfo_rooty() + app.winfo_height())
             self.assertLessEqual(panel.winfo_rooty() + panel.winfo_height(), bottom)
+            popover.tabs["诊断"].invoke()
+            app.update()
+            self.assertFalse(panel.winfo_manager())
+            viewport = popover._diagnostics_viewport
+            canvas = viewport.canvas
+            bottom = canvas.winfo_rooty() + canvas.winfo_height()
             if app.diagnostic_center.winfo_rooty() + app.diagnostic_center.winfo_height() > bottom:
-                self.assertTrue(app.right_rail.vertical.winfo_ismapped())
+                self.assertTrue(viewport.vertical.winfo_ismapped())
                 canvas.yview_moveto(1)
                 app.update_idletasks()
-            self.assertGreaterEqual(app.diagnostic_center.winfo_rooty(), canvas.winfo_rooty())
-            self.assertLessEqual(app.diagnostic_center.winfo_rooty() + app.diagnostic_center.winfo_height(), bottom)
+            self.assertLessEqual(app.diagnostic_center.winfo_rooty() + app.diagnostic_center.winfo_height(), bottom + 1)
+            app.show_credentials()
             panel.username_var.set("last-edit")
             panel.password_var.set("secret")
             # Close before the debounce fires still persists a complete edit.

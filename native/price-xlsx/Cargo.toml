@@ -1,6 +1,6 @@
 [package]
 name = "toolbox-price-xlsx"
-version = "0.1.48"
+version = "0.1.49"
 edition = "2021"
 
 [[bin]]

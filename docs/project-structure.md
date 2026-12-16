@@ -49,7 +49,7 @@ Windows 桌面应用：Rust/Tauri 外壳 + 原生 Tkinter 界面 + Python 业务
 | `spot-price` | `现货价格更新/` | `update_spot_prices.py` |
 | `transaction-info` | `交易系统信息更新/` | `update_transaction_info.py` |
 | `power-benefit` | `功率调整收益统计表更新/` | `update_power_benefit.py` |
-| `guangdong-price` | `广东电价预测/` | `train_d1_forecast.py`（D+1~D+15 递推） |
+| `guangdong-price` | `广东电价预测/` | `train_d1_forecast.py`（D+1~D+15 递推，可仅用历史供需） |
 | `trade-analysis` | `电力工具脚本/电力交易分析工具/` | `generate_electricity_report.py` |
 | `section-analysis` | `500kV断面分析/` | 分析入口 + 浏览器拓扑编辑 |
 | `daily-pdf-parser` | `广东运行日报PDF解析/` | `run_daily_pdf_parser.py` |
@@ -59,6 +59,10 @@ Windows 桌面应用：Rust/Tauri 外壳 + 原生 Tkinter 界面 + Python 业务
 | `group-upload` | `集团每日上传/` | `upload_daily_report.py` |
 | `private-batch-upload` | `电力工具脚本/private-data-uploader-tool/` | `scripts/upload-private-data.mjs`（Node） |
 | `wps-writer` | `wps自动/` | `wps_excel_to_kdocs_gui.py` |
+
+上表各工具的正文由 `toolbox/app.py` 的工作区视口承载，固定操作和日志由 `toolbox/widgets.py` 的 `ToolPage` 管理。`wps-writer` 通过 `WpsWriterPage` 延迟嵌入 `WpsWriterFrame`。该框架管理自己的日志，并把工作台内的执行栏放在视口下方。
+
+顶部工具条与右栏入口由 `toolbox/ui/toolbar.py` 和 `toolbox/app.py` 管理。任务筛选、结构化列表与选中详情由 `toolbox/ui/task_center.py` 管理。表单与界面尺寸分别复用 `toolbox/ui/form.py` 和 `toolbox/ui/tokens.py`，多文件清单与预览分别复用 `toolbox/ui/file_list.py` 和 `toolbox/ui/preview.py`。日期、路径行与写入确认从 `toolbox/page_support.py` 接入原有页面。
 
 > `500kV断面分析/500kV节点拓扑.md` 属于 `prepare_payload.py` 的 `REQUIRED_RUNTIME_ASSETS` 运行时强依赖数据文件，不可移动或改写格式。
 

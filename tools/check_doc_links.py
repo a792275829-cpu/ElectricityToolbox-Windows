@@ -64,8 +64,7 @@ def markdown_anchors(path: Path, cache: dict[Path, set[str]] | None = None) -> s
     return anchors
 
 
-def missing_links(path: Path, anchor_cache: dict[Path, set[str]] | None = None):
-    cache = anchor_cache if anchor_cache is not None else {}
+def relative_links(path: Path):
     fence = ""
     for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
         boundary = FENCE.match(line)
@@ -87,26 +86,36 @@ def missing_links(path: Path, anchor_cache: dict[Path, set[str]] | None = None):
             if not target.path and not target.fragment:
                 continue
             resolved_target = path if not target.path else (path.parent / unquote(target.path))
-            if not resolved_target.exists():
-                yield number, raw
-                continue
-            if target.fragment and resolved_target.is_file() and resolved_target.suffix.lower() == ".md":
-                fragment = unquote(target.fragment).lower()
-                if fragment not in markdown_anchors(resolved_target, cache):
-                    yield number, f"{raw} (missing anchor #{fragment})"
+            yield number, raw, resolved_target, unquote(target.fragment).lower()
+
+
+def missing_links(path: Path, anchor_cache: dict[Path, set[str]] | None = None):
+    cache = anchor_cache if anchor_cache is not None else {}
+    for number, raw, target, fragment in relative_links(path):
+        if not target.exists():
+            yield number, raw
+        elif fragment and target.is_file() and target.suffix.lower() == ".md":
+            if fragment not in markdown_anchors(target, cache):
+                yield number, f"{raw} (missing anchor #{fragment})"
+
+
+def git_visible_markdown_files() -> list[str]:
+    listed = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(icase)*.md"],
+        cwd=ROOT,
+    ).decode("utf-8")
+    return sorted(
+        filename
+        for filename in set(filter(None, listed.split("\0")))
+        if (ROOT / PurePosixPath(filename)).is_file()
+    )
 
 
 def main() -> int:
-    listed = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"],
-        cwd=ROOT,
-    ).decode("utf-8")
     count = failures = 0
     anchor_cache: dict[Path, set[str]] = {}
-    for filename in sorted(set(filter(None, listed.split("\0")))):
+    for filename in git_visible_markdown_files():
         path = ROOT / PurePosixPath(filename)
-        if not path.is_file():
-            continue
         count += 1
         for number, target in missing_links(path, anchor_cache):
             print(f"{filename}:{number}: broken relative link or anchor: {target}")

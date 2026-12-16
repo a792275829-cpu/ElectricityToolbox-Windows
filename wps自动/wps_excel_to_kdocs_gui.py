@@ -37,7 +37,8 @@ from wps自动.wps_operations import (
     select_managed_cdp_url,
     update_recent_urls,
 )
-from toolbox_ui_palette import FORM_PADDING
+from 电力工具箱.toolbox.ui.form import FormRow
+from 电力工具箱.toolbox.ui.tokens import CARD_PAD, SP_1, SP_2, SP_3, px
 from toolbox_file_button import FileSelectButton
 from toolbox_file_dialogs import FileDialogState
 from toolbox_background_read import BackgroundRead
@@ -70,10 +71,11 @@ def configure_wps_tree_style(widget: tk.Misc) -> str:
     return "Wps.Treeview"
 
 
-def center_window(window: tk.Toplevel | tk.Tk, width: int | None = None, height: int | None = None) -> None:
+def center_window(window: tk.Toplevel | tk.Tk, width: int | None = None, height: int | None = None,
+                  *, natural_size: bool = False) -> None:
     window.update_idletasks()
-    actual_width = width or window.winfo_width() or window.winfo_reqwidth()
-    actual_height = height or window.winfo_height() or window.winfo_reqheight()
+    actual_width = width or max(window.winfo_width(), window.winfo_reqwidth())
+    actual_height = height or max(window.winfo_height(), window.winfo_reqheight())
     work_area = windows_work_area()
     left, top, screen_width, screen_height = work_area or (
         0, 0, window.winfo_screenwidth(), window.winfo_screenheight()
@@ -82,7 +84,8 @@ def center_window(window: tk.Toplevel | tk.Tk, width: int | None = None, height:
     actual_height = min(actual_height, max(480, screen_height - 80))
     x = left + max(0, (screen_width - actual_width) // 2)
     y = top + max(0, (screen_height - actual_height) // 2)
-    window.geometry(f"{actual_width}x{actual_height}{x:+d}{y:+d}")
+    size = "" if natural_size else f"{actual_width}x{actual_height}"
+    window.geometry(f"{size}{x:+d}{y:+d}")
 
 
 class RegionDialog(tk.Toplevel):
@@ -96,10 +99,12 @@ class RegionDialog(tk.Toplevel):
         sheet_provider=None,
     ):
         super().__init__(parent)
+        self.withdraw()
         self.title(title)
         self.resizable(False, False)
         self.result: RegionRow | None = None
         self.fields = {}
+        self.form_rows = {}
 
         self.vars = {
             "source_sheet": tk.StringVar(value=initial.source_sheet if initial else ""),
@@ -118,19 +123,26 @@ class RegionDialog(tk.Toplevel):
             ("目标起始单元格", "target_start"),
             ("目标结束单元格", "target_end"),
         ]
+        body = ttk.Frame(self, padding=px(self, CARD_PAD), style="Panel.TFrame")
+        body.pack(fill="both", expand=True)
         for row, (label, key) in enumerate(labels):
-            ttk.Label(self, text=label).grid(row=row, column=0, padx=10, pady=6, sticky="w")
+            form = self.form_rows[key] = FormRow(body, row, label, required=True)
             if key == "source_sheet":
-                entry = ttk.Combobox(self, textvariable=self.vars[key], values=local_sheets or [], width=30)
+                entry = ttk.Combobox(form.body, textvariable=self.vars[key], values=local_sheets or [], width=30)
             elif key == "target_sheet":
-                entry = ttk.Combobox(self, textvariable=self.vars[key], values=online_sheets or [], width=30)
+                entry = ttk.Combobox(form.body, textvariable=self.vars[key], values=online_sheets or [], width=30)
             else:
-                entry = ttk.Entry(self, textvariable=self.vars[key], width=44)
+                entry = ttk.Entry(form.body, textvariable=self.vars[key], width=44)
             if sheet_provider is not None and key in {"source_sheet", "target_sheet"}:
                 entry.configure(postcommand=lambda widget=entry, field=key:
                                 widget.configure(values=sheet_provider(field)))
-            entry.grid(row=row, column=1, padx=10, pady=6, sticky="ew")
+            entry.grid(row=0, column=0, sticky="ew")
             self.fields[key] = entry
+
+            def validate(field=entry, variable=self.vars[key], name=label):
+                return (None, None) if variable.get().strip() else (field, f"请填写{name}。")
+
+            form.bind_fields((entry,), (self.vars[key],), validate)
 
         if not initial:
             if local_sheets:
@@ -138,17 +150,19 @@ class RegionDialog(tk.Toplevel):
             if online_sheets:
                 self.vars["target_sheet"].set(online_sheets[0])
 
-        button_frame = ttk.Frame(self)
-        button_frame.grid(row=len(labels), column=0, columnspan=2, padx=10, pady=10, sticky="e")
-        ttk.Button(button_frame, text="确定", command=self.on_ok, style="Primary.TButton").pack(side="left", padx=4)
-        ttk.Button(button_frame, text="取消", command=self.destroy).pack(side="left", padx=4)
+        button_frame = ttk.Frame(body, style="Panel.TFrame")
+        button_frame.grid(row=len(labels), column=0, columnspan=2, pady=(px(self, SP_3), 0), sticky="e")
+        ttk.Button(button_frame, text="确定", command=self.on_ok, style="WorkspacePrimary.TButton").pack(side="left", padx=px(self, SP_1))
+        ttk.Button(button_frame, text="取消", command=self.destroy).pack(side="left", padx=px(self, SP_1))
 
         self.bind("<Return>", lambda _event: self.on_ok())
         self.bind("<Escape>", lambda _event: self.destroy())
-        self.transient(parent)
+        self.transient(parent.winfo_toplevel())
+        center_window(self, natural_size=True)
+        self.deiconify()
+        if not self.winfo_viewable():
+            self.wait_visibility()
         self.grab_set()
-        center_window(self)
-        self.wait_visibility()
         self.fields["source_sheet"].focus_set()
         self.wait_window(self)
 
@@ -162,8 +176,9 @@ class RegionDialog(tk.Toplevel):
             target_end=self.vars["target_end"].get().strip(),
         )
         if not all([row.source_sheet, row.source_start, row.source_end, row.target_sheet, row.target_start, row.target_end]):
-            messagebox.showerror("写入区域未填完整", "请填写来源和目标的工作表、起始单元格及结束单元格。", parent=self)
-            next(entry for key, entry in self.fields.items() if not getattr(row, key)).focus_set()
+            key = next(key for key in self.fields if not getattr(row, key))
+            self.form_rows[key].validate()
+            self.form_rows[key].focus(self.fields[key])
             return
         self.result = row
         self.destroy()
@@ -288,7 +303,7 @@ class DocumentConfigDialog(tk.Toplevel):
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
 
-        docs = ttk.LabelFrame(root, text="来源与目标", padding=FORM_PADDING)
+        docs = ttk.LabelFrame(root, text="来源与目标", padding=px(self, CARD_PAD))
         docs.grid(row=0, column=0, sticky="ew")
         ttk.Label(docs, text="配置名称（可选）").grid(row=0, column=0, padx=8, pady=6, sticky="w")
         self.name_entry = ttk.Entry(docs, textvariable=self.config_name)
@@ -344,7 +359,7 @@ class DocumentConfigDialog(tk.Toplevel):
         }
         self._show_source_fields()
 
-        regions_frame = ttk.LabelFrame(root, text="写入区域", padding=FORM_PADDING)
+        regions_frame = ttk.LabelFrame(root, text="写入区域", padding=px(self, CARD_PAD))
         regions_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
         toolbar = ttk.Frame(regions_frame)
         toolbar.pack(fill="x", padx=8, pady=(8, 0))
@@ -810,11 +825,14 @@ class WpsWriterFrame(ttk.Frame):
         self.browser_endpoint_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self.worker: threading.Thread | None = None
         self._operation_token: CancellationToken | None = None
+        self._operation_cancellable = False
+        self.overwrite_selected = tk.BooleanVar(master=self, value=False)
         self.browser_worker: threading.Thread | None = None
         self.configs: list[DocumentConfig] = []
         self._config_load_error: WpsConfigError | None = None
         self._drain_after_id: str | None = None
         self._viewport_width_binding = None
+        self._fixed_execution_parent = getattr(parent, "fixed_execution_parent", None)
         self._login_poll_after_id: str | None = None
         self._pending_login = False
         self._pending_login_url: str | None = None
@@ -841,7 +859,8 @@ class WpsWriterFrame(ttk.Frame):
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1, minsize=DOCUMENT_CONFIGS_MIN_HEIGHT)
 
-        file_frame = ttk.LabelFrame(root, text="浏览器连接", padding=FORM_PADDING)
+        card_padding = px(self, CARD_PAD)
+        file_frame = ttk.LabelFrame(root, text="浏览器连接", padding=card_padding)
         file_frame.grid(row=0, column=0, sticky="ew")
 
         browser_actions = ttk.Frame(file_frame)
@@ -897,7 +916,7 @@ class WpsWriterFrame(ttk.Frame):
         file_frame.bind("<Configure>", resize_browser_labels)
         file_frame.columnconfigure(0, weight=1)
 
-        mapping_frame = ttk.LabelFrame(root, text="写入配置", padding=FORM_PADDING)
+        mapping_frame = ttk.LabelFrame(root, text="写入配置", padding=card_padding)
         mapping_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
         mapping_frame.columnconfigure(0, weight=1)
         mapping_frame.rowconfigure(1, weight=1)
@@ -937,6 +956,23 @@ class WpsWriterFrame(ttk.Frame):
         )
         self.more_config_button.grid(row=0, column=1, sticky="w", padx=(4, 0))
         self.more_config_button.bind("<Down>", lambda _event: self.more_config_button.invoke())
+        viewport = getattr(self.winfo_toplevel(), "page_viewport", None)
+        sort_on_first_row = None
+
+        def fit_mapping_toolbar(event):
+            nonlocal sort_on_first_row
+            width = event.width
+            if viewport is not None:
+                width = viewport.canvas.winfo_width() - 2 * (self.master.winfo_x() + card_padding + 8)
+            required = sum(widget.winfo_reqwidth() for widget in (
+                self.mapping_primary_toolbar, self.more_config_button, self.mapping_sort_toolbar)) + 16
+            fits = width >= required
+            if fits != sort_on_first_row:
+                sort_on_first_row = fits
+                self.mapping_sort_toolbar.grid_configure(row=0 if fits else 1, column=3 if fits else 0,
+                                                         columnspan=1 if fits else 4, pady=(0, 0) if fits else (4, 0))
+
+        self.mapping_toolbar.bind("<Configure>", fit_mapping_toolbar)
 
         # The table owns horizontal scrolling. Its column widths must not
         # propagate into the tool page and widen the toolbox's outer viewport.
@@ -998,53 +1034,63 @@ class WpsWriterFrame(ttk.Frame):
         self.tree.bind("<Delete>", lambda _event: not self._operation_token and self.remove_config())
         self.tree.bind("<<TreeviewSelect>>", lambda _event: self.update_selection_status())
 
-        self.execution_toolbar = ttk.Frame(root)
-        self.execution_toolbar.grid(row=2, column=0, sticky="ew", pady=(12, 0))
-        self.execution_toolbar.columnconfigure(3, weight=1)
+        self.execution_toolbar = ttk.Frame(self._fixed_execution_parent or root, style="ActionStrip.TFrame",
+                                          padding=(px(self, SP_2), px(self, SP_1)))
+        if self._fixed_execution_parent is None:
+            self.execution_toolbar.grid(row=2, column=0, sticky="ew", pady=(px(self, SP_3), 0))
+        else:
+            self.bind("<Map>", self._map_fixed_execution, add="+")
+            self.bind("<Unmap>", self._map_fixed_execution, add="+")
+        self.execution_toolbar.columnconfigure(0, weight=1)
         self.selection_status = tk.StringVar(master=self, value="选择要预览或写入的配置。")
         selection_label = ttk.Label(
             self.execution_toolbar,
             textvariable=self.selection_status,
-            style="Muted.TLabel", wraplength=360,
+            style="Muted.TLabel", wraplength=px(self, 360),
         )
-        selection_label.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        selection_label.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, px(self, SP_1)))
+        self.overwrite_check = ttk.Checkbutton(
+            self.execution_toolbar, text="覆盖目标已有值与公式", variable=self.overwrite_selected,
+        )
+        self.overwrite_check.grid(row=3, column=0, columnspan=4, sticky="w", pady=(px(self, SP_1), 0))
         preview_button = self.preview_button = ttk.Button(self.execution_toolbar, text="预览", command=self.preview)
-        preview_button.grid(row=1, column=0, sticky="w", padx=(0, 8))
+        preview_button.grid(row=1, column=2, sticky="e", padx=(0, px(self, SP_2)))
         write_button = self.write_button = ttk.Button(
-            self.execution_toolbar, text="开始写入", command=self.write, style="Primary.TButton"
+            self.execution_toolbar, text="开始写入", command=self.write, style="WorkspacePrimary.TButton"
         )
-        write_button.grid(row=1, column=1, sticky="w")
+        write_button.grid(row=1, column=3, sticky="e")
         self.cancel_button = ttk.Button(
-            self.execution_toolbar, text="取消任务", command=self.cancel_operation, state="disabled"
+            self.execution_toolbar, text="取消任务", command=self.cancel_operation,
+            state="disabled", style="Danger.TButton"
         )
-        self.cancel_button.grid(row=1, column=2, sticky="w", padx=(8, 0))
+        self.cancel_button.grid(row=1, column=1, sticky="e", padx=(0, px(self, SP_2)))
         self.cancel_button.grid_remove()
         self.operation_progress = ttk.Progressbar(self.execution_toolbar, mode="indeterminate")
-        self.operation_progress.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(5, 0))
+        self.operation_progress.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(px(self, SP_1), 0))
         self.operation_progress.grid_remove()
 
         self.log_console = LogConsole(
             root, module="WPS写入工具", directory=LOG_DIR / "runs", compact=True, show_status=False
         )
         self.execution_status = ttk.Label(
-            self.execution_toolbar, textvariable=self.log_console.status, wraplength=160,
+            self.execution_toolbar, textvariable=self.log_console.status, wraplength=px(self, 160),
         )
-        self.execution_status.grid(row=1, column=3, sticky="w", padx=(8, 0))
-
-        viewport = getattr(self.winfo_toplevel(), "page_viewport", None)
+        self.execution_status.grid(row=1, column=0, sticky="w", padx=(0, px(self, SP_2)))
 
         def fit_execution_labels(event):
             width = event.width
-            if viewport is not None:
+            if viewport is not None and self._fixed_execution_parent is None:
                 if not self.winfo_ismapped():
                     return
                 # The toolbar can stay wider than the viewport when its own
                 # wrapped label is the control keeping the form from shrinking.
                 width = viewport.canvas.winfo_width() - 2 * self.master.winfo_x()
-            selection_wrap = min(760, max(180, width - 8))
+            if width <= 1:
+                return
+            selection_wrap = max(1, width - px(self, SP_3 * 2))
             buttons_width = preview_button.winfo_reqwidth() + write_button.winfo_reqwidth()
-            buttons_width += self.cancel_button.winfo_reqwidth() + 24
-            status_wrap = max(100, width - buttons_width)
+            buttons_width += self.cancel_button.winfo_reqwidth() + px(self, SP_3 * 2)
+            status_wrap = max(1, width - buttons_width - px(self, SP_3 * 2))
             if int(selection_label.cget("wraplength")) != selection_wrap:
                 selection_label.configure(wraplength=selection_wrap)
             if int(self.execution_status.cget("wraplength")) != status_wrap:
@@ -1052,11 +1098,24 @@ class WpsWriterFrame(ttk.Frame):
 
         self.execution_toolbar.bind("<Configure>", fit_execution_labels)
         if viewport is not None:
+            def fit_viewport(event):
+                if self.winfo_ismapped():
+                    fit_mapping_toolbar(event)
+                    if self._fixed_execution_parent is None:
+                        fit_execution_labels(event)
+
             canvas = viewport.canvas
-            binding = canvas.bind("<Configure>", fit_execution_labels, add="+")
+            binding = canvas.bind("<Configure>", fit_viewport, add="+")
             self._viewport_width_binding = (canvas, binding)
         self.module_log_frame = self.log_console
         self.module_log_frame.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+
+    def _map_fixed_execution(self, event):
+        if event.widget is self:
+            if event.type == tk.EventType.Map:
+                self.execution_toolbar.grid(row=1, column=0, sticky="ew")
+            else:
+                self.execution_toolbar.grid_remove()
 
     def show_config_actions(self) -> None:
         anchor = self.more_config_button
@@ -1647,6 +1706,8 @@ class WpsWriterFrame(ttk.Frame):
                 pass
             self._drain_after_id = None
         self._flush_pending_logs()
+        if self._fixed_execution_parent is not None:
+            self.execution_toolbar.destroy()
         super().destroy()
 
     def _flush_pending_logs(self) -> None:
@@ -1839,7 +1900,7 @@ class WpsWriterFrame(ttk.Frame):
 
     def _set_operation_controls(self, running: bool):
         state = "disabled" if running else "normal"
-        for widget in (self.preview_button, self.write_button, self.more_config_button,
+        for widget in (self.preview_button, self.write_button, self.overwrite_check, self.more_config_button,
                        *self.mapping_primary_toolbar.winfo_children(), *self.mapping_sort_toolbar.winfo_children()):
             widget.configure(state=state)
         if running:
@@ -1851,16 +1912,21 @@ class WpsWriterFrame(ttk.Frame):
             self.update_selection_status()
 
     def cancel_operation(self) -> None:
-        if self._operation_token is not None and self.worker and self.worker.is_alive():
+        if self._operation_cancellable and self._operation_token is not None and self.worker and self.worker.is_alive():
             self._operation_token.cancel()
             self.cancel_button.configure(state="disabled")
             self.log_console.status.set("正在取消…")
 
+    def write_in_progress(self) -> bool:
+        return bool(self.worker and self.worker.is_alive() and not self._operation_cancellable)
+
     def _start_operation(self, run, *, preview: bool) -> None:
         token = CancellationToken()
         self._operation_token = token
-        self.cancel_button.configure(state="normal")
-        self.cancel_button.grid()
+        self._operation_cancellable = preview
+        if preview:
+            self.cancel_button.configure(state="normal")
+            self.cancel_button.grid()
         self._set_operation_controls(True)
 
         def worker():
@@ -1879,7 +1945,7 @@ class WpsWriterFrame(ttk.Frame):
         self.log_console.status.set("正在预览…" if preview else "正在检查写入配置…")
         return True
 
-    def _local_operation(self, indexes: list[int], *, preview: bool) -> None:
+    def _local_operation(self, indexes: list[int], *, preview: bool, overwrite: bool = False) -> None:
         failure_title = "预览失败" if preview else "暂时无法写入"
         mappings = self.flatten_configs([self.configs[index] for index in indexes])
         mode, cdp = self.browser_mode.get(), self.cdp_url.get().strip()
@@ -1897,7 +1963,7 @@ class WpsWriterFrame(ttk.Frame):
                     self.log(f"预览通过：共 {len(prepared)} 个写入区域，涉及 {urls} 份目标表格。")
                 else:
                     self.detail_log_prepared("WRITE PREPARED", prepared)
-                    self.write_worker(prepared, mode, cdp)
+                    self.write_worker(prepared, mode, cdp, overwrite=overwrite)
             except TaskCancelled:
                 raise
             except Exception as exc:
@@ -1920,38 +1986,40 @@ class WpsWriterFrame(ttk.Frame):
         if not indexes:
             messagebox.showerror("预览失败" if preview else "暂时无法写入", "请先选择至少一项配置，再预览或写入。", parent=self)
             return
+        overwrite = self.overwrite_selected.get()
         targets = []
         if not preview:
-            for index in indexes[:5]:
+            for index in indexes:
                 config = self.configs[index]
-                regions = "、".join(f"{region.target_sheet}!{region.target_start}:{region.target_end}"
-                                   for region in config.regions[:2])
-                if len(config.regions) > 2:
-                    regions += f"等 {len(config.regions)} 个区域"
-                targets.append(f"{config.name}  {regions}".strip())
-            if len(indexes) > 5:
-                targets.append("更多配置可在列表查看，或先执行预览。")
-        if not preview and not messagebox.askyesno(
-            "确认覆盖写入",
-            f"将执行所选的 {len(indexes)} 项写入配置。\n" + "\n".join(targets)
-            + "\n\n目标区域的已有数据和公式可能被覆盖，来源空白也可能清空目标单元格。确定继续？",
-            icon=messagebox.WARNING,
-            default=messagebox.NO,
-            parent=self,
-        ):
-            return
-        if getattr(getattr(self, "task_registry", None), "remote_business", False) is True:
-            self._remote_write(indexes, preview=preview)
-        else:
-            self._local_operation(indexes, preview=preview)
+                source = Path(config.local_file).name if config.source_type == "excel" else "在线表格"
+                targets.extend(
+                    (config.name, f"{source} / {region.source_sheet}!{region.source_start}:{region.source_end}"
+                                  f" → {region.target_sheet}!{region.target_start}:{region.target_end}")
+                    for region in config.regions
+                )
+        if not preview:
+            from 电力工具箱.toolbox.page_support import confirm_submission
 
-    def _remote_write(self, indexes: list[int], *, preview: bool) -> None:
+            effect = ("将覆盖已有数据和公式，来源空白会清空目标单元格。"
+                      if overwrite else "仅填写空白单元格，保留已有值和公式。")
+            if not confirm_submission(self, "核对 WPS 写入", "确认写入",
+                                       (), targets, risk_level="warning" if overwrite else "info",
+                                       summary_rows=(("核对范围", f"{len(indexes)} 项配置 · {len(targets)} 个区域"),
+                                                     ("写入策略", effect))):
+                return
+        if getattr(getattr(self, "task_registry", None), "remote_business", False) is True:
+            self._remote_write(indexes, preview=preview, overwrite=overwrite)
+        else:
+            self._local_operation(indexes, preview=preview, overwrite=overwrite)
+
+    def _remote_write(self, indexes: list[int], *, preview: bool, overwrite: bool = False) -> None:
         config = self.current_runtime_config()
         if not self._begin_operation(preview=preview):
             return
         def worker(token):
             try:
-                result = self.task_registry.wps_action("preview" if preview else "run", config, indexes, self.log, token=token)
+                result = self.task_registry.wps_action("preview" if preview else "run", config, indexes, self.log,
+                                                       operation={"overwrite": overwrite}, token=token)
                 self.log(("预览通过：" if preview else "写入完成：") + result.get("message", "已完成"))
             except TaskCancelled:
                 raise
@@ -1969,9 +2037,9 @@ class WpsWriterFrame(ttk.Frame):
                     self.detail_log(traceback.format_exc())
         self._start_operation(worker, preview=preview)
 
-    def write_worker(self, prepared: list[PreparedMapping], browser_mode: str, cdp_url: str) -> None:
+    def write_worker(self, prepared: list[PreparedMapping], browser_mode: str, cdp_url: str, *, overwrite: bool) -> None:
         self.log(f"开始写入，共 {len(prepared)} 个区域。")
-        run_prepared_writes(prepared, self.log, browser_mode=browser_mode, cdp_url=cdp_url)
+        run_prepared_writes(prepared, self.log, browser_mode=browser_mode, cdp_url=cdp_url, overwrite=overwrite)
         self.log(f"写入完成：{len(prepared)} 个区域已保存，回读核对一致。")
 
 
@@ -1987,6 +2055,13 @@ class App(tk.Tk):
         self.writer_frame = WpsWriterFrame(self)
         self.writer_frame.pack(fill="both", expand=True, padx=10, pady=10)
         center_window(self, 1120, 760)
+        self.protocol("WM_DELETE_WINDOW", self._close_after_write)
+
+    def _close_after_write(self) -> None:
+        if self.writer_frame.write_in_progress():
+            messagebox.showwarning("WPS 正在写入", "请等待保存与回读完成后再关闭窗口。", parent=self)
+        else:
+            self.destroy()
 
 
 if __name__ == "__main__":

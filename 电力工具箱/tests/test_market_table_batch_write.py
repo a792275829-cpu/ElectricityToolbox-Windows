@@ -13,6 +13,22 @@ from toolbox.runtime import load_module
 
 
 class MarketTableBatchWriteTests(unittest.TestCase):
+    def test_missing_previous_market_sheet_stops_before_login(self) -> None:
+        module = load_module("market_table_previous_year_preflight",
+            Path(__file__).resolve().parents[2] / "市场表更新/update_market_table.py")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "market.xlsx"
+            book = Workbook()
+            book.active.title = "2027年市场情况"
+            book.save(path)
+            book.close()
+            before = path.read_bytes()
+            with mock.patch.object(module, "load_config") as configure:
+                with self.assertRaisesRegex(RuntimeError, "未找到工作表：2026年市场情况"):
+                    module.run_update_range(path, date(2027, 1, 6), date(2027, 1, 6), headless=True)
+                configure.assert_not_called()
+            self.assertEqual(before, path.read_bytes())
+
     def test_year_boundary_writes_to_matching_sheets_and_reads_previous_year(self) -> None:
         module = load_module("market_table_year_boundary",
             Path(__file__).resolve().parents[2] / "市场表更新/update_market_table.py")

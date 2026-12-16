@@ -275,7 +275,13 @@ def inspect_workbook(path: Path, *, end_date: date, start_date: date | None = No
                 seen_days.add(day)
                 for hour, row in sorted(hours.items()):
                     for column, field in layout.items():
-                        cell = sheet[f"{column}{row}"]
+                        column_index = openpyxl.utils.column_index_from_string(column)
+                        if isinstance(sheet, openpyxl.worksheet.worksheet.Worksheet):
+                            cell = sheet._cells.get((row, column_index))
+                            if cell is None:
+                                cell = openpyxl.cell.Cell(sheet, row, column_index, style_array=workbook._cell_styles[0])
+                        else:
+                            cell = sheet.cell(row, column_index, for_write=True)
                         holds_formula = isinstance(cell.value, str) and cell.value.startswith("=")
                         if (station == "海风" or cell.value in (None, "")
                                 or (overwrite and not holds_formula)):

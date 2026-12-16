@@ -434,7 +434,7 @@ def run_daily_data(
     forecast_unit_name: str = DEFAULT_FORECAST_UNIT_NAME,
     include_startup_counts: bool = False,
 ) -> dict[str, Any]:
-    # 正文采用 D 日快报（日前）A41，不再依赖市场行情开机接口。
+    # 正文采用 D 日快报（日前）中的日前简析，不再依赖市场行情开机接口。
     # 保留显式抓取选项，供单独核对行情数据时使用。
     def startup_summary(context, *, date_text: str, province_area_id: str) -> dict[str, Any]:
         if include_startup_counts:
@@ -444,7 +444,7 @@ def run_daily_data(
         return {
             "date": date_text, "unit": "台", "maxStartupCount": None,
             "unitCount": [], "status": "not_requested",
-            "source": "早报市场开机及均价原文取报告日快报(日前)A41",
+            "source": "早报市场开机及均价原文取报告日快报(日前)中的日前简析",
         }
 
     config = load_config()
@@ -653,7 +653,7 @@ def write_load_sheet(wb: openpyxl.Workbook, load_payload: dict[str, Any]) -> Non
 
 def startup_count_display(summary: dict[str, Any]) -> str:
     value = summary.get("maxStartupCount")
-    return f"{value}台" if value is not None else "未抓取（早报采用报告日快报(日前)A41原文）"
+    return f"{value}台" if value is not None else "未抓取（早报采用报告日快报(日前)中的日前简析原文）"
 
 
 def write_summary_sheet(wb: openpyxl.Workbook, payload: dict[str, Any]) -> None:
@@ -842,7 +842,7 @@ def main() -> int:
     parser.add_argument("--forecast-unit-name", default=DEFAULT_FORECAST_UNIT_NAME, help="多日滚动预测场站名称")
     parser.add_argument("--output-dir", default=str(OUTPUT_DIR), help="输出目录")
     parser.add_argument("--include-startup-counts", action="store_true",
-                        help="额外抓取市场行情开机台数（早报正文采用快报(日前)A41，无需此项）")
+                        help="额外抓取市场行情开机台数（早报正文采用快报(日前)中的日前简析，无需此项）")
     parser.add_argument("--login", action="store_true", help="仅打开浏览器登录并保存会话")
     args = parser.parse_args()
 

@@ -13,6 +13,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from playwright.sync_api import Browser
 from gd_power_report.pdf_export import pdf_browser
 from pypdf import PdfReader
+from toolbox_storage import market_report_stem
 
 from gd_power_report.report import WEEKDAYS, _date_cn, _move_realtime_profit_column_last, _table_block, prepare_report_data
 from gd_power_report.workday_calendar import format_date_status
@@ -237,11 +238,11 @@ def render_legacy_concise_report(
     template_dir = Path(__file__).parent / "templates"
     env = Environment(
         loader=FileSystemLoader(template_dir),
-        autoescape=select_autoescape(["html"]),
+        autoescape=select_autoescape(["html", "j2"]),
     )
     template = env.get_template("legacy_concise_report.html.j2")
     analysis_date = context["analysis_date"]
-    path = output_dir / f"{analysis_date.isoformat()}_南方分公司电力市场日报.html"
+    path = output_dir / f"{market_report_stem(analysis_date.isoformat())}.html"
     rendered = template.render(**context)
     path.write_text(
         "\n".join(line.rstrip() for line in rendered.splitlines()) + "\n",

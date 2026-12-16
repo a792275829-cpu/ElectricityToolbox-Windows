@@ -111,7 +111,7 @@ class WorkbookInspectionTests(unittest.TestCase):
                 automatic = self.inspect(path,'auto')
             self.assertEqual(asdict(full),asdict(automatic))
 
-    def test_missing_input_keeps_general_format_with_custom_style_zero(self):
+    def test_missing_input_uses_custom_style_zero_for_write_plan(self):
         from openpyxl import load_workbook
         with tempfile.TemporaryDirectory() as folder:
             path = self.template(folder)
@@ -127,7 +127,8 @@ class WorkbookInspectionTests(unittest.TestCase):
                     output.writestr(info,value)
             full = self.inspect(path,'full'); stream = self.inspect(path,'stream')
             self.assertEqual(asdict(full),asdict(stream))
-            self.assertEqual(next(cell.number_format for cell in stream.cells if cell.coordinate=='C6'),'General')
+            cell = next(cell for cell in stream.cells if cell.coordinate == 'C6')
+            self.assertEqual((cell.number_format, cell.style_id), ('0.00%', 0))
 
     def test_sparse_verification_rejects_value_formula_format_and_style_changes(self):
         from datetime import date

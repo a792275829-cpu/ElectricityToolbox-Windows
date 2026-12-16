@@ -14,8 +14,18 @@ def requires_qingneng(tool_id, action="run", values=None):
         return action == "login" or (action != "preview" and values.get("mode", "summary") != "summary")
     if tool_id == "report":
         return action == "login" or values.get("fetch_data", True)
+    if tool_id == "guangdong-price" and action == "predict":
+        return False  # Existing data can be modelled without retrieving a live snapshot.
     return tool_id in {"online-energy", "wind-forecast", "market-table", "transaction-info", "power-benefit",
                        "spot-price", "market-report", "guangdong-price", "group-upload", "private-batch-upload"}
+
+
+def is_external_submission(tool_id, action, values):
+    return action == "run" and (
+        tool_id in {"group-upload", "private-batch-upload", "wps-writer"}
+        or tool_id == "summary-upload" and values.get("mode") != "summary"
+        or tool_id == "daily-pdf-parser" and values.get("mode") != "parse"
+    )
 
 
 @dataclass(frozen=True)

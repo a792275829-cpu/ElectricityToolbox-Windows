@@ -30,6 +30,11 @@ def validate(paths, tool_id, action, values):
         values = values.copy()
         values["start_date"] = values["end_date"] = values.pop("run_date")
     fields = {f["key"]: f for f in tool["fields"]}
+    if tool_id == "summary-upload":
+        fields.update({key: {"default": "", "kind": "text", "label": label} for key, label in (
+            ("review_fingerprint", "复盘文件核对记录"), ("output_file", "汇总输出路径"),
+            ("output_review", "汇总目标核对记录"),
+        )})
     if set(values) - fields.keys():
         raise ValueError("包含未知参数")
     p = {k: values.get(k, f["default"]) for k, f in fields.items()}
@@ -195,17 +200,17 @@ def plan(paths, tool_id, action, p):
             # 首次安装不再内置总表：缺失时由预测流程按账号配置自动生成/补齐。
             TOOL_CONTRACTS[tool_id].normalize(action, p)
             output = required_path(p, "prediction_output_dir", exists=False) if p["prediction_output_dir"] else paths.guangdong_prediction_output_dir
-            return [(commands.prediction(paths, master, output, p["forecast_days"], p["training_months"], p["run_date"]), paths.guangdong_price_dir)]
+            return [(commands.prediction(paths, master, output, p["forecast_days"], p["training_months"], p["run_date"],
+                                         historical_only=p.get("historical_only", False)), paths.guangdong_price_dir)]
     elif tool_id == "summary-upload":
         source = required_path(p, "input_dir", directory=True)
-        # 与 mac 版一致：汇总输出固定落在复盘目录根，不再由表单指定路径。
-        output = source / f"{source.name}_汇总.xlsx"
+        output = Path(p.get("output_file") or source / f"{source.name}_汇总.xlsx").expanduser().resolve()
         if output.suffix.lower() != ".xlsx":
             raise ValueError("汇总输出必须是 .xlsx 文件")
         if p["mode"] == "both" and source in output.parents and output.parent != source:
             raise ValueError("汇总文件请保存在复盘目录根目录或目录之外")
         p["output_file"] = str(output)
-        if action == "preview" or p["mode"] != "summary":
+        if action != "preview" and p["mode"] != "summary":
             node_executable()
     elif tool_id == "private-batch-upload":
         files = selected_files(p)
@@ -269,14 +274,9 @@ def execute(paths, tool_id, action, p):
     log = lambda text: print(str(text), flush=True)
     if tool_id == "trade-analysis":
         module = load_module("toolbox_trade_analysis", paths.trade_analysis)
-        from toolbox_trade_batch import iter_batch_reports
+        from toolbox_trade_batch import run_toolbox_batch
         output_dir = Path(p["output_dir"]).expanduser()
-        output_dir.mkdir(parents=True, exist_ok=True)
-        outputs = []
-        for source, output, _, _ in iter_batch_reports(selected_files(p), output_dir, module.generate_report):
-            log(f"完成：{source.name} -> {output.name}")
-            outputs.append(str(output))
-        return dict(outputs=outputs)
+        return run_toolbox_batch(selected_files(p), output_dir, module.generate_report, log).as_result()
     if tool_id == "group-upload":
         from .upload_service import run_group_upload_with_staging
         module = load_module("toolbox_group_upload", paths.group_upload)
@@ -287,21 +287,34 @@ def execute(paths, tool_id, action, p):
         result = module.update_master_workbook(run_date=p["run_date"], master_workbook=Path(p["master_workbook"]))
         return dict(outputs=[str(v) for v in result.values()], values={k: str(v) for k, v in result.items()})
     elif tool_id == "summary-upload":
-        from .review_classification import prepare_review_folder, missing_review_stations
+        from .review_classification import (apply_review_plan, missing_review_stations, plan_review_folder,
+                                             review_upload_manifest)
         source = Path(p["input_dir"]).expanduser()
         output = Path(p["output_file"]).expanduser()
-        prepared = prepare_review_folder(source, logger=log, excluded=(output,))
+        review = plan_review_folder(source, logger=log, excluded=(output,))
+        if action == "preview":
+            return dict(files=[[station, file.name] for file, station, _ in review.files])
+        if p.get("review_fingerprint") and p["review_fingerprint"] != review.fingerprint:
+            raise ValueError("复盘文件已变化，请重新预览并确认。")
+        current_output = "existing" if output.exists() else "new"
+        if p["mode"] != "upload" and p.get("output_review") and p["output_review"] != current_output:
+            raise ValueError("汇总目标已变化，请重新核对。")
+        if p["mode"] != "summary" and not review.files:
+            raise ValueError("没有可上传文件，已停止。")
+        prepared = apply_review_plan(review, logger=log)
         missing = missing_review_stations(prepared)
         outputs = []
-        if action != "preview" and p["mode"] != "upload":
+        if p["mode"] != "upload":
             checkpoint()
             module = load_module("toolbox_summary", paths.summary)
             result = module.run_summary(input_dir=prepared, output_path=output, logger=log)
             outputs.append(str(result))
-        if action == "preview" or p["mode"] != "summary":
+        if p["mode"] != "summary":
             checkpoint()
-            run_command([node_executable(), str(paths.private_uploader), "--plan" if action == "preview" else "--execute",
-                         "--source", str(prepared)], paths.private_uploader_dir)
+            with review_upload_manifest(review) as manifest:
+                run_command([node_executable(), str(paths.private_uploader), "--execute",
+                             "--source", str(prepared), "--review-manifest", str(manifest)],
+                            paths.private_uploader_dir)
         return dict(outputs=outputs, missing=list(missing))
     elif tool_id == "wps-writer":
         return execute_wps(action, p, log)
@@ -355,5 +368,8 @@ def execute_wps(action, p, log):
         raise ValueError("所选配置没有写入区域")
     if action == "preview":
         return dict(message=f"共 {len(prepared)} 个写入区域，涉及 {len({v.kdocs_url for v in prepared})} 份目标表格。", regions=[dict(index=v.index, sheet=v.target_sheet, range=v.target_range, values=v.values) for v in prepared])
-    warnings = module.run_prepared_writes(prepared, log, browser_mode=mode, cdp_url=cdp, overwrite=config["overwrite"])
+    overwrite = operation.get("overwrite", config["overwrite"])
+    if type(overwrite) is not bool:
+        raise ValueError("WPS 写入方式无效。")
+    warnings = module.run_prepared_writes(prepared, log, browser_mode=mode, cdp_url=cdp, overwrite=overwrite)
     return dict(message=f"{len(prepared)} 个区域已保存，回读核对一致", warnings=warnings)

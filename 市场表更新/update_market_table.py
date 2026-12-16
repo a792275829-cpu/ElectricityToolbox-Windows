@@ -28,6 +28,7 @@ WORKSPACE = SCRIPT_DIR.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from toolbox_task_output import record_task_output
+from toolbox_dates import MARKET_DAY_AHEAD_LAG, MARKET_REALTIME_LAG, MARKET_SETTLEMENT_LAG
 from toolbox_native_domain import invoke as _native_payload
 from toolbox_auth_loader import load_login_module
 from toolbox_excel_read import read_cell_snapshots
@@ -229,8 +230,7 @@ _MONTH_SUMMARY_PATTERN = re.compile(r"\d+月|合计|汇总|小计")
 
 def _scan_date_rows(sheet) -> dict[int, date]:
     resolved_dates: dict[int, date] = {}
-    for row in range(1, sheet.max_row + 1):
-        value = sheet.cell(row=row, column=1).value
+    for row, (value,) in enumerate(sheet.iter_rows(min_col=1, max_col=1, values_only=True), start=1):
         parsed = parse_cell_date(value)
         if parsed is None and isinstance(value, str):
             match = _FORMULA_ROW_PATTERN.match(value.strip())
@@ -451,26 +451,35 @@ def save_written_workbook(path: Path, workbook) -> None:
         save_office_atomic(workbook, path)
 
 
-def ensure_workbook_accessible(workbook_path: Path | str, *, years: range = range(0)) -> None:
-    validate_workbook_headers(workbook_path, years)
+def ensure_workbook_accessible(workbook_path: Path | str, *, years: range = range(0),
+                               market_years: range | None = None, cost_reference: date | None = None) -> None:
+    validate_workbook_headers(workbook_path, years, market_years=market_years, cost_reference=cost_reference)
 
 
-def validate_workbook_headers(workbook_path: Path | str, years: range) -> None:
+def validate_workbook_headers(workbook_path: Path | str, years: range, *,
+                              market_years: range | None = None, cost_reference: date | None = None) -> None:
+    market_years = years if market_years is None else market_years
     workbook = load_workbook_checked(workbook_path, read_only=True, data_only=False)
     try:
-        for year in years:
-            for suffix, checks in (
-                (MARKET_SHEET_SUFFIX, {
-                    "B": ("日前", "统调负荷"), "V": ("发电侧申报均价", "日前市场"),
-                    "AH": ("实际", "统调负荷"), "BB": ("实时市场", "发电侧成交电量"),
-                    "BF": ("发电侧结算", "市场机组上网电量"), "BR": ("用电侧结算", "市场用户用电量"),
-                }),
-                (COST_SHEET_SUFFIX, {
-                    "B": ("机组运行方式", "汕头"), "N": ("单位变动成本", "单位成本"),
-                    "AA": ("在线机组数",), "AB": ("燃煤", "煤机"), "AC": ("燃气", "气机"),
-                    "AE": ("检修容量",),
-                }),
-            ):
+        if cost_reference is not None:
+            current_cost = require_worksheet(workbook, f"{years.start}{COST_SHEET_SUFFIX}")
+            if cost_reference not in _SheetDateIndex(current_cost).date_rows:
+                previous_cost = require_worksheet(workbook, f"{cost_reference.year}{COST_SHEET_SUFFIX}")
+                find_date_row(previous_cost, cost_reference)
+        sheet_rules = (
+            (market_years, MARKET_SHEET_SUFFIX, {
+                "B": ("日前", "统调负荷"), "V": ("发电侧申报均价", "日前市场"),
+                "AH": ("实际", "统调负荷"), "BB": ("实时市场", "发电侧成交电量"),
+                "BF": ("发电侧结算", "市场机组上网电量"), "BR": ("用电侧结算", "市场用户用电量"),
+            }),
+            (years, COST_SHEET_SUFFIX, {
+                "B": ("机组运行方式", "汕头"), "N": ("单位变动成本", "单位成本"),
+                "AA": ("在线机组数",), "AB": ("燃煤", "煤机"), "AC": ("燃气", "气机"),
+                "AE": ("检修容量",),
+            }),
+        )
+        for sheet_years, suffix, checks in sheet_rules:
+            for year in sheet_years:
                 sheet = require_worksheet(workbook, f"{year}{suffix}")
                 rows = []
                 for values in sheet.iter_rows(max_row=16, max_col=76, values_only=True):
@@ -547,23 +556,23 @@ def operation_mode_range(row: int) -> str:
 
 
 def actual_load_source_date(base_date: date) -> date:
-    return base_date - timedelta(days=2)
+    return base_date - timedelta(days=MARKET_REALTIME_LAG)
 
 
 def day_ahead_market_source_date(base_date: date) -> date:
-    return base_date - timedelta(days=1)
+    return base_date - timedelta(days=MARKET_DAY_AHEAD_LAG)
 
 
 def realtime_market_source_date(base_date: date) -> date:
-    return base_date - timedelta(days=2)
+    return base_date - timedelta(days=MARKET_REALTIME_LAG)
 
 
 def generation_settlement_source_date(base_date: date) -> date:
-    return base_date - timedelta(days=6)
+    return base_date - timedelta(days=MARKET_SETTLEMENT_LAG)
 
 
 def user_settlement_source_date(base_date: date) -> date:
-    return base_date - timedelta(days=6)
+    return base_date - timedelta(days=MARKET_SETTLEMENT_LAG)
 
 
 def normalize_number(value: float) -> int | float:
@@ -1532,7 +1541,11 @@ def run_update_range(
     if end_date < start_date:
         raise ValueError("结束日期不能早于开始日期。")
     checkpoint()
-    ensure_workbook_accessible(workbook_path, years=range(start_date.year, end_date.year + 1))
+    market_start = start_date - timedelta(days=max(MARKET_DAY_AHEAD_LAG, MARKET_REALTIME_LAG, MARKET_SETTLEMENT_LAG))
+    cost_start = start_date - timedelta(days=1)
+    ensure_workbook_accessible(workbook_path, years=range(start_date.year, end_date.year + 1),
+                               market_years=range(market_start.year, end_date.year + 1),
+                               cost_reference=cost_start if cost_start.year < start_date.year else None)
     config = load_config()
     config.headless = headless
     total = (end_date - start_date).days + 1

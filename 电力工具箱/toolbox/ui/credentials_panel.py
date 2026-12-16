@@ -20,8 +20,8 @@ from toolbox_qingneng_login import LoginError, verify_credentials
 class CredentialsPanel(ttk.Frame):
     """Debounce local saving and check accounts independently of text entry."""
 
-    def __init__(self, parent: tk.Misc, workspace: Path, *, auto_verify: bool = True) -> None:
-        super().__init__(parent, padding=(12, 10))
+    def __init__(self, parent: tk.Misc, workspace: Path, *, auto_verify: bool = True, show_title: bool = True) -> None:
+        super().__init__(parent, padding=(12, 10), style="Panel.TFrame")
         self.store = CredentialStore(workspace)
         self.dirty = False
         self._closed = False
@@ -48,23 +48,24 @@ class CredentialsPanel(ttk.Frame):
         self.password_var = tk.StringVar(self)
         self.show_password_var = tk.BooleanVar(self, False)
         self.status_var = tk.StringVar(self)
-        ttk.Label(self, text="清能网站账号", style="PanelTitle.TLabel").pack(anchor="w")
-        fields = ttk.Frame(self)
-        fields.pack(fill="x", pady=(8, 4))
+        if show_title:
+            ttk.Label(self, text="清能网站账号", style="PanelTitle.TLabel").pack(anchor="w")
+        fields = ttk.Frame(self, style="Panel.TFrame")
+        fields.pack(fill="x", pady=(8 if show_title else 2, 4))
         fields.columnconfigure(1, weight=1)
-        ttk.Label(fields, text="账号").grid(row=0, column=0, padx=(0, 8), pady=(0, 5))
+        ttk.Label(fields, text="账号", style="FormLabel.TLabel").grid(row=0, column=0, padx=(0, 8), pady=(0, 5))
         self.username_entry = ttk.Entry(fields, textvariable=self.username_var, width=22)
         self.username_entry.grid(row=0, column=1, sticky="ew", pady=(0, 5))
-        ttk.Label(fields, text="密码").grid(row=1, column=0, padx=(0, 8))
+        ttk.Label(fields, text="密码", style="FormLabel.TLabel").grid(row=1, column=0, padx=(0, 8))
         self.password_entry = ttk.Entry(fields, textvariable=self.password_var, width=22, show="•")
         self.password_entry.grid(row=1, column=1, sticky="ew")
-        actions = ttk.Frame(self)
+        actions = ttk.Frame(self, style="Panel.TFrame")
         actions.pack(fill="x", pady=(2, 0))
         SettingCheckbutton(actions, text="显示密码", variable=self.show_password_var,
                            command=self._toggle_password).pack(side="left")
         # 状态行固定在单行槽位里：验证中／账号有效／密码错误／操作过于频繁等所有
         # 文案与状态色都在同一槽位内切换，右侧任务中心和下方诊断面板就不会跟着上下跳动。
-        self.status_holder = ttk.Frame(self)
+        self.status_holder = ttk.Frame(self, style="Panel.TFrame")
         self.status_holder.pack(fill="x", pady=(4, 0))
         self.status_label = ttk.Label(self.status_holder, textvariable=self.status_var,
                                       style="Muted.TLabel", anchor="w")
@@ -72,7 +73,7 @@ class CredentialsPanel(ttk.Frame):
         self.status_holder.configure(height=self.status_label.winfo_reqheight())
         self.status_holder.pack_propagate(False)
         # 停止/重试/手动登录共用一个固定单行槽位：按钮的显隐不改变面板请求高度。
-        self.action_holder = ttk.Frame(self)
+        self.action_holder = ttk.Frame(self, style="Panel.TFrame")
         self.action_holder.pack(fill="x", pady=(4, 0))
         self.stop_button = ttk.Button(self.action_holder, text="停止验证", command=self.stop_verification)
         self.retry_button = ttk.Button(self.action_holder, text="重试验证", command=self.retry_saved)

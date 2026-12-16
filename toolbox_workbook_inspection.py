@@ -42,12 +42,15 @@ class InspectionSheet:
         self._formats = formats
         self._styles = styles
 
-    def cell(self, row, column):
+    def cell(self, row, column, *, for_write=False):
         if row < 1 or column < 1:
             raise ValueError("Row or column values must be at least 1")
         coordinate = f"{get_column_letter(column)}{row}"
         item = self._cells.get((row, column))
         if item is None:
+            if for_write:
+                # A new XML cell without an explicit style uses cellXfs[0].
+                return InspectionCell(None, coordinate, self._formats[0], self._styles[0], self._styles)
             # Synthesized openpyxl Cells start with an empty StyleArray, even
             # when the file's existing style 0 has a custom number format.
             return InspectionCell(None, coordinate, "General", StyleArray(), self._styles)

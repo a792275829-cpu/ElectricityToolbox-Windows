@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from .ui.collapsible_summary import ConfigSummaryRow
+from .ui.file_list import FileListCard
+from .ui.form import FormCard, FormRow, date_row, options_row, readonly_row, validate_rows
+from .ui.tokens import CARD_GAP, CARD_PAD, SP_1, SP_2, px, wrap_to_width
 from . import commands, file_rules
-from toolbox_ui_palette import FORM_PADDING
 from toolbox_background_read import BackgroundRead
 from toolbox_log_console import user_error_text
 from .upload_service import copy_upload_file, run_group_upload_with_staging
@@ -15,16 +18,16 @@ import threading
 import traceback
 import tkinter as tk
 from toolbox_task_output import TaskOutput
-from toolbox_choices import OptionCheckbutton, SettingCheckbutton
 
 from collections.abc import Mapping
 from datetime import date, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from toolbox_storage import data_path
+from toolbox_storage import data_path, online_energy_filename, prediction_filename, report_filename
+from toolbox_dates import MARKET_DAY_AHEAD_LAG, MARKET_REALTIME_LAG, MARKET_SETTLEMENT_LAG
 from toolbox_workbook_defaults import annual_workbook
-from toolbox_trade_batch import plan_batch_outputs, iter_batch_reports
+from toolbox_trade_batch import plan_batch_outputs, run_toolbox_batch
 from .file_dialogs import FileDialogState
 from .runtime import (
     TaskRegistry,
@@ -34,7 +37,7 @@ from .runtime import (
     utf8_environment,
 )
 from .widgets import ToolPage
-from .tool_contracts import WORKBOOK_PREVIEW_ACTION
+from .workbook_ui import WorkbookUpdatePage
 from .tasks import CancellationToken
 from .section_analysis_page import SectionAnalysisPage
 from .daily_pdf_page import DailyPdfParserPage
@@ -45,12 +48,12 @@ from .power_benefit_page import PowerBenefitUpdatePage
 from .market_report_page import MarketReportPage
 from .summary_upload_page import SummaryUploadPage
 from .private_batch_upload_page import PrivateBatchUploadPage
-from .page_support import DateInput, DATE_INPUT_ERROR, add_date_row, normalize_date_input, parse_date_input
+from .page_support import DATE_INPUT_ERROR, add_date_row, normalize_date_input, parse_date_input
 from .page_support import (
+    add_path_chip_row as _add_path_chip_row,
     add_path_row as _add_path_row,
     clearing_file_date,
     confirm_clear_files,
-    show_file_list_scrollbar,
     default_review_folder_for_date,
     default_review_root,
     open_directory as _open_directory,
@@ -85,39 +88,61 @@ class OnlineEnergyPage(ToolPage):
         self.start_date = tk.StringVar(master=self, value=yesterday)
         self.end_date = tk.StringVar(master=self, value=yesterday)
 
-        form = ttk.LabelFrame(self.content, text="导出设置", padding=FORM_PADDING)
+        form = FormCard(self.content, text="导出设置")
         form.grid(row=0, column=0, sticky="ew")
+        self.date_hint = tk.StringVar(self, "点击日期框弹出双月日历，或直接输入 YYYY-MM-DD。")
         dates = add_date_row(form, row=0, label="导出日期",
-                             start_variable=self.start_date, end_variable=self.end_date)
+                             start_variable=self.start_date, end_variable=self.end_date, hint=self.date_hint)
+        self.date_inputs = dates
+        self.output_location = tk.StringVar(self, value=str(self.paths.online_energy_output_dir))
+        for variable in (self.start_date, self.end_date):
+            variable.trace_add("write", self._update_export_hint)
+        self._update_export_hint()
 
         actions = self.actions
         self.export_button = ttk.Button(
             actions, text="开始导出", command=self.start_export
         )
-        self.export_button.pack(side="left")
-        ttk.Button(
+        output_button = ttk.Button(
             actions,
             text="打开输出目录",
             command=lambda: _open_directory(self.paths.online_energy_output_dir),
-        ).pack(side="left", padx=(8, 0))
+        )
+        self._output_directory = lambda: self.paths.online_energy_output_dir
+        self.place_page_actions(self.export_button, output_button)
         self.register_busy_widgets(self.export_button, dates.start_entry, dates.end_entry)
+
+    def _update_export_hint(self, *_args) -> None:
+        start, end = self.date_inputs.selected_dates()
+        if start is None or end is None or start > end:
+            self.date_hint.set("点击日期框弹出双月日历，或直接输入 YYYY-MM-DD。")
+            self.ready_summary.set("请核对导出日期")
+            return
+        self.date_hint.set("点击日期框弹出双月日历，或直接输入 YYYY-MM-DD。")
+        self.ready_summary.set("")
 
     def build_export_command(self, start_date: str, end_date: str) -> list[str]:
         return commands.dated_range_script(self.paths.online_energy, start_date, end_date)
 
     def start_export(self) -> None:
-        try:
-            start_date = normalize_date_input(self.start_date.get().strip())
-            end_date = normalize_date_input(self.end_date.get().strip())
-        except ValueError:
-            messagebox.showerror(
-                "日期格式错误", DATE_INPUT_ERROR, parent=self
-            )
+        if self.busy or self._source_task_running():
             return
-        if end_date < start_date:
-            messagebox.showerror(
-                "日期范围错误", "结束日期不能早于开始日期。", parent=self
-            )
+        if not validate_rows(self.date_inputs):
+            return
+        start_date = normalize_date_input(self.start_date.get())
+        end_date = normalize_date_input(self.end_date.get())
+        targets = []
+        output_dir = self.paths.online_energy_output_dir
+        start_file, end_file = online_energy_filename(start_date), online_energy_filename(end_date)
+        try:
+            targets = sorted(path for path in output_dir.glob("上网电量汇总_????-??-??.xlsx")
+                             if start_file <= path.name <= end_file)
+        except OSError as exc:
+            messagebox.showerror("无法检查输出目录", user_error_text(exc), parent=self)
+            return
+        if targets and not self.confirm_submission(
+            "覆盖已有上网电量导出", "确认覆盖并导出", (f"导出日期  {start_date} 至 {end_date}",), targets,
+        ):
             return
         self.clear_log()
         status = (
@@ -128,13 +153,14 @@ class OnlineEnergyPage(ToolPage):
         self.run_process(
             self.build_export_command(start_date, end_date),
             action='run', cwd=self.paths.online_energy_dir,
+            request=(self.tool_id, dict(start_date=start_date, end_date=end_date)),
             status=status,
             structured=True, on_success=self._export_finished,
         )
 
     def _export_finished(self, result: TaskOutput) -> None:
         files = result.outputs
-        self.show_results(f"已导出 {len(files)} 份上网电量工作簿。" if files else "上网电量导出完成。", files)
+        self.show_results("上网电量导出完成。", files)
 
     def start_login(self) -> None:
         self.run_process(
@@ -160,52 +186,39 @@ class TradeAnalysisPage(ToolPage):
         self.files: list[Path] = []
         self.output_dir = tk.StringVar(master=self, value=str(Path.home() / "Downloads"))
 
-        list_frame = ttk.LabelFrame(self.content, text="待分析文件", padding=FORM_PADDING)
-        list_frame.grid(row=0, column=0, sticky="ew")
-        list_frame.columnconfigure(0, weight=1)
-        file_actions = ttk.Frame(list_frame)
-        file_actions.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-        add = ttk.Button(file_actions, text="添加文件", command=self.add_files)
-        add.pack(side="left")
-        match = ttk.Button(file_actions, text="自动匹配 D 和 D-2", command=self.auto_match_files)
-        match.pack(side="left", padx=(6, 0))
-        remove = ttk.Button(file_actions, text="移除选中", command=self.remove_selected)
-        remove.pack(side="left", padx=(6, 0))
-        clear = ttk.Button(file_actions, text="清空列表", command=self.clear_files)
-        clear.pack(side="left", padx=(6, 0))
-        self.listbox = tk.Listbox(list_frame, selectmode=tk.EXTENDED, height=4, width=1)
-        self.listbox.grid(row=1, column=0, sticky="ew")
-        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview)
-        scroll.grid(row=1, column=1, sticky="ns")
-        self.listbox.configure(yscrollcommand=scroll.set)
-        self.file_summary = tk.StringVar(self)
-        ttk.Label(list_frame, textvariable=self.file_summary, style="Muted.TLabel").grid(
-            row=2, column=0, sticky="w", pady=(6, 0)
+        self.file_card = FileListCard(
+            self.content,
+            text="待分析文件",
+            add=self.add_files,
+            changed=self._save_selected_files,
+            auxiliary=("自动匹配 D 和 D-2", self.auto_match_files),
+            empty_prompt="点击添加出清 Excel 文件",
         )
-        self._file_list_buttons = (remove, clear)
-        self.listbox.bind("<<ListboxSelect>>", lambda _event: self._refresh_file_count())
-        self.listbox.bind("<Delete>", lambda _event: self.remove_selected())
-        show_file_list_scrollbar(self.listbox, list_frame, row=3)
+        self.file_card.grid(row=0, column=0, sticky="ew")
         self.set_files(self.file_dialogs.last_files("trade_analysis_input"))
 
-        output = ttk.Frame(self.content)
-        output.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-        browse = _add_path_row(
-            output,
+        self.output_summary = ConfigSummaryRow(
+            self.content,
+            summary_fn=lambda: f"输出至 {Path(self.output_dir.get().strip() or 'Downloads').name}",
+            watch=(self.output_dir,),
+            relayout=self.refresh_viewport,
+        )
+        self.output_summary.grid(row=1, column=0, sticky="ew", pady=(px(self, SP_2), 0))
+        self.output_picker = _add_path_chip_row(
+            self.output_summary.content,
             row=0,
             label="输出目录",
             variable=self.output_dir,
             command=self.choose_output_dir,
-            button_text="选择目录",
+            kind="dir", writable=True, allow_new=True,
         )
 
         self.run_button = ttk.Button(self.actions, text="开始分析", command=self.start_analysis)
-        self.run_button.pack(side="left")
-        ttk.Button(
-            self.actions, text="打开输出目录",
-            command=lambda: _open_directory(Path(self.output_dir.get())),
-        ).pack(side="left", padx=(8, 0))
-        self.register_busy_widgets(self.run_button, browse, add, match, remove, clear)
+        self._output_directory = self.output_picker.folder_path
+        self.output_picker.use_footer_folder()
+        output_button = ttk.Button(self.actions, text="打开输出目录", command=self.output_picker.open_folder)
+        self.place_page_actions(self.run_button, output_button)
+        self.register_busy_widgets(self.run_button, self.output_picker)
 
     @staticmethod
     def find_clearing_files_for_dates(
@@ -215,22 +228,17 @@ class TradeAnalysisPage(ToolPage):
         return file_rules.find_clearing_files_for_dates(today, downloads_dir)
 
     def set_files(self, paths: list[Path]) -> None:
+        self._reset_retry_label()
         self.files = list(paths)
-        self.listbox.delete(0, "end")
-        self._refresh_file_count()
-        for path in self.files:
-            self.listbox.insert("end", f"{path.name} ({path.parent})")
+        self.file_card.set_paths(self.files)
+
+    def _save_selected_files(self, paths):
+        self.set_files(paths)
+        self.file_dialogs.remember_files("trade_analysis_input", self.files)
 
     def set_busy(self, busy: bool, status: str = "") -> None:
         super().set_busy(busy, status)
-        self.listbox.configure(state="disabled" if busy else "normal")
-        self._refresh_file_count()
-
-    def _refresh_file_count(self) -> None:
-        remove, clear = self._file_list_buttons
-        remove.state(["!disabled" if not self.busy and self.listbox.curselection() else "disabled"])
-        clear.state(["!disabled" if not self.busy and self.files else "disabled"])
-        self.file_summary.set(f"已添加 {len(self.files)} 份出清文件" if self.files else "未添加文件")
+        self.file_card.set_busy(busy)
 
     def auto_match_files(self) -> None:
         matches = self.find_clearing_files_for_dates(date.today())
@@ -244,11 +252,9 @@ class TradeAnalysisPage(ToolPage):
         self.set_files(matches)
         today = date.today()
         by_date = {file_rules.clearing_file_date(path): path.name for path in matches}
-        self.file_summary.set("\n".join(
-            f"{label}（{day:%Y-%m-%d}）  {by_date.get(day, '未匹配')}"
-            for label, day in (("D", today), ("D-2", today - timedelta(days=2)))
-        ))
         self.append_log("自动匹配文件：")
+        for label, day in (("D", today), ("D-2", today - timedelta(days=2))):
+            self.append_log(f"{label}（{day:%Y-%m-%d}）  {by_date.get(day, '未匹配')}")
         for path in matches:
             self.append_log(str(path))
 
@@ -259,33 +265,20 @@ class TradeAnalysisPage(ToolPage):
             filetypes=[("Excel 文件", "*.xlsx"), ("所有文件", "*.*")],
             parent=self,
         )
-        existing = {path.resolve() for path in self.files}
+        if not selected:
+            return
+        paths = {path.resolve(): path for path in self.files}
         for item in selected:
             path = Path(item)
-            if path.resolve() not in existing:
-                self.files.append(path)
-                self.listbox.insert("end", f"{path.name} ({path.parent})")
-                existing.add(path.resolve())
-        if selected:
-            self._refresh_file_count()
-            self.file_dialogs.remember_files("trade_analysis_input", self.files)
+            paths.setdefault(path.resolve(), path)
+        self._save_selected_files(list(paths.values()))
 
     def remove_selected(self) -> None:
-        if self.busy:
-            return
-        indices = self.listbox.curselection()
-        for index in reversed(indices):
-            del self.files[index]
-            self.listbox.delete(index)
-        if indices:
-            self._refresh_file_count()
-            self.file_dialogs.remember_files("trade_analysis_input", self.files)
+        self.file_card.remove_selected()
 
     def clear_files(self) -> None:
-        if self.busy or not confirm_clear_files(self, len(self.files)):
-            return
-        self.set_files([])
-        self.file_dialogs.remember_files("trade_analysis_input", self.files)
+        if not self.busy and confirm_clear_files(self, len(self.files)):
+            self._save_selected_files([])
 
     def choose_output_dir(self) -> None:
         selected = filedialog.askdirectory(
@@ -302,17 +295,26 @@ class TradeAnalysisPage(ToolPage):
             self.file_dialogs.remember_directory("trade_analysis_output", selected)
 
     def start_analysis(self) -> None:
+        if self.busy or self._source_task_running():
+            return
         if not self.files:
             messagebox.showwarning(
                 "缺少文件", "请先添加至少一个 Excel 文件。", parent=self
             )
             return
+        if not validate_rows(self.output_picker):
+            return
         output_dir = Path(self.output_dir.get().strip())
         selected_files = list(self.files)
         try:
-            plan_batch_outputs(selected_files, output_dir)
+            planned = plan_batch_outputs(selected_files, output_dir)
         except ValueError as exc:
             messagebox.showerror("输出文件冲突", user_error_text(exc), parent=self)
+            return
+        existing = tuple(output for _, output in planned if output.exists())
+        if existing and not self.confirm_submission(
+            "覆盖分析报告", "确认覆盖并分析", (f"本次分析 {len(selected_files)} 份 Excel。",), existing,
+        ):
             return
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -321,18 +323,14 @@ class TradeAnalysisPage(ToolPage):
             return
         self.clear_log()
 
-        def worker() -> list[Path]:
+        def worker() -> TaskOutput:
             module = load_module("toolbox_trade_analysis", self.paths.trade_analysis)
-            outputs: list[Path] = []
-            for source, output, _, _ in iter_batch_reports(selected_files, output_dir, module.generate_report):
-                outputs.append(output)
-                self.append_log(f"完成：{source.name} -> {output.name}")
-            return outputs
+            return run_toolbox_batch(selected_files, output_dir, module.generate_report, self.append_log)
 
         self.run_in_thread(
             worker,
             action="run", status="正在生成分析报告...",
-            on_success=lambda outputs: self.show_results(f"已生成 {len(outputs)} 份分析报告。", outputs),
+            on_success=lambda result: self.show_results("分析报告生成完成。", result.outputs),
         )
 
 
@@ -357,100 +355,120 @@ class ReportPage(ToolPage):
         self.fetch_data = tk.BooleanVar(master=self, value=True)
         self.generate_word = tk.BooleanVar(master=self, value=True)
 
-        form = ttk.LabelFrame(self.content, text="报告日期与数据源", padding=FORM_PADDING)
+        form = FormCard(self.content, text="报告日期与数据源")
         form.grid(row=0, column=0, sticky="ew")
         form.columnconfigure(1, weight=1)
-        ttk.Label(form, text="报告日期").grid(row=0, column=0, sticky="w", pady=4)
-        date_row = ttk.Frame(form)
-        date_row.grid(row=0, column=1, columnspan=3, sticky="w", pady=4)
-        DateInput(date_row, textvariable=self.report_date, width=18).pack(side="left")
-        auto_button = ttk.Button(date_row, text="按日期自动匹配 Excel", command=self.auto_fill)
-        auto_button.pack(side="left", padx=(8, 0))
-        browse_buttons = [
-            _add_path_row(
+        self.report_date_input = date_row(form, row=0, label="报告日期", variable=self.report_date, width=18)
+        auto_button = ttk.Button(form, text="自动匹配 Excel", command=self.auto_fill, style="SummaryLink.TButton")
+        auto_button.grid(row=0, column=2, sticky="w", padx=(px(self, SP_2), 0))
+        self.source_hints = [tk.StringVar(self) for _ in range(3)]
+        source_chips = [
+            _add_path_chip_row(
                 form,
                 row=1,
-                label="报告日（日前电量/价格）",
+                label="报告日（日前）",
                 variable=self.day_ahead_workbook,
                 command=lambda: self.choose_excel(self.day_ahead_workbook, "report_day_ahead"),
-                entry_width=12,
+                required=True, hint=self.source_hints[0], placeholder="点击选择日前电量/价格 Excel…",
             ),
-            _add_path_row(
+            _add_path_chip_row(
                 form,
                 row=2,
-                label="前一日（上网电量）",
+                label="前一日（上网）",
                 variable=self.online_workbook,
                 command=lambda: self.choose_excel(self.online_workbook, "report_online"),
-                entry_width=12,
+                required=True, hint=self.source_hints[1], placeholder="点击选择上网电量 Excel…",
             ),
-            _add_path_row(
+            _add_path_chip_row(
                 form,
                 row=3,
-                label="前两日（日清数据）",
+                label="前两日（日清）",
                 variable=self.daily_workbook,
                 command=lambda: self.choose_excel(self.daily_workbook, "report_daily"),
-                entry_width=12,
-            ),
-            _add_path_row(
-                form,
-                row=4,
-                label="Word 模板（可选）",
-                variable=self.template_report,
-                command=self.choose_template,
-                entry_width=12,
+                required=True, hint=self.source_hints[2], placeholder="点击选择日清数据 Excel…",
             ),
         ]
 
+        def summarize_report_options():
+            steps = []
+            if self.fetch_data.get():
+                steps.append("抓取汇总")
+            if self.generate_word.get():
+                steps.append("生成 Word")
+            tmpl = Path(self.template_report.get().strip()).name if self.template_report.get().strip() else "默认模板"
+            return f"{' + '.join(steps) or '未选择步骤'} · {tmpl}"
+
+        self.options_summary = ConfigSummaryRow(
+            self.content,
+            summary_fn=summarize_report_options,
+            watch=(self.fetch_data, self.generate_word, self.template_report),
+            relayout=self.refresh_viewport,
+        )
+        self.options_summary.grid(row=1, column=0, sticky="ew", pady=(px(self, SP_2), 0))
+        checks = options_row(self.options_summary.content, row=0, label="执行内容", options=(
+            ("抓取网站数据并汇总 Excel", self.fetch_data), ("生成 Word 报告", self.generate_word),
+        ))
+        template_chip = _add_path_chip_row(
+            self.options_summary.content,
+            row=1,
+            label="Word 模板",
+            variable=self.template_report,
+            command=self.choose_template,
+            placeholder="默认模板（可选）",
+        )
+        browse_buttons = [*source_chips, template_chip]
+
         self.source_day_labels = [tk.StringVar(self) for _ in range(3)]
-        for row, variable in enumerate(self.source_day_labels, start=1):
-            ttk.Label(form, textvariable=variable, style="Muted.TLabel").grid(
-                row=row, column=3, sticky="w", padx=(8, 0))
-        self.word_inputs = [widget for row in range(1, 5) for widget in form.grid_slaves(row=row)]
-        options = ttk.Frame(self.content)
-        options.grid(row=1, column=0, sticky="w", pady=(8, 0))
-        OptionCheckbutton(
-            options, text="抓取网站数据并汇总 Excel", variable=self.fetch_data
-        ).pack(side="left")
-        OptionCheckbutton(
-            options, text="生成 Word 报告", variable=self.generate_word
-        ).pack(side="left", padx=(16, 0))
+        self.source_status = [tk.StringVar(self) for _ in range(3)]
+        for hint, day, state in zip(self.source_hints, self.source_day_labels, self.source_status):
+            def show_hint(*_args, target=hint, date_label=day, status=state):
+                day_text = f"目标日期 {date_label.get()}" if date_label.get() else ""
+                target.set(" · ".join(filter(None, (day_text, status.get()))))
+            day.trace_add("write", show_hint)
+            state.trace_add("write", show_hint)
+        self.report_sources = browse_buttons
+        self.source_entries = {field: chip for field, chip in zip(
+            ("day_ahead_workbook", "online_workbook", "daily_workbook"), source_chips)}
+        self._source_chips = source_chips
 
         actions = self.actions
-        self.run_button = ttk.Button(
-            actions, text="开始生成", command=self.start_report
-        )
-        self.run_button.pack(side="left")
-        ttk.Button(
+        self.run_button = ttk.Button(actions, text="开始生成", command=self.start_report)
+        output_button = ttk.Button(
             actions,
             text="打开输出目录",
             command=lambda: _open_directory(data_path(self.paths.report_root / "输出")),
-        ).pack(side="left", padx=(8, 0))
+        )
+        self._output_directory = lambda: data_path(self.paths.report_root / "输出")
+        self.place_page_actions(self.run_button, output_button)
         self.auto_match_button = auto_button
-        for variable in (self.report_date, self.generate_word):
+        for variable in (self.report_date, self.generate_word, self.day_ahead_workbook,
+                         self.online_workbook, self.daily_workbook):
             variable.trace_add("write", self._refresh_sources)
         self._refresh_sources()
-        self.register_busy_widgets(
-            self.run_button, auto_button, *browse_buttons
-        )
+        self.register_busy_widgets(self.run_button, auto_button, *checks, *browse_buttons)
 
     def _refresh_sources(self, *_args) -> None:
-        if not self.generate_word.get():
-            for widget in self.word_inputs:
-                widget.grid_remove()
-            self.auto_match_button.pack_forget()
+        show_word = bool(self.generate_word.get())
+        for chip in self._source_chips:
+            chip.form_row.set_visible(show_word)
+        if not show_word:
+            self.auto_match_button.grid_remove()
             self.refresh_viewport()
             return
 
-        for widget in self.word_inputs:
-            widget.grid()
-        self.auto_match_button.pack(side="left", padx=(8, 0))
+        self.auto_match_button.grid()
         try:
             previous_day, report_day, daily_day = self.source_dates(self.report_date.get().strip())
             dates = [value.isoformat() for value in (report_day, previous_day, daily_day)]
         except (ValueError, OverflowError):
             dates = [""] * len(self.source_day_labels)
-        for label, value in zip(self.source_day_labels, dates):
+        sources = self.day_ahead_workbook, self.online_workbook, self.daily_workbook
+        for label, value, status, source in zip(self.source_day_labels, dates, self.source_status, sources):
             label.set(value)
+            path = source.get().strip()
+            day = clearing_file_date(Path(path)) if path else None
+            status.set("未找到文件" if not path or not Path(path).is_file()
+                       else "日期冲突" if day and day.isoformat() != value else "文件已就绪")
         self.refresh_viewport()
 
     @staticmethod
@@ -493,6 +511,8 @@ class ReportPage(ToolPage):
                 missing.append(target_day.isoformat())
             else:
                 variable.set(str(workbook))
+        for target_day, index in zip(target_dates, (1, 0, 2)):
+            self.source_status[index].set("未匹配 · 请手选" if target_day.isoformat() in missing else "已匹配")
         if missing:
             messagebox.showwarning(
                 "部分文件未找到",
@@ -533,14 +553,12 @@ class ReportPage(ToolPage):
         return self.run_output_command(command, self.paths.report_scripts_dir, token)
 
     def start_report(self) -> None:
-        report_date = self.report_date.get().strip()
-        try:
-            report_date = normalize_date_input(report_date)
-        except ValueError:
-            messagebox.showerror(
-                "日期格式错误", DATE_INPUT_ERROR, parent=self
-            )
+        if self.busy or self._source_task_running():
             return
+        active_inputs = self.report_sources if self.generate_word.get() else []
+        if not validate_rows(self.report_date_input, *active_inputs):
+            return
+        report_date = normalize_date_input(self.report_date.get())
         if not self.fetch_data.get() and not self.generate_word.get():
             messagebox.showerror("未选择任务", "请至少选择一个任务。", parent=self)
             return
@@ -555,18 +573,18 @@ class ReportPage(ToolPage):
                 ]
             )
         if self.generate_word.get():
-            raw_paths = [
-                self.online_workbook.get().strip(),
-                self.day_ahead_workbook.get().strip(),
-                self.daily_workbook.get().strip(),
-            ]
-            if any(not item for item in raw_paths):
-                messagebox.showerror(
-                    "缺少数据源", "生成 Word 报告需要选择三个 Excel 文件。", parent=self
-                )
-                return
-            source_paths = [Path(item) for item in raw_paths]
-            missing = [path for path in source_paths if not path.is_file()]
+            fields = ("online_workbook", "day_ahead_workbook", "daily_workbook")
+            labels = ("D-1 上网电量", "D 日前电量与价格", "D-2 日清数据")
+            source_paths = []
+            for field, label, day in zip(fields, labels, self.source_dates(report_date)):
+                text = getattr(self, field).get().strip()
+                source = Path(text).expanduser()
+                if not text or not source.is_file():
+                    self.source_entries[field].focus_set()
+                    messagebox.showerror("请核对数据源", f"{label} · 需要日期 {day} 的 Excel。", parent=self)
+                    return
+                source_paths.append(source)
+            missing = []
             template_text = self.template_report.get().strip()
             template = Path(template_text) if template_text else None
             if template is not None and not template.is_file():
@@ -587,6 +605,14 @@ class ReportPage(ToolPage):
                     template,
                 )
             )
+        output_dir = data_path(self.paths.report_root / "输出")
+        existing = list(output_dir.glob(f"每日数据汇总_*_{report_date}_vs_????-??-??.xlsx")) if self.fetch_data.get() else []
+        if self.generate_word.get():
+            existing.extend(path for path in (output_dir / report_filename(report_date),
+                                               output_dir / f"red_report_audit_{report_date}.json") if path.exists())
+        if existing and not self.confirm_submission("覆盖已有早报结果", "确认覆盖并生成",
+                                                    (f"报告日期  {report_date}",), existing):
+            return
         self.clear_log()
 
         def worker(token: CancellationToken) -> TaskOutput:
@@ -599,10 +625,19 @@ class ReportPage(ToolPage):
         self.run_in_thread(
             worker,
             action="run", status="正在生成报告...",
-            on_success=lambda result: self.show_results(
-                f"早报生成已完成 {len(commands)} 个步骤。", result.outputs,
-            ),
+            on_success=self._show_report_results,
         )
+
+    def _show_report_results(self, result: TaskOutput) -> None:
+        words = [p for p in result.outputs if p.suffix.lower() == ".docx"]
+        sheets = [p for p in result.outputs if p.suffix.lower() == ".xlsx"]
+        labels = {}
+        if len(words) == 1:
+            labels[words[0]] = "打开 Word"
+        if len(sheets) == 1:
+            labels[sheets[0]] = "打开 Excel"
+        self.show_results("早报生成完成", result.outputs,
+                          primary=words[0] if len(words) == 1 else None, labels=labels)
 
 
 class GroupUploadPage(ToolPage):
@@ -626,29 +661,41 @@ class GroupUploadPage(ToolPage):
         self.selected_paths: list[Path] = []
         self.selection_var = tk.StringVar(master=self, value="未选择文件")
         self.summary_var = tk.StringVar(
-            master=self, value="请选择能销数据；省内数据由内置模板自动生成。"
+            master=self, value="请选择能销数据"
         )
         self.force = tk.BooleanVar(master=self, value=False)
 
-        panel = ttk.LabelFrame(self.content, text="待上传文件", padding=FORM_PADDING)
+        panel = FormCard(self.content, text="待上传文件")
         panel.grid(row=0, column=0, sticky="ew")
-        self.choose_button = ttk.Button(panel, text="选择能销文件", command=self.choose_files)
-        self.choose_button.pack(anchor="w", pady=(0, 8))
-        ttk.Label(panel, textvariable=self.summary_var).pack(anchor="w")
-        ttk.Label(
-            panel,
-            textvariable=self.selection_var,
-            justify="left",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(8, 0))
+        self.file_name = tk.StringVar(self, value="")
+        file_hint = tk.StringVar(self)
 
-        actions = self.actions
-        self.upload_button = ttk.Button(
-            actions, text="开始上传", command=self.confirm_upload
+        def update_file_hint(*_args):
+            file_hint.set(f"{self.summary_var.get()} · 省内数据由内置模板自动生成。")
+
+        self.summary_var.trace_add("write", update_file_hint)
+        update_file_hint()
+        self.choose_button = _add_path_chip_row(
+            panel, row=0, label="能销数据", variable=self.file_name, command=self.choose_files,
+            hint=file_hint, placeholder="点击选择能销数据 Excel…",
         )
-        self.upload_button.pack(side="left")
-        overwrite = SettingCheckbutton(actions, text="已上传数据也覆盖", variable=self.force)
-        overwrite.pack(side="left", padx=(12, 0))
+        self.options_summary = ConfigSummaryRow(
+            self.content,
+            summary_fn=lambda: ("⚠ 覆盖已上传同日数据 · 省内按模板自动生成"
+                                if self.force.get() else "跳过已上传数据 · 省内按模板自动生成"),
+            watch=(self.force,),
+            warning_fn=lambda: bool(self.force.get()),
+            relayout=self.refresh_viewport,
+        )
+        self.options_summary.grid(row=1, column=0, sticky="ew", pady=(px(self, SP_2), 0))
+        risk = tk.StringVar(self)
+        def update_risk(*_args):
+            risk.set("将覆盖目标平台已上传的同日数据，请先核对目标日期。" if self.force.get() else "")
+        self.force.trace_add("write", update_risk)
+        overwrite, = options_row(self.options_summary.content, row=0, label="上传选项",
+                                 options=(("已上传数据也覆盖", self.force),), hint=risk)
+        self.upload_button = ttk.Button(self.actions, text="开始上传", command=self.confirm_upload)
+        self.place_page_actions(self.upload_button)
         self.register_busy_widgets(self.choose_button, self.upload_button, overwrite)
         self._initial_files_read = BackgroundRead(self)
         self._load_initial_files(self.file_dialogs.last_files("group_upload_input"), today or date.today())
@@ -708,12 +755,14 @@ class GroupUploadPage(ToolPage):
 
     def _show_file_error(self, paths, error):
         self.selected_paths = []
+        self.file_name.set(str(paths[0]) if paths else "")
         self.selection_var.set("\n".join(path.name for path in paths))
         reason = user_error_text(error, fallback="无法读取文件，请确认文件可访问后重试。")
         self.summary_var.set(f"文件校验失败：{reason}")
 
     def _show_validated_files(self, target_date, uploads):
         self.selected_paths = [item.path for item in uploads if item.kind == "能销"]
+        self.file_name.set(str(self.selected_paths[0]) if self.selected_paths else "")
         self.selection_var.set(
             "\n".join(
                 f"{'能销数据已校验' if item.kind == '能销' else '省内数据将按模板生成'}：{item.path.name}"
@@ -764,19 +813,22 @@ class GroupUploadPage(ToolPage):
         self.file_dialogs.remember_file("group_upload_input", selected)
 
     def confirm_upload(self) -> None:
+        if self.busy or self._source_task_running():
+            return
         if not self.selected_paths:
             messagebox.showwarning("缺少文件", "请先选择上传文件。", parent=self)
             return
-        if not messagebox.askokcancel(
-            "确认上传",
-            f"{self.summary_var.get()}\n\n{self.selection_var.get()}\n\n"
-            + ("将重新导入已上传的数据。" if self.force.get() else "已上传的数据将在查询后跳过。"),
-            parent=self,
+        selected_paths = list(self.selected_paths)
+        force = self.force.get()
+        if not self.confirm_submission(
+            "上传集团每日数据", "确认上传并建报",
+            (self.summary_var.get(), "目标：集团每日数据系统。省内数据由内置模板生成。",
+             "按业务日期上传并在需要时新建日报。",
+             "将重新导入已上传的数据。" if force else "已上传的数据将在查询后跳过。"),
+            selected_paths, risk_level="warning" if force else "info",
         ):
             return
         self.clear_log()
-        selected_paths = list(self.selected_paths)
-        force = self.force.get()
 
         def upload() -> None:
             module = load_module("toolbox_group_upload", self.paths.group_upload)
@@ -795,6 +847,7 @@ class GroupUploadPage(ToolPage):
         self.run_in_thread(
             upload,
             action="run", status="正在上传集团每日数据...",
+            cancellable=False, request=(self.tool_id, dict(files=[str(path) for path in selected_paths], force=force)),
             on_success=lambda _result: self.show_results("集团每日数据处理完成，上传与跳过明细见运行日志。"),
         )
 
@@ -806,7 +859,7 @@ class GroupUploadPage(ToolPage):
         )
 
 
-class MarketTableUpdatePage(ToolPage):
+class MarketTableUpdatePage(WorkbookUpdatePage):
     tool_id = 'market-table'
     MAPPING_DESCRIPTIONS = (
         "现货运行日报 > 市场负荷信息 > 日前：来源日期为基准日期 D；写入 基准年份的市场情况 工作表对应日期行 B:U。",
@@ -848,60 +901,104 @@ class MarketTableUpdatePage(ToolPage):
         self.overwrite = tk.BooleanVar(master=self, value=True)
         self.create_backup = tk.BooleanVar(master=self, value=True)
 
-        form = ttk.LabelFrame(self.content, text="更新设置", padding=FORM_PADDING)
-        form.grid(row=0, column=0, sticky="ew")
-        form.columnconfigure(1, weight=1)
-        dates = add_date_row(form, row=0, label="基准日期范围",
-                             start_variable=self.start_date, end_variable=self.end_date)
-        browse = _add_path_row(
-            form,
-            row=1,
-            label="市场 Excel",
-            variable=self.workbook,
-            command=self.choose_workbook,
-            button_text="选择文件",
-        )
-        options = ttk.Frame(form)
-        options.grid(row=2, column=0, columnspan=3, sticky="w", pady=(5, 0))
-        SettingCheckbutton(options, text="覆盖非空单元格", variable=self.overwrite).pack(side="left")
-        SettingCheckbutton(options, text="写入前生成时间戳备份",
-                           variable=self.create_backup).pack(side="left", padx=(16, 0))
+        self.build_update_form("基准日期范围")
+        self.add_workbook_target()
+        self.mapping_lines = tuple(f"{index}. {text}" for index, text in enumerate(self.MAPPING_DESCRIPTIONS, 1))
+        self.date_inputs = self.dates
 
-        mapping = self.disclosure(self.content, 1, "更新口径")
-        mapping.columnconfigure(0, weight=1)
-        mapping.rowconfigure(0, weight=1)
+        sources = ttk.Frame(self.content, style="Workspace.TFrame")
+        sources.grid(row=1, column=0, sticky="ew", pady=(px(self, SP_2), 0))
+        source_header = ttk.Frame(sources, style="Workspace.TFrame")
+        source_header.pack(fill="x")
+        ttk.Label(source_header, text="数据来源日期", style="FormLabel.TLabel").pack(side="left")
+        self.source_year = tk.StringVar(self)
+        ttk.Label(source_header, textvariable=self.source_year, style="FormSubtle.TLabel").pack(side="right")
+        self.source_hint = tk.StringVar(self)
+        self.source_cells = ttk.Frame(sources, style="Workspace.TFrame")
+        self.source_cells.pack(fill="x", pady=px(self, SP_1))
+        self.source_cells.bind("<Configure>", self._layout_source_dates)
+        source_hint_label = ttk.Label(sources, textvariable=self.source_hint, style="FormSubtle.TLabel", justify="left")
+        source_hint_label.pack(fill="x")
+        wrap_to_width(source_hint_label, sources)
+        self.source_dates = []
+        for offset, label in (
+            (0, "日前负荷、运行数据"),
+            (MARKET_DAY_AHEAD_LAG, "日前市场、运行方式"),
+            (MARKET_REALTIME_LAG, "实际负荷、实时市场"),
+            (MARKET_SETTLEMENT_LAG, "发电侧与用电侧结算"),
+        ):
+            cell = ttk.Frame(self.source_cells, style="Workspace.TFrame")
+            ttk.Label(cell, text="D" if not offset else f"D-{offset}",
+                      style="FormSubtle.TLabel").pack(anchor="w")
+            ttk.Separator(cell).pack(fill="x", pady=(3, 2))
+            day = ttk.Label(cell, style="DateSource.TLabel")
+            day.pack(anchor="w")
+            ttk.Label(cell, text=label, style="FormSubtle.TLabel").pack(anchor="w")
+            self.source_dates.append((offset, cell, day))
 
-        self.mapping_text = tk.Text(
-            mapping,
-            width=1,
-            height=8,
-            wrap="word",
-            font="TkTextFont",
-            borderwidth=0,
-            padx=4,
-            pady=4,
+        self.add_write_options(rules_text="\n".join(self.mapping_lines))
+        self.options_summary.grid(row=2, column=0, sticky="ew", pady=(px(self, SP_2), 0))
+        self.mapping_copy = ttk.Button(
+            self.options_summary.content,
+            text="复制更新口径",
+            style="SummaryLink.TButton",
+            command=self._copy_mapping,
         )
-        self.mapping_text.grid(row=0, column=0, sticky="nsew")
-        self.mapping_scrollbar = ttk.Scrollbar(
-            mapping, orient="vertical", command=self.mapping_text.yview
-        )
-        self.mapping_scrollbar.grid(row=0, column=1, sticky="ns")
-        self.mapping_text.configure(yscrollcommand=self.mapping_scrollbar.set)
-        for index, description in enumerate(self.MAPPING_DESCRIPTIONS, start=1):
-            self.mapping_text.insert("end", f"{index}. {description}\n")
-        self.mapping_text.configure(state="disabled")
+        self.mapping_copy.grid(row=2, column=1, sticky="w", pady=(px(self, SP_1), 0))
 
-        actions = self.actions
-        self.update_button = ttk.Button(
-            actions, text="开始更新", command=self.start_update
-        )
-        self.update_button.pack(side="left")
-        preview = ttk.Button(actions, text=WORKBOOK_PREVIEW_ACTION[1],
-                             command=lambda: self.start_update(dry_run=True))
-        preview.pack(side="left", padx=(8, 0))
-        self.register_busy_widgets(browse, self.update_button, preview, dates.start_entry, dates.end_entry,
-                                   *(child for child in form.winfo_children() if isinstance(child, ttk.Entry)),
-                                   *options.winfo_children())
+        self.add_update_actions(preview=True)
+        for variable in (self.start_date, self.end_date, self.workbook, self.overwrite):
+            variable.trace_add("write", self._refresh_market_scope)
+        self._market_columns = 0
+        self._layout_source_dates()
+        self._refresh_market_scope()
+
+    def _copy_mapping(self):
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(self.mapping_lines))
+
+    def _layout_source_dates(self, _event=None) -> None:
+        available = self.source_cells.winfo_width()
+        required = max(cell.winfo_reqwidth() for _, cell, _ in self.source_dates) * 4 + 32
+        columns = 4 if available >= required else 2
+        if columns == self._market_columns:
+            return
+        self._market_columns = columns
+        for index in range(4):
+            self.source_cells.columnconfigure(index, weight=int(index < columns), uniform="source")
+        for index, (_, cell, _) in enumerate(self.source_dates):
+            cell.grid(row=index // columns, column=index % columns, sticky="ew", padx=(0, 8), pady=5)
+
+    def _refresh_market_scope(self, *_args) -> None:
+        start, end = self.date_inputs.selected_dates()
+        problem = ("请输入有效的开始日期。" if start is None else
+                   "请输入有效的结束日期。" if end is None else
+                   "结束日期早于开始日期，请重新选择。" if start > end else
+                   "起始日期过早，无法计算来源日期。" if start.toordinal() <= MARKET_SETTLEMENT_LAG else "")
+        if problem:
+            for _, cell, _ in self.source_dates:
+                cell.grid_remove()
+            self._market_columns = 0
+            self.source_hint.set(problem)
+            self.source_year.set("")
+            self.ready_summary.set("需修正 · 请核对基准日期")
+        else:
+            cross_year = start.year != (start - timedelta(days=MARKET_SETTLEMENT_LAG)).year
+            for offset, _, label in self.source_dates:
+                source_day = start - timedelta(days=offset)
+                label.configure(text=source_day.isoformat() if cross_year else source_day.strftime("%m / %d"),
+                                style="DateSourceYear.TLabel" if cross_year else "DateSource.TLabel")
+            self._layout_source_dates()
+            self.source_hint.set("按起始日示例，区间内逐日顺延" if start != end else "")
+            self.source_year.set("" if cross_year else f"{start.year} 年")
+            name = Path(self.workbook.get().strip()).name
+            self.ready_summary.set("" if name else "请选择市场 Excel")
+        for button in (self.update_button, self.preview_button):
+            button.state(["disabled" if problem or self.busy else "!disabled"])
+
+    def set_busy(self, busy: bool, status: str = "") -> None:
+        super().set_busy(busy, status)
+        self._refresh_market_scope()
 
     def build_update_command(self, start_date: date, workbook: Path, *,
                              end_date: date | None = None, dry_run: bool = False) -> list[str]:
@@ -924,35 +1021,28 @@ class MarketTableUpdatePage(ToolPage):
             self.file_dialogs.remember_file("market_workbook", selected)
 
     def start_update(self, *, dry_run: bool = False) -> None:
-        try:
-            start_date = parse_date_input(self.start_date.get())
-            end_date = parse_date_input(self.end_date.get())
-        except ValueError:
-            messagebox.showerror(
-                "日期格式错误", DATE_INPUT_ERROR, parent=self
-            )
+        if self.busy or self._source_task_running() or not validate_rows(self.dates, self.workbook_button):
             return
-        if end_date < start_date:
-            messagebox.showerror("日期范围错误", "结束日期不能早于开始日期。", parent=self)
-            return
+        start_date, end_date = parse_date_input(self.start_date.get()), parse_date_input(self.end_date.get())
         workbook = Path(self.workbook.get().strip()).expanduser()
-        if not workbook.is_file():
-            messagebox.showerror(
-                "文件无效", f"请选择有效 Excel 文件：\n{workbook}", parent=self
-            )
-            return
-        if not dry_run and self.overwrite.get() and not self.confirm_workbook_overwrite(
-            (workbook,), f"基准日期  {start_date} 至 {end_date}", backup=self.create_backup.get(),
+        overwrite, backup = self.overwrite.get(), self.create_backup.get()
+        command = self.build_update_command(start_date, workbook, end_date=end_date, dry_run=dry_run)
+        revision = self._preview_revision
+        if not dry_run and not self.confirm_workbook_write(
+            (workbook,), f"{start_date} 至 {end_date}", overwrite=overwrite, backup=backup,
         ):
             return
         self.clear_log()
         self.run_process(
-            self.build_update_command(start_date, workbook, end_date=end_date, dry_run=dry_run),
+            command,
             action="preview" if dry_run else "run", cwd=self.paths.market_table_update_dir,
             status="正在预览市场表变更..." if dry_run else "正在更新市场表...",
             structured=True,
-            on_success=lambda result: self.show_results(
-                "预览完成，待写变更见运行日志。" if dry_run else "市场表更新任务已完成。", result.outputs),
+            request=(self.tool_id, dict(start_date=start_date.isoformat(), end_date=end_date.isoformat(),
+                                       workbook=str(workbook), overwrite=overwrite, create_backup=backup)),
+            on_success=(lambda _: self.show_workbook_preview(
+                (workbook,), f"{start_date} 至 {end_date}", revision)) if dry_run
+            else (lambda result: self.show_results("市场表更新任务已完成。", result.outputs)),
         )
 
     def start_login(self) -> None:
@@ -998,62 +1088,72 @@ class GuangdongPricePage(ToolPage):
         )
         self.training_months = tk.StringVar(master=self, value="0")
         self.forecast_days = tk.StringVar(master=self, value="1")
+        self.historical_only = tk.BooleanVar(master=self, value=False)
 
-        form = ttk.LabelFrame(self.content, text="1. 补齐历史数据总表", padding=FORM_PADDING)
+        form = FormCard(self.content, text="预测参数")
         form.grid(row=0, column=0, sticky="ew")
         form.columnconfigure(1, weight=1)
-        ttk.Label(form, text="运行日 D").grid(row=0, column=0, sticky="w", pady=3)
-        DateInput(form, textvariable=self.run_date, width=16).grid(
-            row=0, column=1, sticky="w", pady=3
+        self.run_date_input = date_row(form, row=0, label="运行日 D", variable=self.run_date)
+
+        def integer_input(parent_frame, row, label, variable, choices, valid, error, hint=""):
+            form_row = FormRow(parent_frame, row, label, required=True, hint=hint)
+            field = ttk.Spinbox(form_row.body, from_=choices[0], to=choices[1], textvariable=variable, width=8)
+            field.grid(row=0, column=0, sticky="w")
+            field.form_row = form_row
+
+            def validate():
+                try:
+                    if valid(int(variable.get())):
+                        return None, None
+                except ValueError:
+                    pass
+                return field, error
+
+            form_row.bind_fields((field,), (variable,), validate)
+            return field
+
+        forecast_scope = tk.StringVar(self)
+        self.forecast_days_entry = integer_input(form, 1, "预测天数", self.forecast_days, (1, 15),
+                                                 lambda days: 1 <= days <= 15, "预测天数须为 1 至 15 的整数。",
+                                                 hint=forecast_scope)
+        ttk.Checkbutton(form, text="仅用历史供需", variable=self.historical_only).grid(row=2, column=0, sticky="w")
+
+        def summarize_gd_config():
+            master_name = Path(self.master_workbook.get().strip() or "数据总表").name
+            months = self.training_months.get().strip()
+            train_text = "滚动训练 自动" if months in ("", "0") else f"滚动训练 {months} 月"
+            out_name = Path(self.prediction_output_dir.get().strip() or "输出目录").name
+            return f"{master_name} · {train_text} · 输出至 {out_name}"
+
+        self.config_summary = ConfigSummaryRow(
+            self.content,
+            summary_fn=summarize_gd_config,
+            watch=(self.master_workbook, self.training_months, self.prediction_output_dir),
+            relayout=self.refresh_viewport,
         )
-        master_button = _add_path_row(
-            form,
-            row=1,
+        self.config_summary.grid(row=1, column=0, sticky="ew", pady=(px(self, SP_2), 0))
+        self.master_picker = _add_path_chip_row(
+            self.config_summary.content,
+            row=0,
             label="数据总表",
             variable=self.master_workbook,
             command=lambda: self.open_business_directory(self.master_workbook.get(), workbook=True),
-            button_text="打开目录", icon=False,
+            required=True, allow_new=True, resolve=self.resolve_business_path,
         )
-
-        prediction = ttk.LabelFrame(self.content, text="2. 使用总表预测 D+1 至 D+15", padding=FORM_PADDING)
-        prediction.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-        prediction.columnconfigure(1, weight=1)
-        ttk.Label(prediction, text="建模输入表").grid(row=0, column=0, sticky="w", pady=3)
-        input_name = tk.StringVar(self)
-
-        def update_input_name(*_args):
-            value = self.prediction_input.get().strip()
-            input_name.set(Path(value).name if value else "未设置数据总表")
-
-        self.prediction_input.trace_add("write", update_input_name)
-        update_input_name()
-        ttk.Label(prediction, textvariable=input_name, justify="left").grid(
-            row=0, column=1, columnspan=2, sticky="w", pady=3)
-        prediction_dir_button = _add_path_row(
-            prediction,
+        self.prediction_picker = _add_path_chip_row(
+            self.config_summary.content,
             row=1,
             label="预测输出目录",
             variable=self.prediction_output_dir,
             command=self.choose_prediction_output_dir,
-            button_text="选择目录",
+            kind="dir", required=True, writable=True, allow_new=True,
+            resolve=self.resolve_business_path,
         )
-        ttk.Label(prediction, text="滚动训练月数（0 为自动）").grid(
-            row=3, column=0, sticky="w", pady=3
+        self.training_months_entry = integer_input(
+            self.config_summary.content, 2, "滚动训练月数", self.training_months, (0, 24),
+            lambda months: months >= 0, "填 0 自动选择，或填写至少 1 个月的整数。",
+            hint="0 为自动选择训练窗口",
         )
-        self.training_months_entry = ttk.Spinbox(
-            prediction, from_=0, to=24, textvariable=self.training_months, width=8
-        )
-        self.training_months_entry.grid(row=3, column=1, sticky="w", pady=3)
-        ttk.Label(prediction, text="预测天数").grid(
-            row=5, column=0, sticky="w", pady=3
-        )
-        self.forecast_days_entry = ttk.Spinbox(
-            prediction, from_=1, to=15, textvariable=self.forecast_days, width=8
-        )
-        self.forecast_days_entry.grid(row=5, column=1, sticky="w", pady=3)
-        forecast_scope = tk.StringVar(self)
-        forecast_status = ttk.Label(prediction, textvariable=forecast_scope, style="Muted.TLabel")
-        forecast_status.grid(row=6, column=0, columnspan=3, sticky="w", pady=3)
 
         def update_forecast_scope(*_args):
             try:
@@ -1062,36 +1162,31 @@ class GuangdongPricePage(ToolPage):
                 if not 1 <= days <= 15:
                     raise ValueError
             except (ValueError, tk.TclError):
-                forecast_status.configure(style="Alert.TLabel")
                 forecast_scope.set("选择有效运行日期和 1 至 15 个预测日。")
                 return
             start = run_day + timedelta(days=1)
             end = run_day + timedelta(days=days)
             scope = f"D+1  {start}" if days == 1 else f"D+1 至 D+{days}  {start} 至 {end}"
-            forecast_status.configure(style="Muted.TLabel")
             forecast_scope.set(scope)
 
         self.run_date.trace_add("write", update_forecast_scope)
         self.forecast_days.trace_add("write", update_forecast_scope)
         update_forecast_scope()
 
-        self.update_button = ttk.Button(form, text="补齐数据总表", command=self.start_update)
-        self.update_button.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        self.predict_button = ttk.Button(self.actions, text="运行日前预测", command=self.start_prediction, style="Primary.TButton")
-        self.predict_button.pack(side="left")
-        ttk.Button(
-            self.actions,
-            text="打开预测目录",
-            command=lambda: self.open_business_directory(self.prediction_output_dir.get()),
-        ).pack(side="left", padx=(8, 0))
+        self.update_button = ttk.Button(self.actions, text="补齐数据总表", command=self.start_update)
+        self.predict_button = ttk.Button(self.actions, text="运行日前预测", command=self.start_prediction)
+        self.master_picker.use_folder_as_action()
+        self.prediction_picker.use_footer_folder()
+        self._output_directory = self.prediction_picker.folder_path
+        output_button = ttk.Button(self.actions, text="打开输出目录",
+                                   command=lambda: self.open_business_directory(self.prediction_output_dir.get()))
+        self.place_page_actions(self.predict_button, output_button, self.update_button)
         self.register_busy_widgets(
             self.update_button,
             self.predict_button,
-            master_button,
-            prediction_dir_button,
+            self.master_picker, self.prediction_picker, self.training_months_entry, self.forecast_days_entry,
         )
-        self.update_button.configure(style="TButton")
-        self.append_log("运行预测时先补齐近一年总表，再生成每日 96 点电价。账号可在底部“显示辅助面板”管理。")
+        self.ready_summary.set("")
 
     def resolve_business_path(self, text: str) -> Path:
         if not text.strip():
@@ -1144,19 +1239,23 @@ class GuangdongPricePage(ToolPage):
         training_months: int | None = None,
     ) -> list[str]:
         months = training_months if training_months is not None else int(self.training_months.get())
-        return commands.prediction(self.paths, input_path, output_dir, forecast_days, months, normalize_date_input(self.run_date.get()))
+        return commands.prediction(self.paths, input_path, output_dir, forecast_days, months,
+                                   normalize_date_input(self.run_date.get()), historical_only=self.historical_only.get())
 
     def start_update(self) -> None:
-        try:
-            run_date = normalize_date_input(self.run_date.get())
-            master_text = self.master_workbook.get().strip()
-            if not master_text:
-                raise ValueError("数据总表路径不能为空")
-            master_path = self.resolve_business_path(master_text)
-            if master_path.suffix.lower() != ".xlsx":
-                raise ValueError("数据总表必须是 .xlsx 文件")
-        except ValueError as exc:
-            messagebox.showerror("参数无效", user_error_text(exc), parent=self)
+        if self.busy or self._source_task_running():
+            return
+        if not validate_rows(self.run_date_input, self.master_picker):
+            return
+        run_date = normalize_date_input(self.run_date.get())
+        master_path = self.resolve_business_path(self.master_workbook.get())
+        if master_path.suffix.lower() != ".xlsx":
+            self.master_picker.form_row.reject("数据总表必须是 .xlsx 文件。")
+            return
+        if master_path.exists() and not self.confirm_submission(
+            "补齐已有数据总表", "确认更新总表",
+            (f"基准日期  {run_date}", "合并总表缺失数据，写入前生成备份。"), (master_path,),
+        ):
             return
         self.clear_log()
         self.append_log(f"检查截至 {run_date} 的空缺数据")
@@ -1174,55 +1273,58 @@ class GuangdongPricePage(ToolPage):
         self.run_in_thread(
             worker,
             action="update", status="正在抓取并合并广东现货数据...",
+            request=(self.tool_id, dict(run_date=run_date, master_workbook=str(master_path))),
             on_success=finished,
         )
 
     def start_prediction(self) -> None:
-        try:
-            normalize_date_input(self.run_date.get())
-            input_text = self.prediction_input.get().strip()
-            output_text = self.prediction_output_dir.get().strip()
-            if not input_text or not output_text:
-                raise ValueError("数据总表与预测输出目录不能为空")
-            input_path = self.resolve_business_path(input_text)
-            output_dir = self.resolve_business_path(output_text)
-        except (ValueError, tk.TclError) as exc:
-            messagebox.showerror("参数无效", user_error_text(exc), parent=self)
+        if self.busy or self._source_task_running():
             return
-        try:
-            training_months = int(self.training_months.get())
-        except ValueError:
-            messagebox.showerror("训练窗口无效", "滚动训练月数须为整数。填 0 自动选择，或填写至少 1 个月。", parent=self)
-            self.training_months_entry.focus_set()
+        if not validate_rows(self.run_date_input, self.master_picker, self.prediction_picker,
+                             self.training_months_entry, self.forecast_days_entry):
             return
-        try:
-            forecast_days = int(self.forecast_days.get())
-        except ValueError:
-            messagebox.showerror("预测天数无效", "预测天数须为 1 至 15 的整数。", parent=self)
-            self.forecast_days_entry.focus_set()
-            return
+        run_date = normalize_date_input(self.run_date.get())
+        input_path = self.resolve_business_path(self.prediction_input.get())
+        output_dir = self.resolve_business_path(self.prediction_output_dir.get())
+        training_months = int(self.training_months.get())
+        forecast_days = int(self.forecast_days.get())
         if not input_path.is_file():
-            messagebox.showerror("文件不存在", "请选择有效的建模输入表。", parent=self)
+            self.master_picker.form_row.reject("请选择有效的建模输入表。")
             return
-        if training_months != 0 and training_months < 1:
-            messagebox.showerror("训练窗口无效", "填 0 自动选择，或填写至少 1 个月。", parent=self)
-            return
-        if not 1 <= forecast_days <= 15:
-            messagebox.showerror("预测天数无效", "预测天数必须在 1 至 15 之间。", parent=self)
+        filename = prediction_filename(forecast_days)
+        outputs = (output_dir / filename, output_dir / "MAE.json")
+        existing = tuple(path for path in outputs if path.exists())
+        command = self.build_prediction_command(input_path, output_dir, forecast_days, training_months)
+        if existing and not self.confirm_submission(
+            "覆盖预测结果", "确认覆盖并预测",
+            (f"基准日期  {run_date}", f"预测范围  D+1 至 D+{forecast_days}"), existing,
+        ):
             return
         self.clear_log()
         self.run_process(
-            self.build_prediction_command(
-                input_path, output_dir, forecast_days, training_months
-            ),
+            command,
             action="predict", cwd=self.paths.guangdong_price_dir,
+            request=(self.tool_id, dict(run_date=run_date, master_workbook=str(input_path),
+                                       prediction_output_dir=str(output_dir), forecast_days=forecast_days,
+                                       training_months=training_months, historical_only=self.historical_only.get())),
             status="正在训练并生成日前电价预测...",
-            on_success=lambda _code: self.show_results("日前电价预测完成。", (output_dir,)),
+            on_success=lambda _code: self.show_results(
+                "日前电价预测完成。", tuple(p for p in outputs if p.is_file()),
+                primary=outputs[0], labels={outputs[0]: "打开预测表", outputs[1]: "打开误差指标"},
+            ),
         )
 
 
 class WpsWriterPage(ToolPage):
     tool_id = "wps-writer"
+
+    def confirm_close(self) -> bool:
+        frame = getattr(self, "writer_frame", None)
+        if frame is None or not frame.write_in_progress():
+            return True
+        messagebox.showwarning("WPS 正在写入", "请等待保存与回读完成后再关闭窗口。", parent=self)
+        return False
+
     def __init__(
         self, parent: tk.Misc, paths: ToolPaths, registry: TaskRegistry
     ) -> None:
@@ -1231,12 +1333,14 @@ class WpsWriterPage(ToolPage):
             registry=registry,
             title="WPS 写入工具",
             expand_content=True,
+            fixed_actions=False,
         )
         self.paths = paths
         # WpsWriterFrame owns its browser/write lifecycle and its own module log.
         # The generic ToolPage task console is unused here and would show a
         # second, misleading empty log and cancel button.
         self.set_task_console_visible(False)
+        self.content.fixed_execution_parent = getattr(parent, "fixed_actions_parent", None)
         self.content.rowconfigure(0, weight=1)
         self.content.columnconfigure(0, weight=1)
         self.actions.grid_remove()
@@ -1329,7 +1433,7 @@ class WpsWriterPage(ToolPage):
         message = user_error_text(error, fallback="写入工具加载失败，请查看运行日志。")
         self._writer_load_done = True
         self.actions.grid()
-        panel = ttk.LabelFrame(self.content, text="写入工具加载失败", padding=FORM_PADDING)
+        panel = FormCard(self.content, text="写入工具加载失败")
         panel.grid(row=0, column=0, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         ttk.Label(panel, text=message, style="Alert.TLabel", wraplength=760).grid(

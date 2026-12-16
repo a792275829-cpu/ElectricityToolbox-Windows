@@ -142,9 +142,12 @@ class MarketPriceComparisonTests(unittest.TestCase):
                     # Render actual templates and read back the comparison markup.
                     display_report = copy.deepcopy(report)
                     display_report["appendices"] = {period: {"rows": []} for period in ("day_ahead", "realtime")}
+                    display_report["strategies"] = [{"plant": "示例电厂", "text": "负荷 <500MW & 低峰"}]
                     for renderer in (render_legacy_concise_report, render_print_report):
                         html = renderer(folder, display_report).read_text(encoding="utf-8")
                         self.assertIn("全省日前均价", html)
+                        self.assertTrue("负荷 &lt;500MW &amp; 低峰" in html,
+                                        f"{renderer.__name__} 未转义策略文本")
                         expected_text = f"环比 {'▲ ' if expected > 0 else '▼ ' if expected < 0 else ''}{abs(expected):g}"
                         self.assertTrue(expected_text in html, f"{renderer.__name__} 缺少 {expected_text}")
                     phone, printing = folder / "phone.pdf", folder / "print.pdf"
