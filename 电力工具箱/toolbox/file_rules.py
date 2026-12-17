@@ -1,21 +1,15 @@
 from __future__ import annotations
-import re
 from datetime import date, timedelta
 from pathlib import Path
 
 # 单一实现放在根目录，供 toolbox 包与独立的报告 GUI 共用；此处保留名字，
 # 让已有的 `from .file_rules import clearing_file_date` 调用方继续可用。
-from toolbox_dates import clearing_file_date
+from toolbox_dates import clearing_file_date, daily_pdf_filename_stamp
 
 
 def default_output_for_pdf(pdf_path: str | Path) -> Path:
     source = Path(pdf_path).expanduser()
-    year = re.search(r"(20\d{2})", source.name)
-    month_day = re.search(r"[\(（](\d{2})\.(\d{2})[\)）]", source.name)
-    if year and month_day:
-        suffix = f"{year.group(1)}{month_day.group(1)}{month_day.group(2)}"
-    else:
-        suffix = source.stem
+    suffix = daily_pdf_filename_stamp(source) or source.stem
     return source.parent / f"现货运行日报报价容量区间{suffix}.xlsx"
 
 

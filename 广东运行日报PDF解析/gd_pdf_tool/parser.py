@@ -21,6 +21,7 @@ from functools import wraps
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from toolbox_dates import daily_pdf_filename_stamp
 from toolbox_native_compute import unmix as native_unmix, with_native_session
 from toolbox_native_domain import invoke as _invoke_native_domain
 
@@ -193,10 +194,9 @@ def parse_pdf(
 
 
 def extract_report_date(pdf_path: Path) -> str:
-    year_match = re.search(r"(20\d{2})", pdf_path.name)
-    md_match = re.search(r"[\(（](\d{2})\.(\d{2})[\)）]", pdf_path.name)
-    if year_match and md_match:
-        return f"{year_match.group(1)}{md_match.group(1)}{md_match.group(2)}"
+    stamp = daily_pdf_filename_stamp(pdf_path)
+    if stamp:
+        return stamp
 
     page_number = None
     try:

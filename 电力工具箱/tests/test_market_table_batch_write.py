@@ -13,6 +13,38 @@ from toolbox.runtime import load_module
 
 
 class MarketTableBatchWriteTests(unittest.TestCase):
+    def test_capacity_follows_header_and_preserves_gas_limit(self) -> None:
+        """气量约束占用 AE 时，检修容量只能写 AF，缺失或重复表头必须停止。"""
+        module = load_module("market_table_capacity",
+            Path(__file__).resolve().parents[2] / "市场表更新/update_market_table.py")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "market.xlsx"
+            book = Workbook()
+            market = book.active
+            market.title = module.MARKET_SHEET_NAME
+            for key, label in {"B1": "日前", "V1": "日前市场", "AH1": "实际", "BB1": "实时市场",
+                               "BF2": "发电侧结算", "BR2": "用户侧结算", "BR3": "市场用户总用电量"}.items():
+                market[key] = label
+            cost = book.create_sheet(module.COST_SHEET_NAME)
+            for key, label in {"B1": "汕头", "N1": "火电成本", "AA2": "总台数", "AB2": "煤机台数",
+                               "AC2": "气机台数", "AE2": "气量约束上限（折上网）", "AF2": "检修\n容量"}.items():
+                cost[key] = label
+            day = date(2026, 12, 16)
+            cost["A4"], cost["AE4"] = day, 99
+            book.save(path)
+            module.validate_workbook_headers(path, range(2026, 2027))
+            module.write_market_board_online_unit_values(path, day, [20, 21], overwrite=True)
+            saved = load_workbook(path)
+            sheet = saved[module.COST_SHEET_NAME]
+            self.assertEqual([sheet[key].value for key in ("AA4", "AE4", "AF4")], [20, 99, 21])
+            saved.close()
+            for label in ("检修容量", None):
+                cost["AE2"] = cost["AF2"] = label
+                book.save(path)
+                with self.assertRaisesRegex(RuntimeError, "检修容量"):
+                    module.validate_workbook_headers(path, range(2026, 2027))
+            book.close()
+
     def test_missing_previous_market_sheet_stops_before_login(self) -> None:
         module = load_module("market_table_previous_year_preflight",
             Path(__file__).resolve().parents[2] / "市场表更新/update_market_table.py")
@@ -42,6 +74,7 @@ class MarketTableBatchWriteTests(unittest.TestCase):
             previous["B2"].number_format = "0.00%"
             market = book.create_sheet("2027年市场情况")
             cost = book.create_sheet("2027年运行方式及成本")
+            cost["AE1"] = "检修容量"
             for sheet in (market, cost):
                 sheet["A2"] = date(2027, 1, 1)
             book.save(path)
@@ -139,6 +172,7 @@ class MarketTableBatchWriteTests(unittest.TestCase):
             sheet = workbook.active
             sheet.title = module.COST_SHEET_NAME
             sheet["A2"] = date(2026, 9, 23)
+            sheet["AE1"] = "检修容量"
             sheet["A3"] = date(2026, 9, 24)
             sheet["AA2"].number_format = "[$-409]yyyy/mm/dd;@"
             sheet["AA3"].number_format = "0_ "

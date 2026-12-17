@@ -55,8 +55,6 @@ def parse_node_prices(path: Path) -> NodePriceSummary:
                     continue
                 if len(row) <= item_col or "电价" not in str(row[item_col].value):
                     raise ValueError(f"{path.name} / {node}：数据项不是电价")
-                if (province and province_prices is not None) or (not province and node in nodes):
-                    raise ValueError(f"{path.name}：节点重复 {node}，停止汇总")
                 values = []
                 for slot, column in zip(NODE_TIME_SLOTS, columns):
                     raw = row[column].value if len(row) > column else None
@@ -69,11 +67,16 @@ def parse_node_prices(path: Path) -> NodePriceSummary:
                     except (TypeError, ValueError) as exc:
                         raise ValueError(f"{path.name} / {node} / {slot}：电价缺失或无效") from exc
                     values.append(value)
+                sheet_matched = True
+                previous = province_prices if province else nodes.get(node)
+                if previous is not None:
+                    if previous != values:
+                        raise ValueError(f"{path.name}：节点重复 {node}，96 点电价不一致，停止汇总")
+                    continue
                 if province:
                     province_prices = values
                 else:
                     nodes[node] = values
-                sheet_matched = True
             if sheet_matched:
                 day = clearing_file_date(Path(sheet.title))
                 if day is None:

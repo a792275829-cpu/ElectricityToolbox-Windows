@@ -335,14 +335,14 @@ class CredentialsPanel(ttk.Frame):
         self._verification_id = None
         if self._closed or self._paused:
             return
-        if time.monotonic() >= self._deadline:
-            self.stop_verification(notify=False)
-            self._set_status("✗ 验证超时，请重试", "error", retry=True)
-            return
         while True:
             try:
                 candidate, revision, error, job_id = self._verification_queue.get_nowait()
             except queue.Empty:
+                if time.monotonic() >= self._deadline:
+                    self.stop_verification(notify=False)
+                    self._set_status("✗ 验证超时，请重试", "error", retry=True)
+                    return
                 self._verification_id = self.after(100, self._poll_verification)
                 return
             if job_id == self._job_id:
