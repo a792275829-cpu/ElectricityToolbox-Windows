@@ -216,6 +216,26 @@ class CredentialsPanelTests(unittest.TestCase):
         self.root.destroy()
         gc.collect()
 
+    def test_delayed_poll_uses_completed_verification_but_skips_stale_jobs(self):
+        from toolbox.ui.credentials_panel import CredentialsPanel
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            accounts.CredentialStore(root).save("sample", "test")
+            panel = CredentialsPanel(self.root, root, auto_verify=False)
+            revision = panel.store.load()["revision"]
+            panel._deadline = 0
+            panel._verification_generation = panel._edit_generation
+            result = (("sample", "test"), revision, None, panel._job_id)
+            panel._verification_queue.put(result)
+            panel._poll_verification()
+            self.assertEqual(panel.status_kind, "valid")
+            panel._job_id += 1
+            panel._verification_queue.put(result)
+            with mock.patch.object(panel, "_set_status") as status:
+                panel._poll_verification()
+                status.assert_called_with("✗ 验证超时，请重试", "error", retry=True)
+
     def test_prefill_auto_save_visibility_and_reopen(self):
         from toolbox.ui.credentials_panel import CredentialsPanel
 

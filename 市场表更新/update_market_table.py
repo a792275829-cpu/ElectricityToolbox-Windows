@@ -82,7 +82,7 @@ UNIT_COST_START_COLUMN = "N"
 UNIT_COST_END_COLUMN = "X"
 OPERATION_MODE_START_COLUMN = "B"
 OPERATION_MODE_END_COLUMN = "M"
-MARKET_BOARD_ONLINE_UNIT_COLUMNS = ("AA", "AE")
+MAINTENANCE_CAPACITY_COLUMNS = ("AE", "AF")
 SPOT_CLEARING_UNIT_COUNT_START_COLUMN = "AB"
 SPOT_CLEARING_UNIT_COUNT_END_COLUMN = "AC"
 DAY_AHEAD_CLEARING_UNIT_COUNT_GROUPS = (
@@ -456,6 +456,24 @@ def ensure_workbook_accessible(workbook_path: Path | str, *, years: range = rang
     validate_workbook_headers(workbook_path, years, market_years=market_years, cost_reference=cost_reference)
 
 
+def _column_headers(sheet, max_col: int) -> dict[str, str]:
+    headers = {get_column_letter(i): "" for i in range(1, max_col + 1)}
+    for values in sheet.iter_rows(max_row=16, max_col=max_col, values_only=True):
+        if isinstance(values[0], (date, datetime, int, float)):
+            break
+        for column, value in zip(headers, values):
+            if isinstance(value, str):
+                headers[column] += re.sub(r"\s+", "", value)
+    return headers
+
+
+def _maintenance_capacity_column(sheet, headers: dict[str, str]) -> str:
+    matches = [col for col in MAINTENANCE_CAPACITY_COLUMNS if "检修容量" in headers[col]]
+    if len(matches) != 1:
+        raise RuntimeError(f"市场表列头不符：{sheet.title} 的 AE、AF 列中应有且仅有一列包含检修容量。")
+    return matches[0]
+
+
 def validate_workbook_headers(workbook_path: Path | str, years: range, *,
                               market_years: range | None = None, cost_reference: date | None = None) -> None:
     market_years = years if market_years is None else market_years
@@ -470,27 +488,23 @@ def validate_workbook_headers(workbook_path: Path | str, years: range, *,
             (market_years, MARKET_SHEET_SUFFIX, {
                 "B": ("日前", "统调负荷"), "V": ("发电侧申报均价", "日前市场"),
                 "AH": ("实际", "统调负荷"), "BB": ("实时市场", "发电侧成交电量"),
-                "BF": ("发电侧结算", "市场机组上网电量"), "BR": ("用电侧结算", "市场用户用电量"),
+                "BF": ("发电侧结算", "市场机组上网电量"),
+                "BR": ("用电侧结算", "市场用户用电量", "市场用户总用电量"),
             }),
             (years, COST_SHEET_SUFFIX, {
-                "B": ("机组运行方式", "汕头"), "N": ("单位变动成本", "单位成本"),
-                "AA": ("在线机组数",), "AB": ("燃煤", "煤机"), "AC": ("燃气", "气机"),
-                "AE": ("检修容量",),
+                "B": ("机组运行方式", "汕头"), "N": ("单位变动成本", "单位成本", "火电成本"),
+                "AA": ("在线机组数", "总台数"), "AB": ("燃煤", "煤机"), "AC": ("燃气", "气机"),
             }),
         )
         for sheet_years, suffix, checks in sheet_rules:
             for year in sheet_years:
                 sheet = require_worksheet(workbook, f"{year}{suffix}")
-                rows = []
-                for values in sheet.iter_rows(max_row=16, max_col=76, values_only=True):
-                    if isinstance(values[0], (date, datetime, int, float)):
-                        break
-                    rows.append(values)
+                headers = _column_headers(sheet, 76 if suffix == MARKET_SHEET_SUFFIX else 32)
                 for column, keywords in checks.items():
-                    index = openpyxl.utils.column_index_from_string(column) - 1
-                    header = "".join(re.sub(r"\s+", "", row[index]) for row in rows if isinstance(row[index], str))
-                    if not any(keyword in header for keyword in keywords):
+                    if not any(keyword in headers[column] for keyword in keywords):
                         raise RuntimeError(f"市场表列头不符：{sheet.title} 的 {column} 列应含 {' / '.join(keywords)}，请检查模板是否发生列偏移。")
+                if suffix == COST_SHEET_SUFFIX:
+                    _maintenance_capacity_column(sheet, headers)
     finally:
         workbook.close()
 
@@ -1374,7 +1388,8 @@ def write_market_board_online_unit_values(
     written_count = 0
     skipped_count = 0
     cells = []
-    for column_name, value in zip(MARKET_BOARD_ONLINE_UNIT_COLUMNS, values):
+    capacity_column = _maintenance_capacity_column(sheet, _column_headers(sheet, 32))
+    for column_name, value in zip(("AA", capacity_column), values):
         column = openpyxl.utils.column_index_from_string(column_name)
         cell = sheet.cell(row=row, column=column)
         cells.append(cell.coordinate)

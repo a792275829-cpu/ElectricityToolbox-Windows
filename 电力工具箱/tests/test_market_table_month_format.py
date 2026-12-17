@@ -41,6 +41,8 @@ class MarketTableMonthFormatTests(unittest.TestCase):
                     wb = Workbook()
                     ws = wb.active
                     ws.title = sheet_name
+                    if name == "write_market_board_online_unit_values":
+                        ws["AE1"] = "检修容量"
                     ws["A4"] = target_date - timedelta(days=2)
                     ws["A5"] = "=A4+1"
                     ws["A6"] = f"{target_date.month}月"

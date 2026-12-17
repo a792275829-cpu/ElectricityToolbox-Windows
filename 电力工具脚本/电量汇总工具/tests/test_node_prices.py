@@ -55,8 +55,15 @@ class NodePriceTests(unittest.TestCase):
         workbook.close()
         return path
 
-    def test_average_roundtrip_and_original_files_preserved(self):
+    def test_identical_duplicates_count_once_in_summary(self):
+        """同名节点按时点比较数值，重复行不得改变均价或全省电价。"""
         paths = [self.source(), self.source("实时", "2026-11-10")]
+        workbook = load_workbook(paths[0])
+        workbook.active.append(["丙海风", "电价(元/MWh)", *reversed(range(10, 106))])
+        province = workbook.worksheets[1]
+        province.append([cell.value for cell in province[2]])
+        workbook.save(paths[0])
+        workbook.close()
         originals = [p.read_bytes() for p in paths]
         prepare_review_folder(self.folder, logger=lambda _: None, token=CancellationToken(), template=self.folder / "不存在")
         unit = summary.UnitData("海门", "海门", "1号机")
@@ -82,6 +89,25 @@ class NodePriceTests(unittest.TestCase):
             workbook.close()
         self.assertEqual([p.read_bytes() for p in paths], originals)
         self.assertEqual(parse_node_prices(paths[0]).count, 3)
+
+    def test_duplicate_sheet_still_checks_date_and_last_slot(self):
+        path = self.source()
+        workbook = load_workbook(path)
+        sheet = workbook.create_sheet("补充(2026-11-12)")
+        sheet.append(["节点名称", "数据项", *NODE_TIME_SLOTS])
+        sheet.append(["丙海风", "电价(元/MWh)", *range(10, 106)])
+        workbook.save(path)
+        self.assertEqual(parse_node_prices(path).count, 3)
+        sheet.title = "补充(2026-11-13)"
+        workbook.save(path)
+        with self.assertRaisesRegex(ValueError, "多个表格日期"):
+            parse_node_prices(path)
+        sheet.title = "补充(2026-11-12)"
+        sheet.cell(2, 98).value = 105.001
+        workbook.save(path)
+        workbook.close()
+        with self.assertRaisesRegex(ValueError, "节点重复.*电价不一致"):
+            parse_node_prices(path)
 
     def test_nodes_only_and_missing_market(self):
         self.source()

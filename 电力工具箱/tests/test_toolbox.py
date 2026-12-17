@@ -1983,6 +1983,7 @@ class PageAdapterTests(unittest.TestCase):
             ws["A4"] = date(2026, 7, 15)
             ws["A5"] = "=A4+1"
             ws["AA5"] = "已有在线机组数"
+            ws["AE1"] = "检修容量"
             wb.save(workbook_path)
 
             summary = module.write_market_board_online_unit_values(

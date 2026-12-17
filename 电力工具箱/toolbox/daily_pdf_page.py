@@ -7,8 +7,9 @@ from . import commands
 from .file_rules import default_output_for_pdf
 
 import tkinter as tk
-from datetime import datetime
+from datetime import date, datetime
 from toolbox_background_read import BackgroundRead
+from toolbox_dates import daily_pdf_filename_stamp
 
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -186,13 +187,6 @@ class DailyPdfParserPage(ToolPage):
             script = self.paths.daily_pdf_parser
             self.ready_summary.set("正在读取 PDF 报告日期…")
 
-            def read():
-                module = load_module("toolbox_daily_pdf", script)
-                if mode == "upload":
-                    return module.build_upload_plan(source, output).report_date.isoformat()
-                stamp = module.extract_report_date(source)
-                return datetime.strptime(stamp, "%Y%m%d").date().isoformat()
-
             def finished(report_date, error):
                 if error:
                     self.ready_summary.set("需修正 · 无法核对报告日期或上传文件")
@@ -202,6 +196,22 @@ class DailyPdfParserPage(ToolPage):
                     self.ready_summary.set(f"报告日期 · {report_date}")
                     if self._fixed_bar is None or self.winfo_viewable():
                         self._submit_pdf(source, output, mode, report_date)
+
+            stamp = daily_pdf_filename_stamp(source) if mode == "both" else None
+            if stamp:
+                try:
+                    report_date = date.fromisoformat(stamp)
+                except ValueError:
+                    finished(None, "PDF 文件名中的报告日期无效，请核对年月日。")
+                else:
+                    finished(report_date.isoformat(), None)
+                return
+
+            def read():
+                module = load_module("toolbox_daily_pdf", script)
+                if mode == "upload":
+                    return module.build_upload_plan(source, output).report_date.isoformat()
+                return datetime.strptime(module.extract_report_date(source), "%Y%m%d").date().isoformat()
 
             self._date_read.start(read, finished)
         else:

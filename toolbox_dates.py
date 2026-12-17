@@ -42,6 +42,14 @@ def normalize_date_input(value: str) -> str:
     return parse_date_input(value).isoformat()
 
 
+def daily_pdf_filename_stamp(path: Path) -> str | None:
+    year = re.search(r"(20\d{2})", path.name)
+    month_day = re.search(r"[\(（](\d{2})\.(\d{2})[\)）]", path.name)
+    if year and month_day:
+        return f"{year.group(1)}{month_day.group(1)}{month_day.group(2)}"
+    return None
+
+
 def clearing_file_date(path: Path) -> date | None:
     """Parse the complete calendar date embedded in a downloaded workbook name.
 

@@ -26,7 +26,7 @@ from gd_pdf_tool.parser import (
     extract_declaration_info, _read_declaration_tables,
 )
 from gd_pdf_tool.image_labels import extract_image_label_tables, merge_image_labels
-from toolbox.daily_pdf_page import default_output_for_pdf
+from toolbox.daily_pdf_page import DailyPdfParserPage, default_output_for_pdf
 
 
 def sample_chart(heights, *, gray=False, grid_overlay=False):
@@ -59,6 +59,39 @@ def sample_chart(heights, *, gray=False, grid_overlay=False):
 
 
 class DailyPdfParserUnitTests(unittest.TestCase):
+    @mock.patch("toolbox.daily_pdf_page.validate_rows", return_value=True)
+    @mock.patch("toolbox.daily_pdf_page.load_module")
+    def test_preflight_skips_parser_only_for_named_combined_report(self, load, _validate):
+        page = mock.Mock(busy=False, _fixed_bar=None)
+        page._source_task_running.return_value = False
+        page._date_read.pending = False
+        page.mode.get.return_value = "both"
+        page.output_path.get.return_value = ""
+        source = Path("运行日报2026年12月（12.17）.pdf")
+        page.pdf_path.get.return_value = str(source)
+        DailyPdfParserPage.start_parse(page)
+        page._submit_pdf.assert_called_once_with(source, default_output_for_pdf(source), "both", "2026-12-17")
+        page._date_read.start.assert_not_called()
+        load.assert_not_called()
+
+        page.pdf_path.get.return_value = "运行日报2026年（02.30）.pdf"
+        with mock.patch("toolbox.daily_pdf_page.messagebox.showerror") as error:
+            DailyPdfParserPage.start_parse(page)
+            error.assert_called_once()
+        page._submit_pdf.assert_called_once()
+
+        page.pdf_path.get.return_value = "运行日报.pdf"
+        DailyPdfParserPage.start_parse(page)
+        page._date_read.start.assert_called_once()
+        page._date_read.start.reset_mock()
+        page.pdf_path.get.return_value = str(source)
+        page.mode.get.return_value = "upload"
+        with mock.patch.object(Path, "is_file", return_value=True):
+            DailyPdfParserPage.start_parse(page)
+        page._date_read.start.assert_called_once()
+        page._date_read.start.call_args.args[0]()
+        load.return_value.build_upload_plan.assert_called_once_with(source, default_output_for_pdf(source))
+
     def test_report_date_failure_logs_stage_and_page(self) -> None:
         from contextlib import nullcontext
         from types import SimpleNamespace
