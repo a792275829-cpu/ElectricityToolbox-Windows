@@ -32,10 +32,10 @@ class DesktopTests(unittest.TestCase):
                      "测试样例/市场表更新/业务副本.xlsx"):
             with self.subTest(name=name):
                 self.assertFalse(module.build_support.exportable(Path(name)))
-        for name in ("service_bridge.py", "github_update.py", "gpui_update.py"):
+        for name in ("service_bridge.py", "github_update.py", "gpui_update.py", "native_bridge.py"):
             self.assertTrue(module.runtime_source(Path("desktop/python") / name))
-        for name in ("native_bridge.py", "update_ui.py"):
-            self.assertFalse(module.runtime_source(Path("desktop/python") / name))
+        self.assertGreater((ROOT / "desktop/python/native_bridge.py").stat().st_size, 0)
+        self.assertFalse(module.runtime_source(Path("desktop/python/update_ui.py")))
         self.assertTrue(module.runtime_source(Path("500kV断面分析/data/500kv_node_positions.json")))
         self.assertFalse(module.runtime_source(Path("电力工具箱/tests/test_toolbox.py")))
         self.assertFalse(module.runtime_source(Path("packaging/tauri/build_support.py")))

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,9 +31,9 @@ def runtime_version(python: Path) -> str:
 
 
 def verify(root: Path = ROOT, *, development_build: bool = False, payload_dir: Path | None = None) -> str:
-    payload = payload_dir or root / "desktop/src-tauri/payload"
+    payload = payload_dir or root / "dist/windows-payload"
     manifest_path = payload / "manifest.json"
-    version = json.loads((root / "desktop/package.json").read_text(encoding="utf-8"))["version"]
+    version = tomllib.loads((root / "desktop/gpui/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     if not manifest_path.is_file():
         raise RuntimeError("payload/manifest.json 缺失；请先运行 build.ps1（prepare_payload.py）重新生成 payload")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

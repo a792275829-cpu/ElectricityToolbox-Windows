@@ -1,6 +1,6 @@
 # 架构、运行目录与后端参考
 
-目标平台：**Windows 10 / 11 x64**。桌面界面为 Rust/GPUI（`desktop/gpui/`），业务逻辑为 Python（第 16 个工具「私有数据批量上传」为 Node），Excel 与高频计算走 Rust 原生后端。
+目标平台：**Windows 10 / 11 x64**。桌面界面为 Rust/GPUI（`desktop/gpui/`，旧 Tauri/React/Vite 壳子已下线，应用版本事实源为 `desktop/gpui/Cargo.toml` 与 `native/price-xlsx/Cargo.toml`），业务逻辑为 Python（第 16 个工具「私有数据批量上传」为 Node），Excel 与高频计算走 Rust 原生后端。
 
 ## 1. 三层架构与任务协议
 
@@ -72,7 +72,7 @@ desktop/python/service_bridge.py → 电力工具箱/toolbox/service.py + deskto
 ## 4. 使用边界与自动更新机制
 
 - **自动更新**：安装版通过 `WindowsUpdater` 检查本仓库 Windows 正式版。优先选择总大小最小的文件增量补丁（`windows-update-manifest.json` + `.patch.tar.xz`），通过同级临时目录和 NTFS 硬链接还原并全量校验。补丁缺失、校验失败或旧目录被修改时回退完整 NSIS 安装包。切换失败自动恢复旧程序，配置与数据保留。运行任务期间禁止更新。
-- **更新交接协议**：Tauri/Tk 使用 schema 1 和 2，助手等待宿主、界面和后台三个进程退出。GPUI 完整包使用 schema 3，增量包使用 schema 4，助手逐个核对 `host` 和 `service` 的进程标识及映像路径。GPUI 启动的 Python 下载进程在宿主退出前回收，任务服务在最终交接前原子锁定任务入口。
+- **更新交接协议**：Tauri/Tk 使用 schema 1 和 2，助手等待宿主、界面和后台三个进程退出。GPUI 完整包使用 schema 3，增量包使用 schema 4，助手逐个核对 `host` 和 `service` 的进程标识及映像路径。GPUI 启动的 Python 下载进程在宿主退出前回收，任务服务在最终交接前原子锁定任务入口。旧版完整包更新助手要求载荷内的 `desktop/python/native_bridge.py` 非空，GPUI 继续随包携带这个兼容文件，应用启动由原生主程序负责。
 - **更新事务**：更新助手在程序目录外的 `state/windows-update-recovery/` 持久化恢复状态及安装、卸载注册表快照，登记当前用户登录时的恢复入口后才移动旧版。完整安装进程归属更新助手的 Job Object。新版必须完成后台协议检查、显示主窗口并持续运行 5 秒，之后才能提交并删除旧版备份。事务中断后重新登录 Windows 会回滚未提交的程序目录与注册表，或补做已提交的清理。恢复不移动用户 `data/`，重做恢复允许重复执行。该机制由使用新版更新助手的应用内更新提供。
 - **跨代升级边界**：0.1.27 及更早版本需完整升级一次后才能走增量补丁；0.1.24 及更早旧仓库版本需手动安装一次新仓库完整安装包。
 - **运行依赖边界**：正式安装包自带 Python、Tcl/Tk、Node、Chromium 与业务依赖，按当前用户安装（暂未配置代码签名；缺失 WebView2 时安装程序在线下载）。图片标签识别依赖 Windows 简体中文系统 OCR；WPS 自动化优先使用本机 Chrome/Edge 并使用独立 profile 与端口。

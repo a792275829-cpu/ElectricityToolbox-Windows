@@ -28,7 +28,7 @@
 
 ## 验证策略与工具链事实源
 
-- 版本事实源：Python 见 `.python-version`（`.venv\Scripts\python.exe`），依赖见 `packaging/windows/requirements.txt`（锁文件 `runtime-win-x64.lock.txt`），Node 见 `.node-version`，Rust 见 `rust-toolchain.toml`，应用版本见 `desktop/package.json`。
+- 版本事实源：Python 见 `.python-version`（`.venv\Scripts\python.exe`），依赖见 `packaging/windows/requirements.txt`（锁文件 `runtime-win-x64.lock.txt`），Node 见 `.node-version`，Rust 见 `rust-toolchain.toml`（GPUI 见 `desktop/gpui/rust-toolchain.toml`），应用版本见 `desktop/gpui/Cargo.toml`（与 `native/price-xlsx/Cargo.toml` 同步）。
 - 采用最小充分验证，**统一走测试入口**（禁止手拼 `PYTHONPATH` 或直接 `unittest discover`）：
   ```powershell
   .venv\Scripts\python.exe tools\run_tests.py                          # fast 档

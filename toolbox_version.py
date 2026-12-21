@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tomllib
 
 
 def application_version() -> str:
@@ -13,8 +14,14 @@ def application_version() -> str:
     if valid(value):
         return value.strip().removeprefix('v')
     root = Path(__file__).resolve().parent
-    for path in (root/'desktop/package.json', root/'desktop/src-tauri/tauri.conf.json',
-                 root.parent/'manifest.json', root.parent/'state/installed.json'):
+    for path in (root/'desktop/gpui/Cargo.toml', root/'native/price-xlsx/Cargo.toml'):
+        try:
+            value = tomllib.loads(path.read_text(encoding='utf-8'))['package']['version']
+            if valid(value):
+                return value.strip().removeprefix('v')
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    for path in (root.parent/'manifest.json', root.parent/'state/installed.json'):
         try:
             value = json.loads(path.read_text(encoding='utf-8'))['version']
             if valid(value):

@@ -26,18 +26,19 @@ class PayloadVerifyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="payload-verify-")
         self.root = Path(self.temp.name)
-        self.helper = self.root / "desktop/src-tauri/payload/app/电力工具箱/bin/toolbox-service.exe"
+        self.helper = self.root / "dist/windows-payload/app/电力工具箱/bin/toolbox-service.exe"
         self.helper.parent.mkdir(parents=True)
         self.helper.write_bytes(b"MZhelper")
-        self.manifest = self.root / "desktop/src-tauri/payload/manifest.json"
+        self.manifest = self.root / "dist/windows-payload/manifest.json"
         self.source = self.root / "native/price-xlsx/src/helper.rs"
         self.source.parent.mkdir(parents=True)
         self.source.write_bytes(b"fn main() {}")
         os.utime(self.source, (OLD, OLD))
-        (self.root / "desktop/package.json").write_text(
-            json.dumps({"version": "0.1.35"}), encoding="utf-8")
+        cargo = self.root / "desktop/gpui/Cargo.toml"
+        cargo.parent.mkdir(parents=True)
+        cargo.write_text('[package]\nname = "electricity-toolbox-gpui"\nversion = "0.1.35"\n', encoding="utf-8")
         (self.root / ".python-version").write_text(PINNED + "\n", encoding="utf-8")
-        self.runtime = self.root / "desktop/src-tauri/payload/runtime/python/python.exe"
+        self.runtime = self.root / "dist/windows-payload/runtime/python/python.exe"
         self.runtime.parent.mkdir(parents=True)
         self.runtime.write_bytes(b"MZruntime")
         self.business_source = self.root / "toolbox_sample.py"
@@ -45,7 +46,7 @@ class PayloadVerifyTests(unittest.TestCase):
         self.app = self.manifest.parent / "app"
         self.packaged_source = self.app / self.business_source.name
         copy2(self.business_source, self.packaged_source)
-        (self.root / ".gitignore").write_text("desktop/src-tauri/payload/\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("dist/\n", encoding="utf-8")
         self.git("init", "--quiet")
         self.git("add", ".")
         self.git("commit", "--quiet", "-m", "Build inputs")

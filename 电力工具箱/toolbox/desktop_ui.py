@@ -155,9 +155,11 @@ class DesktopUI:
         return ""
 
     def source_version(self):
-        pkg = self.paths.workspace / "desktop/package.json"
+        import tomllib
+
+        manifest = self.paths.workspace / "desktop/gpui/Cargo.toml"
         try:
-            value = json.loads(pkg.read_text(encoding="utf-8"))["version"]
+            value = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
             if isinstance(value, str) and value.strip():
                 return value.strip().removeprefix("v")
         except (OSError, ValueError, KeyError, TypeError):

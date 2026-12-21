@@ -25,12 +25,8 @@
 # Bundled portable runtime (Node.js, Python, browsers) prepared by setup/build
 /runtime/
 /dist/
-/desktop/src-tauri/target/
 /native/price-xlsx/target/
 /500kV断面分析/bin/
-/desktop/src-tauri/gen/
-/desktop/src-tauri/payload/
-/desktop/frontend-dist/
 **/.pytest_cache/
 **/.mypy_cache/
 

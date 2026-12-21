@@ -78,7 +78,7 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 
 - `.toolbox/standalone-python/`：`.venv` 的基础解释器（见 `.venv/pyvenv.cfg`），删掉会直接破坏 `.venv`。
 - `runtime/node/`：`setup_windows.ps1` 按 `.node-version` 准备的便携 Node（约 100 MB），上传功能依赖。
-- 构建归档仅通过 `prune_build_archive.py` 回收；`dist/`、`desktop/src-tauri/target/`、`native/price-xlsx/target/`、`desktop/src-tauri/payload/` 为本地构建产物。
+- 构建归档仅通过 `prune_build_archive.py` 回收；`dist/`、`desktop/gpui/target/`、`native/price-xlsx/target/` 为本地构建产物（默认临时载荷目录为 `dist/windows-payload/`）。
 
 ## 改动守则
 

@@ -124,13 +124,6 @@ impl ToolPaths {
     }
 
     pub fn app_version(&self) -> String {
-        if let Ok(raw) = std::fs::read(self.code_root.join("desktop/package.json")) {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                if let Some(version) = value["version"].as_str().filter(|s| !s.trim().is_empty()) {
-                    return version.trim().trim_start_matches('v').to_owned();
-                }
-            }
-        }
         env!("CARGO_PKG_VERSION").to_owned()
     }
 
