@@ -6,10 +6,10 @@ import os
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 import secrets
 from tempfile import NamedTemporaryFile
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from urllib.parse import unquote, urlparse
 
 import toolbox_section_topology as model
@@ -200,3 +200,39 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {'error': str(exc)})
         except Exception:
             self.respond(400, {'error': '无法读取文件，请确认底图PDF／图片、节点电价.xlsx或拓扑JSON有效'})
+
+
+def serve_desktop_editor(input_path=None):
+    """Keep the local editor alive until the desktop host closes its pipe."""
+    from importlib import import_module
+    import sys
+
+    def emit(**event):
+        print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    closed = Event()
+
+    def watch_parent():
+        with os.fdopen(os.dup(sys.stdin.fileno()), 'rb', buffering=0) as stream:
+            stream.read(1)
+        closed.set()
+
+    # Initialize native workbook dependencies before starting request threads.
+    import_module('openpyxl')
+    editor = BrowserEditor(input_path=input_path)
+    try:
+        emit(url=editor.url)
+        Thread(target=watch_parent, daemon=True).start()
+        dirty = None
+        while not closed.is_set():
+            try:
+                applied = editor.applied.get(timeout=.1)
+            except Empty:
+                pass
+            else:
+                emit(applied=str(applied))
+            if editor.dirty != dirty:
+                dirty = editor.dirty
+                emit(dirty=dirty)
+    finally:
+        editor.close()

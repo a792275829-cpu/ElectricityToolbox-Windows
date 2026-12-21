@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from build_updates import install_into, installed
 from github_update import version_parts
@@ -41,8 +42,32 @@ def prepare_workspace(installation: Path, home: Path) -> None:
     require(state["build"] == manifest["build"], "隔离工作区记录的构建标识不匹配")
 
 
+def smoke_installation(installation: Path, *, gpui: bool) -> None:
+    command = [sys.executable, ROOT / "tools/smoke_windows_payload.py", installation / "payload"]
+    if gpui:
+        executable = installation / "electricity-toolbox.exe"
+        require(executable.is_file(), "安装目录缺少 GPUI 主程序 electricity-toolbox.exe")
+        command += ["--gpui-exe", executable]
+    subprocess.run(command, check=True, timeout=600)
+
+
+def uninstall_gpui(installation: Path) -> None:
+    uninstaller = installation / "uninstall.exe"
+    require(uninstaller.is_file(), "安装目录缺少卸载程序")
+    marker = installation / "acceptance-unmanaged.txt"
+    marker.write_text("keep", encoding="utf-8")
+    subprocess.run([uninstaller, "/S", "/NS"], check=True, timeout=180)
+    # NSIS launches a temporary copy of its uninstaller so it can remove itself.
+    deadline = time.monotonic() + 180
+    while uninstaller.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    require(not any((installation / name).exists() for name in
+                    ("uninstall.exe", "electricity-toolbox.exe", "payload")), "卸载后仍有受管程序文件")
+    require(marker.read_text(encoding="utf-8") == "keep", "卸载影响了非受管文件")
+
+
 def accept(old: Path, new: Path, patch: Path | None, repair_old: Path | None = None,
-           expected_version: str | None = None) -> None:
+           expected_version: str | None = None, *, gpui: bool = False) -> None:
     for artifact in (old, new, patch, repair_old):
         if artifact is not None and not artifact.is_file():
             raise FileNotFoundError(artifact)
@@ -75,6 +100,8 @@ def accept(old: Path, new: Path, patch: Path | None, repair_old: Path | None = N
                 prepare_workspace(stage, delta_home)
                 require((delta_home / marker).read_text(encoding="utf-8") == marker_text,
                         "补丁还原后的工作区数据发生变化")
+                if gpui:
+                    smoke_installation(stage, gpui=True)
 
             # Ensure the hook removes even a file absent from both installers.
             stale = upgrade / "payload" / "acceptance-stale-payload.tmp"
@@ -86,6 +113,8 @@ def accept(old: Path, new: Path, patch: Path | None, repair_old: Path | None = N
             require_inventory(inventory(upgrade), expected, "覆盖升级")
             prepare_workspace(upgrade, home)
             require((home / marker).read_text(encoding="utf-8") == marker_text, "覆盖升级改变了工作区数据")
+            if gpui:
+                smoke_installation(upgrade, gpui=True)
 
             if repair_old is not None:
                 with installed(repair_old) as repair:
@@ -101,12 +130,17 @@ def accept(old: Path, new: Path, patch: Path | None, repair_old: Path | None = N
                     prepare_workspace(repair, repair_home)
                     require((repair_home / marker).read_text(encoding="utf-8") == marker_text,
                             "暂停版本修复改变了工作区数据")
+                    if gpui:
+                        smoke_installation(repair, gpui=True)
                     print(f"WINDOWS_REPAIR_ACCEPTANCE=OK {paused} -> {target}")
 
-        subprocess.run(
-            [sys.executable, ROOT / "tools/smoke_windows_payload.py", fresh / "payload"],
-            check=True, timeout=600,
-        )
+            if gpui:
+                uninstall_gpui(upgrade)
+                require((home / marker).read_text(encoding="utf-8") == marker_text, "卸载改变了工作区数据")
+
+        smoke_installation(fresh, gpui=gpui)
+        if gpui:
+            uninstall_gpui(fresh)
     print(f"WINDOWS_INSTALLER_ACCEPTANCE=OK {baseline} -> {target} "
           f"managed_entries={len(expected)} stale=0 patch={'verified' if patch else 'full-only'}")
 
@@ -117,11 +151,12 @@ def main() -> None:
     parser.add_argument("--new", type=Path, required=True, help="本次完整 NSIS 包")
     parser.add_argument("--repair-old", type=Path, help="待验收的已暂停分发版本完整包")
     parser.add_argument("--expected-version", help="全新安装必须匹配的发行版本")
+    parser.add_argument("--gpui", action="store_true", help="使用目标安装中的 GPUI 主程序进行隔离冒烟")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--patch", type=Path, help="从旧包版本到新包版本的直达补丁")
     mode.add_argument("--full-only", action="store_true", help="仅验收重设基线的完整包")
     args = parser.parse_args()
-    accept(args.old, args.new, args.patch, args.repair_old, args.expected_version)
+    accept(args.old, args.new, args.patch, args.repair_old, args.expected_version, gpui=args.gpui)
 
 
 if __name__ == "__main__":

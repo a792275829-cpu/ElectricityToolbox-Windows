@@ -78,6 +78,15 @@ fn transition(shared: &Shared, id: &str, mut phase: &str, mut result: Value, mut
     if let Some(task) = state.tasks.get_mut(id) {
         completed = active(&task.value) && matches!(phase, "succeeded" | "failed" | "cancelled");
         task.value["state"] = json!(phase);
+        let mut outputs = Vec::new();
+        if phase == "succeeded" {
+            for path in result["outputs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if !outputs.contains(&path) {
+                    outputs.push(path);
+                }
+            }
+        }
+        task.value["outputs"] = json!(outputs);
         task.value["result"] = result.clone();
         task.value["error"] = json!(redacted_error.clone());
         if phase != "failed" { task.value["error_detail"] = Value::Null; }
@@ -427,16 +436,20 @@ mod tests {
     }
 
     #[test]
-    fn successful_snapshot_message_is_redacted_like_events() {
+    fn successful_snapshot_exposes_ordered_output_paths_and_redacts_message() {
         let shared: Shared = Arc::new(Mutex::new(State::default()));
         shared.lock().unwrap().tasks.insert("task".into(), Task {
             value: json!({"state":"running"}),
             cancelled: Arc::new(AtomicBool::new(false)),
             cooperative: false,
         });
-        transition(&shared, "task", "succeeded", json!({"message":"password=synthetic-secret"}), None);
+        transition(&shared, "task", "succeeded", json!({
+            "message": "password=synthetic-secret",
+            "outputs": ["交易输出/分析报告.html", "预测结果/MAE.json", "交易输出/分析报告.html", null]
+        }), None);
         let state = shared.lock().unwrap();
         assert_eq!(state.tasks["task"].value["message"], "password=[已隐藏]");
+        assert_eq!(state.tasks["task"].value["outputs"], json!(["交易输出/分析报告.html", "预测结果/MAE.json"]));
     }
 
     #[test]
@@ -447,8 +460,9 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(true)),
             cooperative: false,
         });
-        transition(&shared, "task", "succeeded", json!({"message":"done"}), None);
+        transition(&shared, "task", "succeeded", json!({"message":"done","outputs":["分析报告.html"]}), None);
         assert_eq!(shared.lock().unwrap().tasks["task"].value["state"], "cancelled");
+        assert_eq!(shared.lock().unwrap().tasks["task"].value["outputs"], json!([]));
         assert!(shared.lock().unwrap().tasks["task"].value["error_detail"].is_null());
     }
 

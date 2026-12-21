@@ -23,7 +23,7 @@ class SampleMigrationTests(unittest.TestCase):
         self.source.mkdir()
         self.manifest = self.source / "plan.json"
         self.plan = {"version": 1, "tools": []}
-        for item in samples.default_catalog():
+        for item in samples.TOOL_METADATA:
             tool = {"id": item.tool_id, "name": item.name, "instructions": "选择本目录内的副本。", "files": []}
             if item.tool_id not in samples.ONLINE_ONLY:
                 path = self.source / f"{item.tool_id}.xlsx"

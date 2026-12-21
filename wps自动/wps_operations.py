@@ -19,13 +19,6 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
-try:
-    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-    from playwright.sync_api import sync_playwright
-except ImportError:  # initialization errors are surfaced to the caller
-    PlaywrightTimeoutError = Exception
-    sync_playwright = None
-
 from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_credentials import write_private_json
 from toolbox_platform import (
@@ -47,6 +40,22 @@ from toolbox_wps_config import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def __getattr__(name):
+    """Keep the existing public browser symbols lazy for config-only callers."""
+    if name not in ("sync_playwright", "PlaywrightTimeoutError"):
+        raise AttributeError(name)
+    try:
+        from playwright.sync_api import TimeoutError as timeout_error, sync_playwright as factory
+    except ImportError:
+        factory, timeout_error = None, Exception
+    return globals().setdefault(name, factory if name == "sync_playwright" else timeout_error)
+
+
+def _browser_symbol(name):
+    # Global name lookups inside a module don't invoke its __getattr__.
+    return globals()[name] if name in globals() else __getattr__(name)
 
 DATA_DIR = data_path(BASE_DIR)
 CONFIG_PATH = DATA_DIR / "wps_excel_to_kdocs_config.json"
@@ -339,6 +348,7 @@ def check_wps_login_status(browser_mode: str, cdp_url: str, log) -> WpsLoginStat
     # for the previous Mac. Existing profiles must be verified online.
     if browser_mode != "cdp" and not PROFILE_DIR.is_dir():
         return WpsLoginStatus("logged_out", "本机尚未登录，请点击“登录 WPS”。")
+    sync_playwright = _browser_symbol("sync_playwright")
     if sync_playwright is None:
         raise RuntimeError("缺少浏览器自动化组件，请先运行工具箱初始化程序。")
     with sync_playwright() as playwright:
@@ -1756,7 +1766,7 @@ def open_browser_context(
             if "context management is not supported" in str(exc):
                 log("专用浏览器中没有页面，正在打开金山文档并重新连接。")
                 ensure_wps_cdp_page(cdp_url)
-            elif isinstance(exc, PlaywrightTimeoutError) and not for_login_check:
+            elif not for_login_check and isinstance(exc, _browser_symbol("PlaywrightTimeoutError")):
                 # The HTTP status endpoint can still respond while every renderer
                 # is stuck. Restart only the browser owned by this tool, before
                 # any spreadsheet operation has begun.
@@ -1815,6 +1825,7 @@ def write_to_wps(
     cdp_url: str = "http://127.0.0.1:9222",
     overwrite: bool = True,
 ) -> dict[str, Any]:
+    sync_playwright = _browser_symbol("sync_playwright")
     if sync_playwright is None:
         raise RuntimeError("缺少浏览器自动化组件，请运行初始化脚本 setup_windows.ps1。")
 
@@ -1970,6 +1981,7 @@ def write_to_wps(
 
 
 def read_online_document_info(url: str, browser_mode: str, cdp_url: str, log) -> dict[str, Any]:
+    sync_playwright = _browser_symbol("sync_playwright")
     if sync_playwright is None:
         raise RuntimeError("缺少浏览器自动化组件，请运行初始化脚本 setup_windows.ps1。")
 
@@ -2036,6 +2048,7 @@ def read_online_ranges(
     """Read source regions in order using one connection and browser context."""
     if not requests:
         return []
+    sync_playwright = _browser_symbol("sync_playwright")
     if sync_playwright is None:
         raise RuntimeError("缺少浏览器自动化组件，请运行初始化脚本 setup_windows.ps1。")
 

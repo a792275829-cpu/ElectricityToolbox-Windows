@@ -49,6 +49,7 @@ REQUIRED_RUNTIME_ASSETS = tuple(map(Path, (
     "每日生产经营情况汇报自动生成工具/模板/每日生产经营情况汇报（自动）.docx",
     "每日生产经营情况汇报自动生成工具/scripts/load_compare_subject_map.json",
     "wps自动/wps_excel_to_kdocs_config.defaults.json",
+    "电力工具脚本/private-data-uploader-tool/upload.config.defaults.json",
     "集团每日上传/templates/省内数据模板.xlsx",
     "广东运行日报PDF解析/gd_pdf_tool/recognize_image_labels.ps1",
     "南方分公司电力市场日报/gd_power_report/templates/legacy_print_report.css",
@@ -151,9 +152,9 @@ def prepare_forecast_seed(defaults: Path, workbook: Path | None = None) -> Path:
 def runtime_source(relative: Path) -> bool:
     if not build_support.exportable(relative):
         return False
-    if relative.as_posix() in {'desktop/python/windows_update.py', 'desktop/python/windows_delta.py'}:
+    if relative.as_posix() in {'desktop/python/windows_update.py', 'desktop/python/windows_delta.py', 'desktop/python/gpui_update.py'}:
         return True
-    if relative.as_posix() in {"desktop/python/native_bridge.py", "desktop/python/service_bridge.py", "desktop/python/service_compat.py", "desktop/python/task_worker.py", "desktop/python/github_update.py", "desktop/python/delta_update.py", "desktop/python/update_ui.py", "desktop/assets/app-icon-256.png"}:
+    if relative.as_posix() in {"desktop/python/service_bridge.py", "desktop/python/service_compat.py", "desktop/python/task_worker.py", "desktop/python/github_update.py", "desktop/python/delta_update.py", "desktop/assets/app-icon-256.png"}:
         return True
     if len(relative.parts) == 1:
         return relative.name.startswith("toolbox_") and relative.suffix == ".py"
@@ -182,11 +183,7 @@ def prepare_defaults(source: Path, defaults: Path) -> None:
     wps_target = defaults / "wps自动/wps_excel_to_kdocs_config.json"
     wps_target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(wps_source, wps_target)
-    config = defaults / "电力工具脚本/private-data-uploader-tool/upload.config.json"
-    config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(
-        json.dumps(
-            {"baseUrl": "https://xhxt.chng.com.cn", "sourceDir": ".", "headless": True}
-        ),
-        encoding="utf-8",
-    )
+    upload_config = Path("电力工具脚本/private-data-uploader-tool/upload.config.defaults.json")
+    upload_target = defaults / upload_config.with_name("upload.config.json")
+    upload_target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source / upload_config, upload_target)

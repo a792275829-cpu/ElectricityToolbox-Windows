@@ -25,6 +25,9 @@ class HeadlessProtocolTests(unittest.TestCase):
 from pathlib import Path
 sys.path[:0] = [str(Path.cwd()), str(Path.cwd() / "电力工具箱"), str(Path.cwd() / "desktop/python")]
 from service_bridge import serve
+from datetime import date
+from toolbox.market_manual_data import normalize_manual_json
+normalize_manual_json("{}", date(2026, 10, 20))
 assert "tkinter" not in sys.modules
 serve(Path.cwd())
 assert "tkinter" not in sys.modules
@@ -264,8 +267,23 @@ class ServiceTaskTests(unittest.TestCase):
             book.close()
         self.service = ToolboxService(ROOT)
         output = source / f'{source.name}_汇总.xlsx'
+        values = dict(input_dir=str(source), mode='summary')
+        original_files = {file: file.read_bytes() for file in station.glob('*.xlsx')}
+        preview_id = self.service.call('start', dict(tool_id='summary-upload', action='preview',
+            request_id='summary-preview', values=values))
+        preview = self.finish(preview_id)
+        self.assertEqual(preview.state.value, 'succeeded', preview.error)
+        self.assertCountEqual(preview.result['files'], [['海门', path.name] for path in original_files])
+        self.assertTrue(preview.result['review_fingerprint'])
+        self.assertEqual(preview.result['output_review'], 'new')
+        self.assertFalse(output.exists())
+        for path, original in original_files.items():
+            self.assertEqual(path.read_bytes(), original)
+
+        values.update(review_fingerprint=preview.result['review_fingerprint'],
+                      output_review=preview.result['output_review'])
         task_id = self.service.call('start', dict(tool_id='summary-upload', action='run',
-            request_id='summary-sample', confirmed=True, values=dict(input_dir=str(source), mode='summary')))
+            request_id='summary-sample', confirmed=True, values=values))
         snapshot = self.finish(task_id)
         self.assertEqual(snapshot.state.value, 'succeeded', snapshot.error)
         book = load_workbook(output, data_only=True)

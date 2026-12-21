@@ -1,6 +1,7 @@
 """JSON-lines transport for the headless Python business layer (protocol 3)."""
 from __future__ import annotations
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
@@ -14,6 +15,11 @@ sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
 from toolbox.service import ToolboxService
 from toolbox.tasks import TaskEvent, TaskEventKind
 from toolbox_redaction import redact
+
+READ_ONLY_IO = frozenset({
+    "ui.local.sheets", "ui.diagnostics", "ui.group.inspect", "ui.daily.date", "ui.daily.context",
+    "ui.wps.login_status",
+})
 
 
 def default_updater(version):
@@ -32,7 +38,13 @@ class DesktopService(ToolboxService):
         self.update_error = None
         self.install_task = None
 
+    def task_finished(self, snapshot, action):
+        if action in {"run", "update", "predict"}:
+            self.emit(dict(event=dict(kind="task-finished", name=snapshot.name, state=snapshot.state.value)))
+
     def call(self, method, params):
+        if method == "health.startup":
+            return {"version": self.updater.current}
         if method == "updates.reserve":
             self.updater.prepare_update()
             return super().call('prepare_update', {})
@@ -61,24 +73,33 @@ class DesktopService(ToolboxService):
                     cancellable=False)
                 return self.install_task
         if method in {"check_updates", "updates.check"}:
-            if self.update_checking:
-                return True
-            self.update_checking = True
-            self.update_error = None
+            with self._lock:
+                if self.update_checking:
+                    return True
+                self.update_checking = True
+                self.update_error = None
+
             def check():
                 try:
-                    self.release = self.updater.check()
-                    self.emit(dict(event=dict(kind="update-available", release=asdict(self.release) if self.release else None)))
+                    release = self.updater.check()
+                    event = dict(kind="update-available", release=asdict(release) if release else None)
+                    error = None
                 except Exception as exc:
-                    self.update_error = redact(str(exc))
-                    self.emit(dict(event=dict(kind="update-error", message=redact(str(exc)))))
-                finally:
+                    release = None
+                    error = redact(str(exc))
+                    event = dict(kind="update-error", message=error)
+                with self._lock:
+                    self.release = release
+                    self.update_error = error
                     self.update_checking = False
+                    self.emit(dict(event=event))
+
             threading.Thread(target=check, daemon=True).start()
             return True
         if method == "updates.status":
-            return dict(checking=self.update_checking, error=self.update_error,
-                        release=asdict(self.release) if self.release else None)
+            with self._lock:
+                return dict(checking=self.update_checking, error=self.update_error,
+                            release=asdict(self.release) if self.release else None)
         if method == "updates.download":
             with self._lock:
                 if self.closed.is_set():
@@ -111,26 +132,67 @@ def serve(workspace):
             output.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
             output.flush()
     service = DesktopService(workspace, send)
+    wake = threading.Event()
+    stop_events = threading.Event()
+    service.registry.events.wake = wake.set
+
+    def push_task_changes():
+        while not stop_events.is_set():
+            wake.wait()
+            wake.clear()
+            if stop_events.is_set():
+                break
+            if stop_events.wait(0.06):
+                break
+            service.collect_events()
+            send(dict(event=dict(kind="tasks-changed")))
+            if service.registry.events.pending_count:
+                wake.set()
+
+    event_thread = threading.Thread(target=push_task_changes, daemon=True, name="toolbox-events")
+    event_thread.start()
     send(dict(event=dict(kind="service-ready", protocol=3)))
-    # Requests are serialized; long business operations run in the task engine.
-    for line in sys.stdin:
-        request = None
+
+    def reply(request):
         try:
-            request = json.loads(line)
-            if not isinstance(request, dict) or not isinstance(request.get("method"), str):
-                raise ValueError("请求格式无效")
             result = service.call(request["method"], request.get("params", {}))
             send(dict(id=request.get("id"), result=result))
         except Exception as exc:
-            send(dict(id=request.get("id") if isinstance(request, dict) else None, error=redact(str(exc))))
-        service.collect_events()
-        if service.closed.is_set():
-            break
+            send(dict(id=request.get("id"), error=redact(str(exc))))
+
+    slots = threading.BoundedSemaphore(16)
+
+    def reply_in_worker(request):
+        try:
+            reply(request)
+        finally:
+            slots.release()
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="toolbox-ui") as workers:
+        for line in sys.stdin:
+            request = None
+            try:
+                request = json.loads(line)
+                if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+                    raise ValueError("请求格式无效")
+                if request["method"] in READ_ONLY_IO:
+                    if not slots.acquire(blocking=False):
+                        raise ValueError("正在读取多个文件，请稍后重试")
+                    workers.submit(reply_in_worker, request)
+                else:
+                    reply(request)
+            except Exception as exc:
+                send(dict(id=request.get("id") if isinstance(request, dict) else None, error=redact(str(exc))))
+            if service.closed.is_set():
+                break
     # Parent disconnect never causes a write to be killed halfway through.
     service.cancel_on_disconnect()
     while service.registry.has_running_tasks():
         service.collect_events()
         time.sleep(0.02)
+    stop_events.set()
+    wake.set()
+    event_thread.join(timeout=2)
     send(dict(event=dict(kind="service-closed")))
 
 

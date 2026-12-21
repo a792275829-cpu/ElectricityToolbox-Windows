@@ -99,21 +99,32 @@ class WindowsHelperTests(unittest.TestCase):
             except PermissionError:
                 if time.monotonic()>=deadline:raise
                 time.sleep(.02)
-    def children(self):
-        for path in (self.target/'electricity-toolbox.exe',SERVICE,SERVICE):
+    def children(self, *, gpui=False):
+        host = self.target/'electricity-toolbox.exe'
+        if gpui:
+            service = self.home/'app/电力工具箱/bin/toolbox-service.exe'
+            service.parent.mkdir(parents=True)
+            shutil.copy2(SERVICE, service)
+            paths = (host, service)
+        else:
+            paths = (host, SERVICE, SERVICE)
+        for path in paths:
             child=subprocess.Popen([str(path)],cwd=self.root,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertIn(b'service-ready',child.stdout.readline())
             self.processes.append(child)
-        return [dict(pid=p.pid,path=str(path.resolve())) for p,path in zip(self.processes,(self.target/'electricity-toolbox.exe',SERVICE,SERVICE))]
+        processes = [dict(pid=p.pid, path=str(path.resolve())) for p, path in zip(self.processes, paths)]
+        if gpui:
+            for record, role in zip(processes, ('host', 'service')):
+                record['role'] = role
+        return processes
     def status(self):
         path=self.cache/'status.json'
         try:return json.loads(path.read_text(encoding='utf-8'))
         except (OSError,ValueError):return {}
-    def launch(self,kind='good',**changes):
-        import shutil
+    def launch(self,kind='good',*,gpui=False,**changes):
         installer=self.cache/'installer.exe';shutil.copy2(self.installers[kind],installer)
-        plan=dict(schema=1,installer=str(installer),sha256=hashlib.sha256(installer.read_bytes()).hexdigest(),size=installer.stat().st_size,
-                  version='9.0.1',target_dir=str(self.target),app_home=str(self.home),processes=self.children(),token='test-owned',wait_timeout_ms=2000)
+        plan=dict(schema=3 if gpui else 1,installer=str(installer),sha256=hashlib.sha256(installer.read_bytes()).hexdigest(),size=installer.stat().st_size,
+                  version='9.0.1',target_dir=str(self.target),app_home=str(self.home),processes=self.children(gpui=gpui),token='test-owned',wait_timeout_ms=2000)
         plan.update(changes);(self.cache/'plan.json').write_text(json.dumps(plan),encoding='utf-8')
         self.helper=subprocess.Popen([str(SERVICE),'--windows-update-helper',str(self.cache/'plan.json')],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
         deadline=time.monotonic()+5
@@ -141,6 +152,13 @@ class WindowsHelperTests(unittest.TestCase):
         self.assertEqual(json.loads((self.target/'payload/manifest.json').read_text())['version'],'9.0.1')
         self.assertEqual((self.home/'keep.txt').read_text(),'KEEP-DATA')
         self.assertGreater(self.status()['relaunch_pid'],0)
+
+    def test_gpui_full_update_uses_two_distinct_owned_roles(self):
+        self.launch(gpui=True)
+        self.commit()
+        self.assertEqual(self.status()['state'], 'succeeded', self.status())
+        self.assertEqual(self.status()['mode'], 'full')
+        self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
 
     def test_relaunched_application_does_not_inherit_helper_log(self):
         from unittest.mock import patch
@@ -273,8 +291,7 @@ class WindowsHelperTests(unittest.TestCase):
         self.assertEqual(json.loads((self.target/'payload/manifest.json').read_text())['version'],'9.0.0')
         self.assertTrue(all(p.poll() is None for p in self.processes))
 
-    def launch_delta(self, badapp=False, extra_cache=False, **changes):
-        import shutil
+    def launch_delta(self, badapp=False, extra_cache=False, *, gpui=False, **changes):
         from windows_delta import create_patch, prepare_update
         (self.target/'payload/runtime').mkdir()
         (self.target/'payload/runtime/keep.bin').write_bytes(b'unchanged runtime bytes')
@@ -292,9 +309,9 @@ class WindowsHelperTests(unittest.TestCase):
         self.prepared=prepare_update(self.target,[(archive,'9.0.0','9.0.1')],'9.0.1',self.cache)
         artifact=self.prepared.manifest
         self.runtime_inode=(self.target/'payload/runtime/keep.bin').stat().st_ino
-        plan=dict(schema=2,installer=str(artifact),sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        plan=dict(schema=4 if gpui else 2,installer=str(artifact),sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
             size=artifact.stat().st_size,version='9.0.1',target_dir=str(self.target),app_home=str(self.home),
-            processes=self.children(),token=self.prepared.token,staging_dir=str(self.prepared.staging_dir),wait_timeout_ms=2000)
+            processes=self.children(gpui=gpui),token=self.prepared.token,staging_dir=str(self.prepared.staging_dir),wait_timeout_ms=2000)
         plan.update(changes)
         (self.cache/'plan.json').write_text(json.dumps(plan),encoding='utf-8')
         self.helper=subprocess.Popen([str(SERVICE),'--windows-update-helper',str(self.cache/'plan.json')],
@@ -353,6 +370,14 @@ class WindowsHelperTests(unittest.TestCase):
         self.assertEqual(self.status()['state'], 'succeeded', self.status())
         self.assertEqual(self.status()['mode'], 'delta')
         self.assertFalse((self.target/'payload/__pycache__').exists())
+        self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
+
+    def test_gpui_delta_plan_keeps_runtime_inode_and_user_data(self):
+        self.launch_delta(gpui=True)
+        self.commit_delta()
+        self.assertEqual(self.status()['state'], 'succeeded', self.status())
+        self.assertEqual(self.status()['mode'], 'delta')
+        self.assertEqual((self.target/'payload/runtime/keep.bin').stat().st_ino, self.runtime_inode)
         self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
 
     def test_delta_stage_modified_after_ready_never_replaces_old_install(self):

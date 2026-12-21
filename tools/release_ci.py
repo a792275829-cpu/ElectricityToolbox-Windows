@@ -59,7 +59,7 @@ def collect(tag, args):
     index = json.loads(index_path.read_text(encoding="utf-8"))
     installer = args.dist / installer_name(tag)
     command = [sys.executable, "packaging/windows/accept_installer.py", "--old", args.old,
-               "--new", installer, "--expected-version", version]
+               "--new", installer, "--expected-version", version, "--gpui"]
     if args.full_only:
         if index["patches"]:
             raise ReleaseError("完整包基线索引须为空")

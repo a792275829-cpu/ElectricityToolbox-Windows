@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -67,7 +67,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def smoke(payload: Path):
+def smoke(payload: Path, *, gpui_exe: Path | None = None):
     runtime = payload / "runtime"
     python = runtime / "python/python.exe"
     manifest = json.loads((payload / "manifest.json").read_text(encoding="utf-8"))
@@ -75,6 +75,16 @@ def smoke(payload: Path):
         home = Path(directory)
         app = home / "app"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "TOOLBOX_"))}
+        if gpui_exe is not None:
+            require((gpui_exe.parent / "payload").resolve() == payload,
+                    "GPUI 可执行文件必须与待验 payload 同级")
+            result = subprocess.run(
+                [gpui_exe, "--isolated", "--isolated-home", home / "gpui", "--smoke"], cwd=home, env=env,
+                capture_output=True, text=True, encoding="utf-8", timeout=180,
+            )
+            require(result.returncode == 0, result.stderr or "GPUI 冒烟启动失败")
+            # The host emits this only after checking the RPC protocol and the complete tool list.
+            require("GPUI_SMOKE=OK" in result.stdout.splitlines(), f"GPUI 冒烟输出缺失：{result.stdout}")
         env.update(
             PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
             TOOLBOX_APP_HOME=str(home), TOOLBOX_APP_VERSION=manifest["version"],
@@ -132,7 +142,9 @@ for path, expected in ((source, 0), (output, 0.125)):
                    "--python", python]
         ui = [python, "-u", "-B", app / "desktop/python/native_bridge.py", "--workspace", app, "--remote-business"]
         with protocol(service, cwd=app, env=env) as (read_service, send_service):
-            require(read_service()["event"]["kind"] == "service-ready", "Rust 服务启动失败")
+            ready = read_service()["event"]
+            require(ready["kind"] == "service-ready" and ready["engine"] == "rust" and ready["protocol"] == 3,
+                    "Rust 服务未按协议 3 就绪")
 
             def call(method, params=None):
                 request = uuid4().hex
@@ -141,16 +153,18 @@ for path, expected in ((source, 0), (output, 0.125)):
                 require(response.get("id") == request and "error" not in response, f"{method}：{response}")
                 return response["result"]
 
-            with protocol(ui, cwd=app, env=env) as (read_ui, send_ui):
-                hello = read_ui()["rpc"]
-                handshake = call(hello["method"], hello["params"])
-                require(handshake["protocol"] == 3, "服务协议版本与界面不符")
-                send_ui(dict(rpc_reply=hello["id"], result=handshake))
-                require(read_ui()["event"]["kind"] == "native-ready", "Tk 桥接启动失败")
-                send_ui(dict(id="smoke", method="ping"))
-                identity = read_ui()["result"]
-                require(identity["ui"] == "original-tk" and Path(identity["workspace"]).resolve() == app.resolve(),
-                        "Tk 桥接工作区错误")
+            with ExitStack() as ui_stack:
+                if gpui_exe is None:
+                    read_ui, send_ui = ui_stack.enter_context(protocol(ui, cwd=app, env=env))
+                    hello = read_ui()["rpc"]
+                    handshake = call(hello["method"], hello["params"])
+                    require(handshake["protocol"] == 3, "服务协议版本与界面不符")
+                    send_ui(dict(rpc_reply=hello["id"], result=handshake))
+                    require(read_ui()["event"]["kind"] == "native-ready", "Tk 桥接启动失败")
+                    send_ui(dict(id="smoke", method="ping"))
+                    identity = read_ui()["result"]
+                    require(identity["ui"] == "original-tk" and Path(identity["workspace"]).resolve() == app.resolve(),
+                            "Tk 桥接工作区错误")
                 config = dict(configs=[dict(
                     name="隔离验收", local_file=str(output), kdocs_url="https://www.kdocs.cn/l/smoke",
                     regions=[dict(source_sheet="来源", source_start="A1", source_end="A1",
@@ -169,9 +183,10 @@ for path, expected in ((source, 0), (output, 0.125)):
                 (region,) = task["result"]["regions"]
                 require(region["range"] == "B2:B2" and region["values"] == [[0.125]],
                         f"WPS 预览回读失败：{region}")
-                send_ui(dict(id="close", method="request_close"))
-                require(read_ui().get("result") is True, "Tk 桥接退出请求失败")
-                require(read_ui()["event"]["kind"] == "native-closed", "Tk 桥接未完成退出")
+                if gpui_exe is None:
+                    send_ui(dict(id="close", method="request_close"))
+                    require(read_ui().get("result") is True, "Tk 桥接退出请求失败")
+                    require(read_ui()["event"]["kind"] == "native-closed", "Tk 桥接未完成退出")
             call("shutdown")
     print("WINDOWS_PAYLOAD_SMOKE=OK")
 
@@ -179,4 +194,6 @@ for path, expected in ((source, 0), (output, 0.125)):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("payload", type=Path)
-    smoke(parser.parse_args().payload.resolve())
+    parser.add_argument("--gpui-exe", type=Path, help="与 payload 同级的隔离 GPUI 主程序")
+    args = parser.parse_args()
+    smoke(args.payload.resolve(), gpui_exe=args.gpui_exe.resolve() if args.gpui_exe else None)

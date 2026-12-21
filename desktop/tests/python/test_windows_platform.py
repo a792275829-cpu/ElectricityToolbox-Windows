@@ -60,19 +60,6 @@ class WindowsPlatformTests(unittest.TestCase):
         self.assertRegex(messages[-1], r"PID \d+.*达到重试上限")
         self.assertIsNone(runner.active_process)
 
-    def test_original_navigation_labels_fit_windows_font_metrics(self):
-        import tkinter as tk
-        from tkinter import font, ttk
-        from toolbox.app import ToolboxApp, PAGE_NAMES
-        app = ToolboxApp(page_factories={name: lambda parent, *_: tk.Frame(parent) for name in PAGE_NAMES}, lazy_pages=True)
-        try:
-            app.update()
-            nav_font = font.Font(root=app, font=ttk.Style(app).lookup('Nav.TButton', 'font'))
-            for name, button in app.nav_buttons.items():
-                self.assertGreaterEqual(button.winfo_width(), nav_font.measure(name) + 20, name)
-        finally:
-            app.destroy()
-
     def test_windows_ocr_reads_chinese_labels_with_normalized_boxes(self):
         sys.path.insert(0, str(ROOT / '广东运行日报PDF解析'))
         from gd_pdf_tool.image_labels import recognize_image_labels

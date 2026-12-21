@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -81,15 +82,40 @@ def parse_subjects_arg(subject: str | None, subjects: str | None) -> list[str]:
     return [subject or "统调负荷"]
 
 
-def safe_float(value: Any) -> float:
+def number_or_none(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def round_optional(value: float | None, decimals: int) -> float | None:
+    return round(value, decimals) if value is not None else None
+
+
+def latest_periods(periods: list[dict[str, Any]], start: str, end: str) -> dict[str, dict[str, Any]]:
+    """仅保留请求区间内每天的最新版本，版本相同则保留首条。"""
+    latest = {}
+    for period in periods:
+        if not isinstance(period, dict):
+            continue
+        day = str(period.get("date") or "")[:10]
+        if not start <= day <= end:
+            continue
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            continue
+        if day not in latest or str(period.get("versionDate") or "") > str(latest[day].get("versionDate") or ""):
+            latest[day] = period
+    return latest
 
 
 def format_timestamp(day_text: str, index: int, points_per_day: int) -> str:
-    day_start = datetime.strptime(day_text, "%Y-%m-%d %H:%M:%S")
+    day_start = datetime.strptime(day_text, "%Y-%m-%d")
     minutes_per_point = 1440 // points_per_day
     timestamp = day_start + timedelta(minutes=index * minutes_per_point)
     return timestamp.strftime("%Y/%m/%d %H:%M")
@@ -120,17 +146,29 @@ def fetch_load_dataset(
     )
 
 
+def load_series_by_type(dataset: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """同一负荷类型分多行返回时，合并各行后再按日期选版本。"""
+    grouped = {}
+    for row in dataset.get("data", {}).get("dataNetLoadDTOList") or []:
+        code = str(row.get("loadType") or "")
+        if not code:
+            continue
+        series = grouped.setdefault(code, {"loadType": code, "forecastPeriodList": [], "actualPeriodList": []})
+        for key in ("forecastPeriodList", "actualPeriodList"):
+            series[key].extend(row.get(key) or [])
+    return grouped
+
+
 def select_load_type(dataset: dict[str, Any], load_type: str) -> dict[str, Any]:
-    items = dataset.get("data", {}).get("dataNetLoadDTOList") or []
-    for item in items:
-        if str(item.get("loadType") or "") == load_type:
-            return item
-    available = ", ".join(sorted({str(item.get("loadType")) for item in items if item.get("loadType") is not None}))
+    grouped = load_series_by_type(dataset)
+    if load_type in grouped:
+        return grouped[load_type]
+    available = ", ".join(sorted(grouped))
     raise RuntimeError(f"接口返回中没有 loadType={load_type} 的数据，可用 loadType: {available or '无'}")
 
 
 def build_summary(series: dict[str, Any], start_date: str, end_date: str, *, point: int) -> dict[str, Any]:
-    periods = series.get("forecastPeriodList") or []
+    periods = latest_periods(series.get("forecastPeriodList") or [], start_date, end_date)
     if not periods:
         raise RuntimeError(f"{start_date} 到 {end_date} 没有返回负荷数据")
 
@@ -140,20 +178,27 @@ def build_summary(series: dict[str, Any], start_date: str, end_date: str, *, poi
     min_time = ""
     weighted_total = 0.0
     total_points = 0
-    total_energy = 0.0
+    expected_days = (datetime.fromisoformat(end_date) - datetime.fromisoformat(start_date)).days + 1
+    total_energy = 0.0 if len(periods) == expected_days else None
     version_date = ""
 
-    for period in periods:
-        day_text = str(period.get("date") or "")
-        values = period.get("loadVal") or []
-        if not isinstance(values, list) or not day_text:
-            continue
-
+    for day_text, period in sorted(periods.items()):
         version_date = max(version_date, str(period.get("versionDate") or ""))
-        total_energy += safe_float(period.get("sum"))
+        energy = number_or_none(period.get("sum"))
+        if energy is None:
+            total_energy = None
+        elif total_energy is not None:
+            total_energy += energy
 
+        values = period.get("loadVal")
+        if not isinstance(values, list):
+            continue
+        if len(values) > point:
+            raise RuntimeError(f"{day_text} 负荷点位超过预期的 {point} 点")
         for index, raw_value in enumerate(values):
-            value = safe_float(raw_value)
+            value = number_or_none(raw_value)
+            if value is None:
+                continue
             weighted_total += value
             total_points += 1
             timestamp = format_timestamp(day_text, index, point)
@@ -167,7 +212,11 @@ def build_summary(series: dict[str, Any], start_date: str, end_date: str, *, poi
     if total_points == 0:
         raise RuntimeError(f"{start_date} 到 {end_date} 没有有效负荷点位数据")
 
+    missing = expected_days * point - total_points
+    if missing:
+        log(f"负荷类型 {series.get('loadType', '')} 缺失或无效 {missing} 点，仅统计有效点")
     return {
+        "missingPointCount": missing,
         "startDate": start_date,
         "endDate": end_date,
         "versionDate": version_date,
@@ -192,10 +241,13 @@ def build_comparison(selected: dict[str, Any], compare: dict[str, Any]) -> dict[
 
     result: dict[str, dict[str, Any]] = {}
     for label, (value_key, time_key) in metrics.items():
-        selected_value = safe_float(selected.get(value_key))
-        compare_value = safe_float(compare.get(value_key))
-        diff_value = selected_value - compare_value
-        yoy_percent = (diff_value / compare_value * 100.0) if compare_value else None
+        selected_value = number_or_none(selected.get(value_key))
+        compare_value = number_or_none(compare.get(value_key))
+        diff_value = (
+            selected_value - compare_value
+            if selected_value is not None and compare_value is not None else None
+        )
+        yoy_percent = (diff_value / compare_value * 100.0) if diff_value is not None and compare_value else None
         item: dict[str, Any] = {
             "selected": selected_value,
             "compare": compare_value,
@@ -225,6 +277,7 @@ def build_subject_payload(subject_name: str, load_type: str, selected: dict[str,
             "endDate": selected["endDate"],
             "dayCount": selected["dayCount"],
             "pointCount": selected["pointCount"],
+            "missingPointCount": selected.get("missingPointCount", 0),
             "versionDate": selected["versionDate"],
         },
         "compareRange": {
@@ -232,6 +285,7 @@ def build_subject_payload(subject_name: str, load_type: str, selected: dict[str,
             "endDate": compare["endDate"],
             "dayCount": compare["dayCount"],
             "pointCount": compare["pointCount"],
+            "missingPointCount": compare.get("missingPointCount", 0),
             "versionDate": compare["versionDate"],
         },
         "comparison": build_comparison(selected, compare),
@@ -306,9 +360,9 @@ def save_output(payload: dict[str, Any], output_dir: Path) -> Path:
             decimals = metric_decimals(metric_name)
             ws.cell(row, 1, subject_payload["subject"])
             ws.cell(row, 2, metric_name)
-            ws.cell(row, 3, round(item["selected"], decimals))
-            ws.cell(row, 4, round(item["compare"], decimals))
-            ws.cell(row, 5, round(item["difference"], decimals))
+            ws.cell(row, 3, round_optional(item["selected"], decimals))
+            ws.cell(row, 4, round_optional(item["compare"], decimals))
+            ws.cell(row, 5, round_optional(item["difference"], decimals))
             if item.get("yoyPercent") is not None:
                 ws.cell(row, 6, round(item["yoyPercent"], 4))
             row += 1
@@ -346,9 +400,9 @@ def save_output(payload: dict[str, Any], output_dir: Path) -> Path:
         for metric_name, item in subject_payload["comparison"].items():
             decimals = metric_decimals(metric_name)
             subject_ws.cell(detail_row, 1, metric_name)
-            subject_ws.cell(detail_row, 2, round(item["selected"], decimals))
-            subject_ws.cell(detail_row, 3, round(item["compare"], decimals))
-            subject_ws.cell(detail_row, 4, round(item["difference"], decimals))
+            subject_ws.cell(detail_row, 2, round_optional(item["selected"], decimals))
+            subject_ws.cell(detail_row, 3, round_optional(item["compare"], decimals))
+            subject_ws.cell(detail_row, 4, round_optional(item["difference"], decimals))
             if item.get("yoyPercent") is not None:
                 subject_ws.cell(detail_row, 5, round(item["yoyPercent"], 4))
             detail_row += 1

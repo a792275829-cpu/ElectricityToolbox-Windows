@@ -4,25 +4,25 @@
 
 ## 一句话结构
 
-Windows 桌面应用：Rust/Tauri 外壳 + 原生 Tkinter 界面 + Python 业务脚本 + Rust Excel 原生后端。
+Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生后端 + Python 业务脚本 + 少量 Node。
 
 ```text
-用户双击  →  desktop/src-tauri（Rust 宿主，NSIS 安装包内）
+用户双击  →  desktop/gpui（Rust/GPUI 宿主与界面，toolbox-gpui.exe）
               ├─ 启动 Rust 任务服务  native/price-xlsx → 电力工具箱/bin/toolbox-service.exe
-              └─ 启动 Tk 界面       电力工具箱/toolbox_launcher.pyw → 电力工具箱/toolbox/*
-                                       └─ 各工具页调用对应业务目录脚本
+              └─ 调用 Python 服务层  desktop/python/service_bridge.py → 电力工具箱/toolbox/service.py + desktop_ui.py
+                                       └─ 各工具调用对应业务目录脚本
 ```
 
 ## 顶层目录
 
 | 目录 | 作用 | 变动约束 |
 | --- | --- | --- |
-| `desktop/` | Tauri 外壳（`src-tauri/`）、前端（`src/`）、桥接与更新器（`python/`）、桌面测试（`tests/`） | 调整须同步打包路径、CI 与更新器 |
+| `desktop/` | GPUI 桌面应用（`gpui/`）、服务桥接与更新器（`python/`）、桌面测试（`tests/`） | 调整须同步打包路径、CI 与更新器 |
 | `native/price-xlsx/` | Rust Excel 后端，编译为 `toolbox-price-xlsx.exe` 与 `toolbox-service.exe` | 调整须同步消费者与打包规则 |
-| `电力工具箱/` | Tk 界面框架（`toolbox/` 页面、命令、服务、任务、UI 组件）与业务回归（`tests/`） | 调整须同步页面 import 根 |
+| `电力工具箱/` | 后端服务、目录元数据、工作流与任务引擎（`toolbox/`）及业务回归（`tests/`） | 调整须同步 `service_catalog.py` 与 `desktop_ui.py` |
 | `packaging/` | `windows/` 打包与依赖锁；`tauri/` 版本号与通用构建脚本 | 调整须同步构建与验收脚本 |
 | `tools/` | 统一测试入口（`run_tests.py`）、文档链接校验（`check_doc_links.py`）与发布辅助脚本 | CI 与日常验证直接调用 |
-| `00_启动/` | Windows 源码双击入口（`.cmd` 转调根目录 `*.ps1`） | 增删须同步文档 |
+| `00_启动/` | Windows 初始化、启动和 GPUI 源码调试的双击入口（`.cmd` 转调根目录 `*.ps1`） | 增删须同步文档 |
 | `docs/` | 全部现行工程与用户文档，索引见 [docs/README.md](README.md) | 受 CI 白名单约束 |
 | `.github/workflows/` | `windows-desktop.yml`（PR/主线校验）、`release.yml`（标签构建与发行） | 修改须同步 `docs/maintenance.md` |
 | 业务工具目录（见下表） | 各工具入口脚本、配置样例、模板与模块测试 | 目录名由页面路径硬引用，勿随意改名 |
@@ -39,7 +39,7 @@ Windows 桌面应用：Rust/Tauri 外壳 + 原生 Tkinter 界面 + Python 业务
 
 ## 工具页 ↔ 业务目录
 
-工具注册见 `电力工具箱/toolbox/catalog.py`（按 `tool_id`），页面在 `pages.py` 与 `*_page.py`，通过 `commands.py` 调度业务脚本：
+服务和 GPUI 界面共用 `电力工具箱/toolbox/tool_metadata.py` 的工具清单（按 `tool_id`）及 `service_catalog.py` 的表单定义，`commands.py` / `workflows.py` 调度业务脚本：
 
 | 页面 `tool_id` | 业务目录 | 入口脚本 |
 | --- | --- | --- |
@@ -58,11 +58,9 @@ Windows 桌面应用：Rust/Tauri 外壳 + 原生 Tkinter 界面 + Python 业务
 | `summary-upload` | `广东运行日报PDF解析/` + `电力工具脚本/电量汇总工具/` | 汇总表上传 |
 | `group-upload` | `集团每日上传/` | `upload_daily_report.py` |
 | `private-batch-upload` | `电力工具脚本/private-data-uploader-tool/` | `scripts/upload-private-data.mjs`（Node） |
-| `wps-writer` | `wps自动/` | `wps_excel_to_kdocs_gui.py` |
+| `wps-writer` | `wps自动/` | `wps_operations.py` |
 
-上表各工具的正文由 `toolbox/app.py` 的工作区视口承载，固定操作和日志由 `toolbox/widgets.py` 的 `ToolPage` 管理。`wps-writer` 通过 `WpsWriterPage` 延迟嵌入 `WpsWriterFrame`。该框架管理自己的日志，并把工作台内的执行栏放在视口下方。
-
-顶部工具条与右栏入口由 `toolbox/ui/toolbar.py` 和 `toolbox/app.py` 管理。任务筛选、结构化列表与选中详情由 `toolbox/ui/task_center.py` 管理。表单与界面尺寸分别复用 `toolbox/ui/form.py` 和 `toolbox/ui/tokens.py`，多文件清单与预览分别复用 `toolbox/ui/file_list.py` 和 `toolbox/ui/preview.py`。日期、路径行与写入确认从 `toolbox/page_support.py` 接入原有页面。
+全部 16 个工具页面均由 `desktop/gpui/src/`（`view.rs`、`forms.rs`、`market.rs`、`wps.rs`、`system.rs`）原生渲染，并通过 JSON-lines RPC 调用 `toolbox/service.py` 与 `toolbox/desktop_ui.py`。
 
 > `500kV断面分析/500kV节点拓扑.md` 属于 `prepare_payload.py` 的 `REQUIRED_RUNTIME_ASSETS` 运行时强依赖数据文件，不可移动或改写格式。
 
@@ -71,7 +69,7 @@ Windows 桌面应用：Rust/Tauri 外壳 + 原生 Tkinter 界面 + Python 业务
 | 工具 | 契约与实现 | 回归测试 |
 | --- | --- | --- |
 | 市场表更新 | [日期与列映射](windows-user-guide.md#2-市场表更新)、[tool_contracts.py](../电力工具箱/toolbox/tool_contracts.py)、[update_market_table.py](../市场表更新/update_market_table.py) | [test_market_table_batch_write.py](../电力工具箱/tests/test_market_table_batch_write.py) |
-| 功率调整收益 | [README](../功率调整收益统计表更新/README.md)、[power_benefit_page.py](../电力工具箱/toolbox/power_benefit_page.py)、[service_catalog.py](../电力工具箱/toolbox/service_catalog.py) | [test_power_benefit_update.py](../电力工具箱/tests/test_power_benefit_update.py) |
+| 功率调整收益 | [README](../功率调整收益统计表更新/README.md)、[service_catalog.py](../电力工具箱/toolbox/service_catalog.py) | [update_power_benefit.py](../功率调整收益统计表更新/update_power_benefit.py) |
 | WPS 写入 | [操作和覆盖行为](windows-user-guide.md#11-wps-写入工具)、[defaults.json](../wps自动/wps_excel_to_kdocs_config.defaults.json) | [test_wps_api_recovery.py](../电力工具箱/tests/test_wps_api_recovery.py)、[test_wps_batch_reads.py](../电力工具箱/tests/test_wps_batch_reads.py) |
 
 ## 本地运行目录与清理禁忌

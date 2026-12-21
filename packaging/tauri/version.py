@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 JSON_FILES = ("desktop/package.json", "desktop/src-tauri/tauri.conf.json", "desktop/package-lock.json")
-CARGO_DIRS = ("desktop/src-tauri", "native/price-xlsx")
+CARGO_DIRS = ("desktop/src-tauri", "native/price-xlsx", "desktop/gpui")
 UNRELEASED = "## [Unreleased]"
 BULLET = re.compile(r"^- (\S.*)$", re.M)
 

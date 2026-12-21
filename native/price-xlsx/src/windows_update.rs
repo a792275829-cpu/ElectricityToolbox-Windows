@@ -11,7 +11,15 @@ mod implementation {
 
     #[derive(Clone, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Process { pid: u32, path: PathBuf }
+    struct Process {
+        pid: u32,
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<ProcessRole>,
+    }
+    #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    enum ProcessRole { Host, Service }
     #[derive(Clone, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Plan {
@@ -19,6 +27,10 @@ mod implementation {
         target_dir: PathBuf, app_home: PathBuf, processes: Vec<Process>, token: String,
         #[serde(default = "wait_timeout")] wait_timeout_ms: u64,
         #[serde(default)] staging_dir: Option<PathBuf>,
+    }
+    impl Plan {
+        fn is_delta(&self) -> bool { matches!(self.schema, 2 | 4) }
+        fn is_gpui(&self) -> bool { matches!(self.schema, 3 | 4) }
     }
     fn wait_timeout() -> u64 { 60_000 }
     type RawHandle = *mut c_void;
@@ -92,7 +104,7 @@ mod implementation {
     }
     fn report(cache: &Path, plan: &Plan, mut value: Value) -> Result<(), String> {
         value["cache"] = json!(cache);
-        value["mode"] = json!(if plan.schema == 2 {"delta"} else {"full"});
+        value["mode"] = json!(if plan.is_delta() {"delta"} else {"full"});
         atomic_json(&cache.join("status.json"), &value)?;
         atomic_json(&plan.app_home.join("state/windows-update.json"), &value)
     }
@@ -104,14 +116,13 @@ mod implementation {
     fn validate(plan: &Plan, cache: &Path) -> Result<Vec<Handle>, String> {
         let valid_version = plan.version.split('.').count() >= 2 && plan.version.split('.').count() <= 4
             && plan.version.split('.').all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
-        if !matches!(plan.schema,1|2) || (plan.schema == 2) != plan.staging_dir.is_some()
+        if !matches!(plan.schema, 1..=4) || plan.is_delta() != plan.staging_dir.is_some()
             || !valid_version || plan.token.len() < 8 || plan.token.len() > 80
             || !plan.token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             || plan.sha256.len() != 64 || !plan.sha256.bytes().all(|b| b.is_ascii_hexdigit())
             || plan.size == 0 || plan.size > 2 * 1024u64.pow(3)
             || !(100..=60_000).contains(&plan.wait_timeout_ms)
-            || !plan.target_dir.is_absolute() || !plan.app_home.is_absolute()
-            || plan.processes.len() != 3 {
+            || !plan.target_dir.is_absolute() || !plan.app_home.is_absolute() {
             return Err("Windows 更新计划无效".into());
         }
         let target = plan.target_dir.canonicalize().map_err(|e| e.to_string())?;
@@ -125,9 +136,25 @@ mod implementation {
         }
         if target.parent().is_none() || target.file_name().is_none() || home.starts_with(&target)
             || installer.parent() != Some(cache) || cache.starts_with(&target)
-            || !target.join("payload/manifest.json").is_file()
-            || normalized(&plan.processes[0].path)? != normalized(&target.join("electricity-toolbox.exe"))? {
+            || home.starts_with(cache) || cache.starts_with(&home)
+            || !target.join("payload/manifest.json").is_file() {
             return Err("安装目录、数据目录或安装包位置无效".into());
+        }
+        let host = target.join("electricity-toolbox.exe");
+        if plan.is_gpui() {
+            let service = home.join("app/电力工具箱/bin/toolbox-service.exe");
+            let [host_process, service_process] = plan.processes.as_slice() else {
+                return Err("GPUI 更新需要主程序和业务服务两个进程".into());
+            };
+            if host_process.role != Some(ProcessRole::Host)
+                || service_process.role != Some(ProcessRole::Service)
+                || normalized(&host_process.path)? != normalized(&host)?
+                || normalized(&service_process.path)? != normalized(&service)? {
+                return Err("GPUI 更新进程角色或程序位置无效".into());
+            }
+        } else if plan.processes.len() != 3 || plan.processes.iter().any(|p| p.role.is_some())
+            || normalized(&plan.processes[0].path)? != normalized(&host)? {
+            return Err("旧版更新进程清单无效".into());
         }
         let mut pids = std::collections::HashSet::new();
         let mut handles = Vec::new();

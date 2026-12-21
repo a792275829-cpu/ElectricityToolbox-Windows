@@ -17,6 +17,7 @@ from toolbox.runtime import load_module
 import toolbox_credentials
 
 SEED = Path('wps自动/wps_excel_to_kdocs_config.defaults.json')
+UPLOAD_SEED = Path('电力工具脚本/private-data-uploader-tool/upload.config.defaults.json')
 RUNTIME_CONFIG = Path('wps自动/wps_excel_to_kdocs_config.json')
 TOOLBOX_TEST_TAGS = ()
 
@@ -30,12 +31,14 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
         self.app = self.payload / 'app'
         (self.app / SEED.parent).mkdir(parents=True)
         shutil.copy2(ROOT / SEED, self.app / SEED)
+        (self.app / UPLOAD_SEED.parent).mkdir(parents=True)
+        shutil.copy2(ROOT / UPLOAD_SEED, self.app / UPLOAD_SEED)
         self.seed = json.loads((ROOT / SEED).read_text(encoding='utf-8'))
 
     def manifest(self, build):
         return {
             'layout': 2, 'build': build,
-            'files': {SEED.as_posix(): prepare_workspace.digest(self.app / SEED)},
+            'files': {p.as_posix(): prepare_workspace.digest(self.app / p) for p in (SEED, UPLOAD_SEED)},
             'defaults': [p.relative_to(self.payload / 'defaults').as_posix()
                          for p in (self.payload / 'defaults').rglob('*') if p.is_file()],
         }

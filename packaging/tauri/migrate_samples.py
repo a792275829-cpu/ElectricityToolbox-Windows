@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
-from toolbox.catalog import default_catalog
+from toolbox.tool_metadata import TOOL_METADATA
 from toolbox_credentials import write_private_json
 
 ONLINE_ONLY = {"online-energy", "wind-forecast", "private-batch-upload"}
@@ -43,7 +43,7 @@ def read_plan(source: Path, manifest: Path) -> dict:
     plan = json.loads(manifest.read_text(encoding="utf-8"))
     if plan.get("version") != 1 or not isinstance(plan.get("tools"), list):
         raise ValueError("无法识别样例清单。")
-    catalog = {item.tool_id: item.name for item in default_catalog()}
+    catalog = {item.tool_id: item.name for item in TOOL_METADATA}
     tools = plan["tools"]
     if len(tools) != len(catalog) or {t["id"] for t in tools} != set(catalog):
         raise ValueError("样例清单必须覆盖工具箱的全部模块。")

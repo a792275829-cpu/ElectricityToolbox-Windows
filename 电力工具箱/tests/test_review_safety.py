@@ -108,8 +108,7 @@ class TradingBatchSafetyTests(unittest.TestCase):
     def setUpClass(cls):
         cls.module = load_module("review_safe_trade", ROOT / "电力工具脚本/电力交易分析工具/generate_electricity_report.py")
 
-    def test_cli_and_both_gui_entries_reject_collisions_before_starting(self):
-        from toolbox import pages
+    def test_batch_rejects_collisions_before_starting(self):
         for name in ("daily.xlsx", "DAILY.xlsx"):
             with self.subTest(name=name), TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -119,19 +118,6 @@ class TradingBatchSafetyTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "输出文件名冲突"):
                         self.module.generate_batch(sources, output)
                     render.assert_not_called()
-                fake = SimpleNamespace(files=sources, output_dir=Mock(get=Mock(return_value=str(output))),
-                    busy=False, _source_task_running=lambda: False,
-                    output_picker=SimpleNamespace(form_row=Mock(validate=Mock(return_value=None))),
-                    run_in_thread=Mock(), clear_log=Mock(), run_button=Mock(), status=Mock(), append_log=Mock())
-                with patch.object(pages.messagebox, "showerror") as error:
-                    pages.TradeAnalysisPage.start_analysis(fake)
-                    error.assert_called_once()
-                    fake.run_in_thread.assert_not_called()
-                with patch.object(self.module.messagebox, "showerror") as error, patch.object(
-                        self.module.threading, "Thread") as thread:
-                    self.module.ReportApp.run_batch(fake)
-                    error.assert_called_once()
-                    thread.assert_not_called()
                 self.assertFalse(output.exists())
 
     def test_distinct_sources_produce_distinct_reports(self):
@@ -145,18 +131,19 @@ class TradingBatchSafetyTests(unittest.TestCase):
                 outputs = self.module.generate_batch(sources, root / "out")
             self.assertEqual([p.read_text(encoding="utf-8") for p in outputs], ["one.xlsx", "two.xlsx"])
 
-    def test_independent_gui_keeps_partial_completion_for_noncolliding_inputs(self):
+    def test_batch_reports_keep_partial_completion_for_noncolliding_inputs(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            fake = SimpleNamespace(append_log=Mock(), _finish_batch=Mock(),
-                root=SimpleNamespace(after=lambda _, callback, *args: callback(*args)))
             def render(source, *, out_path):
                 if source.stem == "bad":
                     raise ValueError("invalid workbook")
                 out_path.write_text("complete", encoding="utf-8")
-            with patch.object(self.module, "generate_report", side_effect=render):
-                self.module.ReportApp._run_batch_worker(fake, [root / "bad.xlsx", root / "good.xlsx"], root / "out")
-            success, errors = fake._finish_batch.call_args.args
+                return out_path
+            results = list(self.module.iter_batch_reports(
+                [root / "bad.xlsx", root / "good.xlsx"], root / "out", render, continue_on_error=True
+            ))
+            success = [out_path for _, out_path, _, err in results if err is None]
+            errors = [err for _, _, _, err in results if err is not None]
             self.assertEqual(success, [root / "out/good_分析报告.html"])
             self.assertEqual(len(errors), 1)
             self.assertEqual(success[0].read_text(encoding="utf-8"), "complete")

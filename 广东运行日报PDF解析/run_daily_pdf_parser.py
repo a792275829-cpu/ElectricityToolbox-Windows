@@ -5,13 +5,13 @@ import argparse
 import sys
 from pathlib import Path
 
-from gd_pdf_tool import parse_pdf, write_quote_excel
-from gd_pdf_tool.parser import extract_report_date
-from gd_pdf_tool.uploader import build_upload_plan, upload_report_files, verify_quote_workbook
-
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from gd_pdf_tool import parse_pdf, write_quote_excel
+from gd_pdf_tool.parser import extract_report_date
+from gd_pdf_tool.uploader import build_upload_plan, upload_report_files, verify_quote_workbook
 from toolbox_cancellation import checkpoint
 
 
@@ -28,13 +28,15 @@ def convert_pdf_to_excel(
     logger=print,
 ) -> Path:
     source = Path(pdf_path).expanduser().resolve()
+    output = Path(output_path).expanduser().resolve() if output_path else None
+    if output == source:
+        raise ValueError("输出不能覆盖输入 PDF")
     logger(f"正在解析：{source.name}")
     result = parse_pdf(source, baseline_capacity)
-    output = (
-        Path(output_path).expanduser().resolve()
-        if output_path
-        else default_output_path(source, result.report_date)
-    )
+    if output is None:
+        output = default_output_path(source, result.report_date).resolve()
+        if output == source:
+            raise ValueError("输出不能覆盖输入 PDF")
     checkpoint()
     written = write_quote_excel(result.rows, output)
     verify_quote_workbook(written, result.rows)

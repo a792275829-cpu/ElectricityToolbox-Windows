@@ -24,6 +24,7 @@ from gd_price_forecast.future_inputs import (
 
 from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_storage import prediction_filename
+from toolbox_task_output import record_task_output
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MAX_FORECAST_DAYS = 15
@@ -326,9 +327,11 @@ def run_pipeline(
     operational_path = output_dir / name
     checkpoint()
     write_price_workbook(operational_path, future)
-    (output_dir / "MAE.json").write_text(
+    metrics_path = output_dir / "MAE.json"
+    metrics_path.write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    record_task_output(outputs=(operational_path, metrics_path))
     return summary
 
 

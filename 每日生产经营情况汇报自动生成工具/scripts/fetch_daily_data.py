@@ -30,8 +30,12 @@ from fetch_load_compare import (
     build_output_payload as build_load_output_payload,
     build_subject_payload,
     fetch_load_dataset,
+    latest_periods,
+    load_series_by_type,
     load_subject_map,
     metric_decimals,
+    number_or_none,
+    round_optional,
     normalize_subject,
     select_load_type,
     build_summary,
@@ -132,15 +136,6 @@ def date_only(value: Any) -> str:
     return text[:10]
 
 
-def number_or_none(value: Any) -> float | None:
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def hourly_averages(values: list[Any]) -> list[float | None]:
     result: list[float | None] = []
     for hour in range(24):
@@ -155,11 +150,16 @@ def hourly_averages(values: list[Any]) -> list[float | None]:
 
 def build_forecast_row(item: dict[str, Any]) -> dict[str, Any]:
     values = item.get("modifyForecastPower") or item.get("forecastPower") or []
+    if not isinstance(values, list):
+        values = []
     numbers = [number_or_none(value) for value in values]
     valid_numbers = [value for value in numbers if value is not None]
+    complete = len(numbers) == len(valid_numbers) == 96
+    if not complete:
+        log(f"海风预测 {date_only(item.get('date'))} 收到 {len(numbers)} 点，有效 {len(valid_numbers)} 点，日合计和日均值留空")
     hours = hourly_averages(values)
-    daily_total = round(sum(valid_numbers) / 4, 4) if valid_numbers else None
-    daily_average = round(sum(valid_numbers) / len(valid_numbers), 4) if valid_numbers else None
+    daily_total = round(sum(valid_numbers) / 4, 4) if complete else None
+    daily_average = round(sum(valid_numbers) / len(valid_numbers), 4) if complete else None
     return {
         "forecastDate": date_only(item.get("date")),
         "runDate": date_only(item.get("runDate")),
@@ -167,7 +167,7 @@ def build_forecast_row(item: dict[str, Any]) -> dict[str, Any]:
         "dailyTotal": daily_total,
         "dailyAverage": daily_average,
         "hours": hours,
-        "rawValues": valid_numbers,
+        "rawValues": numbers,
     }
 
 
@@ -337,18 +337,14 @@ def fetch_load_info_summary(context, *, date_text: str, province_area_id: str) -
         },
         timeout=60000,
     )
-    rows = payload.get("data", {}).get("dataNetLoadDTOList") or []
     by_type: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        load_type = str(row.get("loadType") or "")
-        if not load_type:
-            continue
-        forecast_periods = row.get("forecastPeriodList") or []
-        actual_periods = row.get("actualPeriodList") or []
+    for load_type, row in load_series_by_type(payload).items():
+        forecast_periods = latest_periods(row.get("forecastPeriodList") or [], date_text, date_text)
+        actual_periods = latest_periods(row.get("actualPeriodList") or [], date_text, date_text)
         by_type[load_type] = {
             "loadType": load_type,
-            "dayAhead": summarize_period(forecast_periods[0] if forecast_periods else None),
-            "actual": summarize_period(actual_periods[0] if actual_periods else None),
+            "dayAhead": summarize_period(forecast_periods.get(date_text)),
+            "actual": summarize_period(actual_periods.get(date_text)),
         }
     return {
         "date": date_text,
@@ -639,9 +635,9 @@ def write_load_sheet(wb: openpyxl.Workbook, load_payload: dict[str, Any]) -> Non
                 [
                     subject_payload["subject"],
                     metric_name,
-                    round(item["selected"], decimals),
-                    round(item["compare"], decimals),
-                    round(item["difference"], decimals),
+                    round_optional(item["selected"], decimals),
+                    round_optional(item["compare"], decimals),
+                    round_optional(item["difference"], decimals),
                     round(item["yoyPercent"], 4) if item.get("yoyPercent") is not None else None,
                     item.get("selectedTime"),
                     item.get("compareTime"),
@@ -734,9 +730,9 @@ def write_summary_sheet(wb: openpyxl.Workbook, payload: dict[str, Any]) -> None:
             decimals = metric_decimals(metric_name)
             ws.cell(row, 1, subject_payload["subject"])
             ws.cell(row, 2, metric_name)
-            ws.cell(row, 3, round(item["selected"], decimals))
-            ws.cell(row, 4, round(item["compare"], decimals))
-            ws.cell(row, 5, round(item["difference"], decimals))
+            ws.cell(row, 3, round_optional(item["selected"], decimals))
+            ws.cell(row, 4, round_optional(item["compare"], decimals))
+            ws.cell(row, 5, round_optional(item["difference"], decimals))
             ws.cell(row, 6, round(item["yoyPercent"], 4) if item.get("yoyPercent") is not None else None)
             row += 1
 

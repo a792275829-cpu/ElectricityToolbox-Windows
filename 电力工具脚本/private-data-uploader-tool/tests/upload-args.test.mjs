@@ -1,11 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseFileArguments } from '../scripts/batch-plan.mjs';
 
 const UPLOAD = new URL('../scripts/upload-private-data.mjs', import.meta.url);
+
+test('空的 GPUI 数据目录可以预览上传，坏配置或显式缺失配置继续报错', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gpui-upload-'));
+  try {
+    const codeRoot = fileURLToPath(new URL('../../..', import.meta.url));
+    const configDir = path.join(dir, '电力工具脚本', 'private-data-uploader-tool');
+    const configPath = path.join(configDir, 'upload.config.json');
+    const plan = (...args) => spawnSync(
+      process.execPath, [fileURLToPath(UPLOAD), '--plan', '--source', dir, ...args],
+      { encoding: 'utf8', env: { ...process.env, TOOLBOX_CODE_ROOT: codeRoot, TOOLBOX_DATA_ROOT: dir } },
+    );
+    const preview = plan();
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.match(preview.stdout, /当前为预览模式/);
+    await assert.rejects(fs.stat(configPath), { code: 'ENOENT' });
+    const explicit = plan('--config', configPath);
+    assert.equal(explicit.status, 1);
+    assert.match(explicit.stderr, /ENOENT/);
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.writeFile(configPath, '{');
+    const broken = plan();
+    assert.equal(broken.status, 1);
+    assert.match(broken.stderr, /SyntaxError/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('--files a,b,c 逗号拆分', () => {
   assert.deepEqual(parseFileArguments(['a.xlsx,b.xlsx,c.xlsx']), ['a.xlsx', 'b.xlsx', 'c.xlsx']);
