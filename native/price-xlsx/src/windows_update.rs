@@ -476,6 +476,7 @@ mod implementation {
             "payload/runtime/python/python.exe",
             "payload/runtime/node/node.exe",
             "payload/app/电力工具箱/bin/toolbox-service.exe",
+            // Previously shipped full-package helpers still require this path.
             "payload/app/desktop/python/native_bridge.py",
             "payload/app/desktop/python/service_bridge.py",
         ];

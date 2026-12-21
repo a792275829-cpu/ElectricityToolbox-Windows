@@ -63,7 +63,7 @@ Pop-Location
     --old 'C:/acceptance/old-setup.exe' --new 'C:/acceptance/new-setup.exe' `
     --gpui --patch 'C:/acceptance/old-to-new.patch.tar.xz'
   ```
-  CI 通过 `TOOLBOX_MAKENSIS` 指定 NSIS 3.11。首个 GPUI 版本从 `v0.1.50` 完整覆盖升级并重设补丁基线，本地构建用 `-FullOnly`，验收用 `--gpui --full-only`。验收在隔离目录检查全新安装、覆盖升级、残留清理、数据保留和卸载。
+  CI 通过 `TOOLBOX_MAKENSIS` 指定 NSIS 3.11。首个 GPUI 版本从 `v0.1.50` 完整覆盖升级并重设补丁基线，本地构建用 `-FullOnly`，验收用 `--gpui --full-only`。验收在隔离目录检查全新安装、覆盖升级、残留清理、数据保留和卸载，并运行已发布的旧版更新助手，验证安装完整包后自动启动新版并保留工作区数据。
   重设补丁基线时用 `-FullOnly`（验收改用 `--full-only`）。本地单独验补丁可用 `build_updates.py <验收目录> --base-root <旧验收目录> --no-fetch-history --output dist/windows`，禁止指向用户日常安装目录。
 - **签名**：支持 `-SignCommandJson` / `TOOLBOX_SIGN_COMMAND_JSON`（含 `%1` 占位符）或 `-CertificateThumbprint` / `TOOLBOX_SIGN_CERT_THUMBPRINT`；未配置时来源记录标注 `unsigned`。
 - **归档与回收**：`payload/app`、`payload/runtime/python`、`desktop/node_modules` 重建前改名归档至 `dist/build-archive/<时间戳>/`，构建保留会话安全守卫（`-KeepGuard` 仅兼容旧参数）。预览用 `prepare_payload.py --dry-run` 或 `build.ps1 -DryRun -PythonRoot ...`；回收统一走 `prune_build_archive.py`（默认预览，显式 `--apply` 执行，拒绝归档目录外路径与链接/重解析点；成功构建可加 `-PruneArchive` 保留最近一份，失败现场保留至诊断结束）：

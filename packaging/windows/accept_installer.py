@@ -1,7 +1,9 @@
 """验收 Windows 安装包。请在专用 Windows 测试用户或虚拟机中执行。"""
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -64,6 +66,102 @@ def uninstall_gpui(installation: Path) -> None:
     require(not any((installation / name).exists() for name in
                     ("uninstall.exe", "electricity-toolbox.exe", "payload")), "卸载后仍有受管程序文件")
     require(marker.read_text(encoding="utf-8") == "keep", "卸载影响了非受管文件")
+
+
+def accept_update_helper(old: Path, new: Path, expected: dict, target: str) -> None:
+    """Use the released full-package helper and let it start the new GPUI window."""
+    with tempfile.TemporaryDirectory(prefix="tbu-") as directory, installed(old) as root:
+        work = Path(directory)
+        appdata = work / "appdata"
+        appdata.mkdir()
+        home = appdata / "com.electricity.toolbox"
+        prepare_workspace(root, home)
+        marker = home / "data/acceptance-marker.txt"
+        marker.write_text("user-data-preserved", encoding="utf-8")
+        cache = work / "cache"
+        cache.mkdir()
+        installer = cache / new.name
+        shutil.copy2(new, installer)
+        with installer.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        service = home / "app/电力工具箱/bin/toolbox-service.exe"
+        helper = cache / "toolbox-update.exe"
+        shutil.copy2(service, helper)
+        host = root / "electricity-toolbox.exe"
+        baseline = install_version(root)
+        legacy = version_parts(baseline) <= version_parts("0.1.50")
+        images = [host, service]
+        if legacy:
+            images.insert(1, root / "payload/runtime/python/python.exe")
+        env = {**os.environ, "APPDATA": str(appdata)}
+        children = []
+        updater = None
+        try:
+            # Only the old process-exit handoff is simulated. The helper checks
+            # these real images, installs the actual NSIS package and starts GPUI.
+            for image in images:
+                children.append(subprocess.Popen([image], creationflags=0x00000004))  # CREATE_SUSPENDED
+            processes = [dict(pid=child.pid, path=str(image)) for child, image in zip(children, images)]
+            if not legacy:
+                for process, role in zip(processes, ("host", "service")):
+                    process["role"] = role
+            token = "release-acceptance"
+            plan = cache / "plan.json"
+            plan.write_text(json.dumps(dict(
+                schema=1 if legacy else 3, installer=str(installer), size=installer.stat().st_size,
+                sha256=digest, version=target, target_dir=str(root), app_home=str(home),
+                processes=processes, token=token,
+            )), encoding="utf-8")
+            log = cache / "helper.log"
+            status = cache / "status.json"
+            with log.open("wb") as stderr:
+                updater = subprocess.Popen(
+                    [helper, "--windows-update-helper", plan], cwd=cache, env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            deadline = time.monotonic() + 30
+            while not status.is_file() and updater.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            require(status.is_file() and json.loads(status.read_text(encoding="utf-8"))["state"] == "ready",
+                    f"旧版更新助手未就绪：{log.read_text(encoding='utf-8', errors='replace')}")
+            (cache / "decision.json").write_text(json.dumps(dict(token=token, action="commit")), encoding="utf-8")
+            for child in children:
+                child.terminate()
+                child.wait(timeout=10)
+            code = updater.wait(timeout=900)
+            result = json.loads(status.read_text(encoding="utf-8"))
+            require(code == 0 and result.get("state") == "succeeded" and result.get("mode") == "full",
+                    f"旧版更新助手未完成 {baseline} -> {target}：{result.get('error') or result['state']}")
+            require(install_version(root) == target, "应用内更新后的版本不匹配")
+            require_inventory(inventory(root), expected, "应用内更新")
+            installed_state = json.loads((home / "state/installed.json").read_text(encoding="utf-8"))
+            manifest = json.loads((root / "payload/manifest.json").read_text(encoding="utf-8"))
+            require(installed_state["build"] == manifest["build"], "应用内更新未同步工作区")
+            require(marker.read_text(encoding="utf-8") == "user-data-preserved", "应用内更新改变了工作区数据")
+            print(f"WINDOWS_UPDATE_HELPER_ACCEPTANCE=OK {baseline} -> {target}")
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=10)
+            if updater is not None and updater.poll() is None:
+                updater.terminate()
+                updater.wait(timeout=10)
+            # In a rollback the helper may relaunch the old host too. Restrict
+            # cleanup to processes from these two disposable directories.
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "$roots = $env:TOOLBOX_ACCEPT_INSTALL, $env:TOOLBOX_ACCEPT_HOME; "
+                 "Get-CimInstance Win32_Process | Where-Object { "
+                 "$image = $_.ExecutablePath; $image -and "
+                 "($roots | Where-Object { $image.StartsWith($_, "
+                 "[StringComparison]::OrdinalIgnoreCase) }) } | "
+                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+                env={**env, "TOOLBOX_ACCEPT_INSTALL": str(root) + os.sep,
+                     "TOOLBOX_ACCEPT_HOME": str(home) + os.sep},
+                check=True, timeout=30,
+            )
 
 
 def accept(old: Path, new: Path, patch: Path | None, repair_old: Path | None = None,
@@ -133,6 +231,8 @@ def accept(old: Path, new: Path, patch: Path | None, repair_old: Path | None = N
                     if gpui:
                         smoke_installation(repair, gpui=True)
                     print(f"WINDOWS_REPAIR_ACCEPTANCE=OK {paused} -> {target}")
+                if gpui:
+                    accept_update_helper(repair_old, new, expected, target)
 
             if gpui:
                 uninstall_gpui(upgrade)
@@ -141,6 +241,7 @@ def accept(old: Path, new: Path, patch: Path | None, repair_old: Path | None = N
         smoke_installation(fresh, gpui=gpui)
         if gpui:
             uninstall_gpui(fresh)
+            accept_update_helper(old, new, expected, target)
     print(f"WINDOWS_INSTALLER_ACCEPTANCE=OK {baseline} -> {target} "
           f"managed_entries={len(expected)} stale=0 patch={'verified' if patch else 'full-only'}")
 
