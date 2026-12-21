@@ -104,7 +104,7 @@ $gpuiRustVersion = Read-Native "$root/.venv/Scripts/python.exe" @('-c', "import 
 $gpuiRust = Read-Native 'rustc.exe' @("+$gpuiRustVersion", '--version', '--verbose')
 Assert-PinnedVersion 'GPUI Rust' (($gpuiRust -clike 'release: *') -replace '^release: ', '') $gpuiRustVersion
 Assert-PinnedVersion 'GPUI Rust host' (($gpuiRust -clike 'host: *') -replace '^host: ', '') 'x86_64-pc-windows-msvc'
-$version = (Get-Content -LiteralPath "$root/desktop/package.json" -Raw | ConvertFrom-Json).version
+$version = Read-Native "$root/.venv/Scripts/python.exe" @('-c', "import tomllib; print(tomllib.load(open('desktop/gpui/Cargo.toml','rb'))['package']['version'])")
 $downloadName = "ElectricityToolbox_${version}_windows_x64_setup.exe"
 $destination = Join-Path $output $downloadName
 if (Test-Path -LiteralPath $destination) { throw "Versioned installer already exists: $destination" }
@@ -122,7 +122,7 @@ Copy-Item -LiteralPath "$target/release/toolbox-gpui.exe" -Destination $mainExe
 Run-Native "$root/.venv/Scripts/python.exe" @('tools/smoke_windows_payload.py', $payload, '--gpui-exe', $mainExe)
 Sign-GpuiFile $mainExe
 $stagedInstaller = Join-Path $gpuiStage $downloadName
-$icon = Join-Path $root 'desktop/src-tauri/icons/icon.ico'
+$icon = Join-Path $root 'desktop/assets/icon.ico'
 Run-Native $Makensis @('/INPUTCHARSET', 'UTF8', '/WX', "/DVERSION=$version", "/DINSTALLER_OUTPUT=$stagedInstaller",
                       "/DINSTALLER_ICON=$icon", "/DPAYLOAD_DIR=$payload", "/DGPUI_EXE=$mainExe", 'packaging/windows/installer.nsi')
 Sign-GpuiFile $stagedInstaller

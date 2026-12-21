@@ -89,7 +89,7 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
             archive_root: Path | None = None, dry_run: bool = False,
             development_build: bool = False, *, payload_dir: Path | None = None):
     archive_root = (archive_root or ROOT / 'dist/build-archive').resolve()
-    payload = (payload_dir or ROOT / 'desktop/src-tauri/payload').resolve()
+    payload = (payload_dir or ROOT / 'dist/windows-payload').resolve()
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     if dry_run:
         for path, target, state in archive_plan(payload, archive_root, stamp):
@@ -182,7 +182,7 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
              for path in sorted(source.rglob('*')) if path.is_file()}
     hashes = {path.relative_to(defaults).as_posix(): build_support.sha256(path)
               for path in sorted(defaults.rglob('*')) if path.is_file()}
-    version = json.loads((ROOT / 'desktop/package.json').read_text())['version']
+    version = tomllib.loads((ROOT / 'desktop/gpui/Cargo.toml').read_text(encoding='utf-8'))['package']['version']
     manifest = dict(layout=2, version=version, target=target, files=files, source=provenance,
                     source_files=source_files,
                     update_window_ready=True,

@@ -1,6 +1,5 @@
 """Version changes must carry release notes and retain previous history."""
 import importlib.util
-import json
 import os
 from pathlib import Path
 import tempfile
@@ -27,15 +26,8 @@ class VersionTests(unittest.TestCase):
         tags = patch.object(version.subprocess, "check_output", return_value="")
         self.tags = tags.start()
         self.addCleanup(tags.stop)
-        for name in version.JSON_FILES:
-            path = self.root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            data = {"version": "0.1.3"}
-            if "lock" in name:
-                data["packages"] = {"": {"version": "0.1.3"}}
-            path.write_text(json.dumps(data), encoding="utf-8")
         for directory, name in zip(version.CARGO_DIRS,
-                                   ("electricity-toolbox", "toolbox-price-xlsx", "electricity-toolbox-gpui"),
+                                   ("electricity-toolbox-gpui", "toolbox-price-xlsx"),
                                    strict=True):
             cargo = self.root / directory
             cargo.mkdir(parents=True, exist_ok=True)
@@ -56,7 +48,8 @@ class VersionTests(unittest.TestCase):
         self.assertIn("2026-10-19", notes)
         self.assertIn("验证安装包摘要", notes)
         self.assertNotIn("保留原版本说明", notes)
-        self.assertIn('version = "0.1.4"', (self.root / "desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.1.4"', (self.root / "desktop/gpui/Cargo.lock").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.1.4"', (self.root / "native/price-xlsx/Cargo.lock").read_text(encoding="utf-8"))
 
     def test_set_preserves_changelog_line_endings(self):
         changelog = self.root / "CHANGELOG.md"
@@ -65,25 +58,17 @@ class VersionTests(unittest.TestCase):
                 changelog.write_bytes(self.history.encode("utf-8").replace(b"\n", newline))
                 path, content = version.update_changelog("0.1.4", ["具体变更"], "2026-10-19")
                 # Reset the version files so each case exercises the full write path.
-                for name in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json", "desktop/package-lock.json"):
-                    file = self.root / name
-                    data = json.loads(file.read_text(encoding="utf-8"))
-                    data["version"] = "0.1.3"
-                    if "packages" in data:
-                        data["packages"][""]["version"] = "0.1.3"
-                    file.write_text(json.dumps(data), encoding="utf-8")
-                package = self.root / "desktop/package.json"
-                package.write_bytes(b'{\r\n  "version": "0.1.3"\r\n}\r\n')
                 for directory in version.CARGO_DIRS:
                     for name in ("Cargo.toml", "Cargo.lock"):
                         file = self.root / directory / name
                         metadata = file.read_text(encoding="utf-8").replace('version = "0.1.4"', 'version = "0.1.3"')
                         file.write_bytes(metadata.replace("\n", "\r\n").encode("utf-8"))
                 cargo = self.root / "desktop/gpui/Cargo.toml"
+                native = self.root / "native/price-xlsx/Cargo.toml"
                 version.set_version("0.1.4", ["具体变更"], "2026-10-19")
                 self.assertEqual(path.read_bytes(), content.encode("utf-8").replace(b"\n", newline))
                 if os.linesep == "\r\n":
-                    for file in (package, cargo):
+                    for file in (cargo, native):
                         data = file.read_bytes()
                         self.assertIn(b"\r\n", data)
                         self.assertNotIn(b"\n", data.replace(b"\r\n", b""))

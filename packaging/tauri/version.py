@@ -2,7 +2,6 @@
 
 import argparse
 import datetime
-import json
 import re
 import subprocess
 import tempfile
@@ -11,8 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-JSON_FILES = ("desktop/package.json", "desktop/src-tauri/tauri.conf.json", "desktop/package-lock.json")
-CARGO_DIRS = ("desktop/src-tauri", "native/price-xlsx", "desktop/gpui")
+CARGO_DIRS = ("desktop/gpui", "native/price-xlsx")
 UNRELEASED = "## [Unreleased]"
 BULLET = re.compile(r"^- (\S.*)$", re.M)
 
@@ -67,10 +65,6 @@ def update_changelog(version, notes, date=None, *, from_unreleased=False):
 
 
 def metadata():
-    for name in JSON_FILES:
-        path = ROOT / name
-        data = json.loads(path.read_text(encoding="utf-8"))
-        yield path, data, None
     for directory in CARGO_DIRS:
         manifest = ROOT / directory / "Cargo.toml"
         source = manifest.read_text(encoding="utf-8")
@@ -87,10 +81,8 @@ def metadata():
 
 def check(tag=None):
     versions = {}
-    for path, data, package in metadata():
-        versions[str(path.relative_to(ROOT))] = (data if package is None else package)["version"]
-        if path.name == "package-lock.json":
-            versions["package-lock.json 根包"] = data["packages"][""]["version"]
+    for path, _data, package in metadata():
+        versions[str(path.relative_to(ROOT))] = package["version"]
     version = next(iter(versions.values()))
     mismatched = [name for name, value in versions.items() if value != version]
     if mismatched:
@@ -121,7 +113,7 @@ def cargo_version(path, source, package, version):
 def set_version(version, notes=(), date=None, *, from_unreleased=False):
     if not re.fullmatch(VERSION, version):
         raise ValueError("版本号须为 X.Y.Z")
-    current = json.loads((ROOT / JSON_FILES[0]).read_text(encoding="utf-8"))["version"]
+    current = tomllib.loads((ROOT / CARGO_DIRS[0] / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     tags = subprocess.check_output(["git", "tag", "-l"], cwd=ROOT, encoding="utf-8").splitlines()
     if any(tag.casefold().startswith(f"v{version}/") for tag in tags):
         raise ValueError(f"v{version} 与已有标签路径冲突")
@@ -132,13 +124,7 @@ def set_version(version, notes=(), date=None, *, from_unreleased=False):
 
     changes = [update_changelog(version, notes, date, from_unreleased=from_unreleased)]
     for path, data, package in metadata():
-        if package is None:
-            data["version"] = version
-            if path.name == "package-lock.json":
-                data["packages"][""]["version"] = version
-            updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        else:
-            updated = cargo_version(path, data, package, version)
+        updated = cargo_version(path, data, package, version)
         changes.append((path, updated))
     write_metadata(changes)
 

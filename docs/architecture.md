@@ -1,6 +1,6 @@
 # 架构、运行目录与后端参考
 
-目标平台：**Windows 10 / 11 x64**。桌面界面为 Rust/GPUI（`desktop/gpui/`），业务逻辑为 Python（第 16 个工具「私有数据批量上传」为 Node），Excel 与高频计算走 Rust 原生后端。
+目标平台：**Windows 10 / 11 x64**。桌面界面为 Rust/GPUI（`desktop/gpui/`，旧 Tauri/React/Vite 壳子已下线，应用版本事实源为 `desktop/gpui/Cargo.toml` 与 `native/price-xlsx/Cargo.toml`），业务逻辑为 Python（第 16 个工具「私有数据批量上传」为 Node），Excel 与高频计算走 Rust 原生后端。
 
 ## 1. 三层架构与任务协议
 
