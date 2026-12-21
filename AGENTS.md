@@ -1,6 +1,6 @@
 # electricity-toolbox 工作约定
 
-平台范围：仅维护 **Windows 10 / 11 x64**（混合运行时：Rust/Tauri 宿主 + Rust 任务服务/Excel 后端 + 原版 Tk/Python + 少量 Node）。不新增非 Windows 分支；保留原版 Tk 页面，不另写近似 UI。
+平台范围：仅维护 **Windows 10 / 11 x64**（混合运行时：Rust/GPUI 原生桌面界面 + Rust 任务服务/Excel 后端 + Python 业务脚本 + 少量 Node）。不新增非 Windows 分支；原有 Tk 页面及桥接代码已移除。
 
 ## 按需查阅路由（单一事实源）
 

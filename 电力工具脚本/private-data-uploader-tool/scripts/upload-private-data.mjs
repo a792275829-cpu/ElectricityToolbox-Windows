@@ -58,7 +58,7 @@ function parseArgs(argv) {
   const args = {
     mode: 'plan',
     source: undefined,
-    configPath: defaultConfigPath,
+    configPath: undefined,
     headless: undefined,
     batchState: false,
     unit: undefined,
@@ -89,7 +89,10 @@ function parseArgs(argv) {
     else if (arg === '--headless') args.headless = true;
     else if (arg === '--source') args.source = argv[++i];
     else if (arg === '--review-manifest') args.reviewManifest = argv[++i];
-    else if (arg === '--config') args.configPath = argv[++i];
+    else if (arg === '--config') {
+      args.configPath = argv[++i];
+      if (!args.configPath || args.configPath.startsWith('--')) throw new Error('--config 需要配置文件路径。');
+    }
     else if (arg === '--unit') args.unit = argv[++i];
     else if (arg === '--files') {
       // 兼容 --files a,b,c 逗号拆分与 GUI 逐个文件重复传参；
@@ -115,7 +118,13 @@ async function readJson(filePath, fallback = undefined) {
 }
 
 async function loadConfig(args) {
-  const config = await readJson(args.configPath);
+  let config;
+  try {
+    config = await readJson(args.configPath ?? defaultConfigPath);
+  } catch (error) {
+    if (args.configPath !== undefined || error.code !== 'ENOENT') throw error;
+    config = await readJson(path.join(rootDir, 'upload.config.defaults.json'));
+  }
   const loginConfigPath = dataPath(path.resolve(config.loginConfigPath ?? path.join(dataDir, 'config.json')));
   const loginConfig = await readJson(loginConfigPath, {});
   const sharedAccount = await loadSharedAccount(path.resolve(rootDir, '../..'));

@@ -16,6 +16,7 @@ ROOT=Path(__file__).resolve().parents[3]
 sys.path[:0]=[str(ROOT),str(ROOT/'desktop/python'),str(ROOT/'电力工具箱')]
 from github_update import Cancelled, UpdateError
 from windows_update import WindowsUpdater, WINDOWS_REPOSITORY, parse_windows_release, unblock_file
+import gpui_update
 
 PAYLOAD=b'MZverified-windows-installer'
 def metadata(version='0.1.22'):
@@ -31,6 +32,43 @@ class Response(io.BytesIO):
     def geturl(self):return self.url
 
 class WindowsChannelTests(unittest.TestCase):
+    def test_gpui_worker_waits_for_reservation_and_commit(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        release = SimpleNamespace(version='v0.1.22')
+        updater = Mock(update_mode='full', fallback_reason=None)
+        updater.check.return_value = release
+        updater.download.return_value = Path('verified.exe')
+        updater.install_decision_path.return_value = Path('decision.json')
+        ping = {'engine': 'rust', 'protocol': 3, 'pid': 22}
+        controls = [{'kind': 'reserved', 'ping': ping}, {'kind': 'commit'}]
+        with patch.dict(os.environ, {'TOOLBOX_INSTALLED': '1'}), patch.object(gpui_update, 'Thread'), \
+                patch.object(gpui_update, 'receive', side_effect=controls) as receive, \
+                patch.object(gpui_update, 'emit') as emit:
+            gpui_update.install(updater, release.version)
+        self.assertEqual([call.args[2] for call in receive.call_args_list], ['reserved', 'commit'])
+        self.assertEqual([call.args[0] for call in emit.call_args_list], ['progress', 'reserve', 'ready', 'committed'])
+        updater.prepare_install.assert_called_once_with(release, Path('verified.exe'), gpui_ping=ping)
+        updater.commit_install.assert_called_once_with()
+        updater.abort_update.assert_not_called()
+
+    def test_gpui_worker_aborts_ready_helper_on_cancellation(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        release = SimpleNamespace(version='v0.1.22')
+        updater = Mock(update_mode='full', fallback_reason=None)
+        updater.check.return_value = release
+        updater.install_decision_path.return_value = Path('decision.json')
+        with patch.dict(os.environ, {'TOOLBOX_INSTALLED': '1'}), patch.object(gpui_update, 'Thread'), \
+                patch.object(gpui_update, 'receive', side_effect=[{'ping': {}}, Cancelled()]), \
+                patch.object(gpui_update, 'emit'), self.assertRaises(Cancelled):
+            gpui_update.install(updater, release.version)
+        updater.prepare_install.assert_called_once()
+        updater.abort_update.assert_called_once_with()
+        updater.commit_install.assert_not_called()
+
     def test_short_http_download_resumes_and_ignored_range_restarts_safely(self):
         import http.server
         import urllib.request
@@ -331,25 +369,6 @@ class SharedVersionTests(unittest.TestCase):
                 self.assertEqual(toolbox_version.application_version(),'0.1.22')
                 state.write_text('{"version":false}')
                 self.assertEqual(toolbox_version.application_version(),'未知')
-
-    def test_native_bridge_selects_windows_updater(self):
-        from unittest.mock import Mock
-        import native_bridge
-        with patch('native_bridge.sys.platform','win32'):
-            self.assertIsInstance(native_bridge.create_updater(Mock()),WindowsUpdater)
-
-    def test_installed_log_and_status_bar_use_host_version(self):
-        import tkinter as tk
-        from toolbox_log_console import LogConsole
-        from toolbox.app import application_version
-        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'TOOLBOX_APP_VERSION':'0.1.22'}):
-            root=tk.Tk();root.withdraw()
-            try:
-                console=LogConsole(root,module='验收',directory=Path(folder))
-                console.begin()
-                self.assertIn('版本：0.1.22',console.contents())
-                self.assertEqual(application_version(),'版本 v0.1.22')
-            finally:root.destroy()
 
 @unittest.skipUnless(os.name=='nt','Zone.Identifier is a Windows NTFS stream')
 class SmartScreenTests(unittest.TestCase):

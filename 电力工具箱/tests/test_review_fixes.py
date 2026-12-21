@@ -79,24 +79,10 @@ class ReviewFixTests(unittest.TestCase):
                 finally:
                     book.close()
 
-    def test_pdf_page_protects_upload_steps_from_cancellation(self):
-        from toolbox.daily_pdf_page import DailyPdfParserPage
+    def test_service_protects_pdf_upload_steps_from_cancellation(self):
         from toolbox.service import ToolboxService
-        with tempfile.TemporaryDirectory() as folder:
-            pdf, excel = Path(folder) / "source.pdf", Path(folder) / "output.xlsx"
-            pdf.touch()
-            excel.touch()
-            for mode in ("parse", "both", "upload"):
-                page = SimpleNamespace(
-                    tool_id="daily-pdf-parser",
-                    paths=SimpleNamespace(daily_pdf_parser_dir=ROOT),
-                    confirm_submission=mock.Mock(return_value=True),
-                    _output_stamp=DailyPdfParserPage._output_stamp,
-                    clear_log=mock.Mock(), run_process=mock.Mock())
-                with mock.patch("toolbox.daily_pdf_page.commands.daily_pdf", return_value=[]):
-                    DailyPdfParserPage._submit_pdf(page, pdf, excel, mode)
-                self.assertEqual(mode == "parse", page.run_process.call_args.kwargs["cancellable"])
-                self.assertEqual(mode == "parse", ToolboxService.cancellable("daily-pdf-parser", "run", {"mode": mode}))
+        for mode in ("parse", "both", "upload"):
+            self.assertEqual(mode == "parse", ToolboxService.cancellable("daily-pdf-parser", "run", {"mode": mode}))
 
     def test_cold_dynamic_login_keeps_exception_identity_and_cli_metadata(self):
         script = r"""

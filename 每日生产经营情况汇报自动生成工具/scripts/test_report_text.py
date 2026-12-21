@@ -353,6 +353,7 @@ class ReportTextTests(unittest.TestCase):
 
         text = build_actual_market_text(payload)
 
+        self.assertIn("实时统调负荷需求待核对", text)
         self.assertIn("全天最大值待补充万千瓦", text)
         self.assertIn("最小值待补充万千瓦", text)
         self.assertIn("全天实时均价待补充元/兆瓦时", text)

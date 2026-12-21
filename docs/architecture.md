@@ -1,20 +1,20 @@
 # 架构、运行目录与后端参考
 
-目标平台：**Windows 10 / 11 x64**。外壳为 Rust/Tauri，界面保留原版 Tkinter 页面，业务逻辑为 Python（第 16 个工具「私有数据批量上传」为 Node），Excel 与高频计算走 Rust 原生后端。
+目标平台：**Windows 10 / 11 x64**。桌面界面为 Rust/GPUI（`desktop/gpui/`），业务逻辑为 Python（第 16 个工具「私有数据批量上传」为 Node），Excel 与高频计算走 Rust 原生后端。
 
 ## 1. 三层架构与任务协议
 
 ```text
-原 Tk 界面（desktop/python/native_bridge.py、电力工具箱/toolbox/ui_tasks.py）
-        ↕ 界面生命周期与业务 RPC
-Rust/Tauri 宿主（desktop/src-tauri/src/main.rs）
+GPUI 桌面界面（desktop/gpui/，toolbox-gpui.exe）
         ↕ JSON-lines，协议版本 3
 Rust 任务服务（toolbox-service.exe）
         ↕ 受管理工作进程（Job Object）
+desktop/python/service_bridge.py → 电力工具箱/toolbox/service.py + desktop_ui.py
+        ↕
 原业务脚本 / Python 模块 / 必需的 Node 工具与独立浏览器
 ```
 
-- **界面层**：复用原 Tk 控件、表单校验、弹窗与日志组件；`RemoteTaskRegistry` 在主线程采集参数并发送给服务，不在界面线程执行业务闭包。React 前端（`desktop/src/`）仅在启动故障时显示诊断页，正常启动不创建隐藏 WebView2 窗口。
+- **界面层**：GPUI 原生窗口（`gpui-kit`）承载全部 16 个工具页面、表单、日志与更新交互；通过 RPC 读写配置和启动任务，不在界面线程执行业务闭包。
 - **应用管理层**：负责单实例、托盘、窗口唤起、进程生命周期与 RPC 转发。
 - **业务服务层**：白名单工具/操作、参数校验、请求去重、并发控制、取消、日志与事件队列（各保留最多 2,000 项，单条日志限长并走脱敏规则）。
 - **幂等与退出保护**：`start` 要求唯一请求标识，重复请求返回已有任务，不同参数复用标识报错；业务失败不自动重跑。Windows 子任务挂起创建后加入专用 Job Object，取消仅终止该任务进程树；不可安全中断的写入拒绝取消，界面退出时服务等待不可中断任务完成。
@@ -27,7 +27,7 @@ Rust 任务服务（toolbox-service.exe）
   - `app/`：受发行清单管理的业务源码（更新可替换；检测到本地修改时先完整备份到 `backups/source-updates/` 再恢复发行源码）
   - `data/`：用户拥有的配置、独立登录态、浏览器 profile、数据总表与输出（更新保留）
   - `samples/`、`state/`、`backups/`、`logs/`、`cache/`
-- **源码调试隔离**：`start_source_test.ps1` 直接运行仓库源码，数据位于 `.toolbox/source-test/data/`，日志位于 `logs/source-test/`，不覆盖安装版数据。
+- **源码调试隔离**：`start_source_test.ps1` 与 `start_gpui_test.ps1` 均构建并启动 GPUI，测试数据位于 `.toolbox/gpui-test/data/`，独立于安装版数据目录。
 - **路径解析**：源码和模板从 `app/` 读取，内部写入统一走 `toolbox_storage.data_path()`（Node 侧走 `storage-paths.mjs`），仅在设置 `TOOLBOX_CODE_ROOT` / `TOOLBOX_DATA_ROOT` 时生效；外部工作簿路径保持原值。
 - **迁移工具**：
   - 手动迁移工作区：`.venv\Scripts\python.exe packaging\tauri\workspace_layout.py <用户目录>`（导入旧开发数据加 `--import-from <旧目录>`，执行前须关闭工具箱与浏览器任务）。
@@ -71,7 +71,8 @@ Rust 任务服务（toolbox-service.exe）
 
 ## 4. 使用边界与自动更新机制
 
-- **自动更新**：安装版通过 `WindowsUpdater` 检查本仓库 Windows 正式版；优先选择总大小最小的文件增量补丁（`windows-update-manifest.json` + `.patch.tar.xz`），通过同级临时目录 + NTFS 硬链接还原并全量校验，再由 Rust 助手等待宿主/界面/后台三进程退出后原子切换。补丁缺失、校验失败或旧目录被修改时回退完整 NSIS 安装包；切换失败自动恢复旧程序；配置与数据保留。运行任务期间禁止更新。
+- **自动更新**：安装版通过 `WindowsUpdater` 检查本仓库 Windows 正式版。优先选择总大小最小的文件增量补丁（`windows-update-manifest.json` + `.patch.tar.xz`），通过同级临时目录和 NTFS 硬链接还原并全量校验。补丁缺失、校验失败或旧目录被修改时回退完整 NSIS 安装包。切换失败自动恢复旧程序，配置与数据保留。运行任务期间禁止更新。
+- **更新交接协议**：Tauri/Tk 使用 schema 1 和 2，助手等待宿主、界面和后台三个进程退出。GPUI 完整包使用 schema 3，增量包使用 schema 4，助手逐个核对 `host` 和 `service` 的进程标识及映像路径。GPUI 启动的 Python 下载进程在宿主退出前回收，任务服务在最终交接前原子锁定任务入口。
 - **更新事务**：更新助手在程序目录外的 `state/windows-update-recovery/` 持久化恢复状态及安装、卸载注册表快照，登记当前用户登录时的恢复入口后才移动旧版。完整安装进程归属更新助手的 Job Object。新版必须完成后台协议检查、显示主窗口并持续运行 5 秒，之后才能提交并删除旧版备份。事务中断后重新登录 Windows 会回滚未提交的程序目录与注册表，或补做已提交的清理。恢复不移动用户 `data/`，重做恢复允许重复执行。该机制由使用新版更新助手的应用内更新提供。
 - **跨代升级边界**：0.1.27 及更早版本需完整升级一次后才能走增量补丁；0.1.24 及更早旧仓库版本需手动安装一次新仓库完整安装包。
 - **运行依赖边界**：正式安装包自带 Python、Tcl/Tk、Node、Chromium 与业务依赖，按当前用户安装（暂未配置代码签名；缺失 WebView2 时安装程序在线下载）。图片标签识别依赖 Windows 简体中文系统 OCR；WPS 自动化优先使用本机 Chrome/Edge 并使用独立 profile 与端口。

@@ -24,9 +24,13 @@ jobs:
           full: 'true'
       - name: Smoke-test the Windows payload in an isolated workspace
         run: |
-          $payload = Join-Path $env:RUNNER_TEMP 'toolbox-smoke-payload'
+          $stage = Join-Path $env:RUNNER_TEMP 'toolbox-smoke'
+          $payload = Join-Path $stage 'payload'
           python packaging/windows/prepare_payload.py --python-root $env:PAYLOAD_PYTHON_ROOT --payload-dir $payload --development-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python packaging/windows/verify_payload.py --payload-dir $payload --development-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/smoke_windows_payload.py $payload
+          $hostExe = Join-Path $stage 'electricity-toolbox.exe'
+          $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'desktop/gpui/target' }
+          Copy-Item -LiteralPath (Join-Path $target 'debug/toolbox-gpui.exe') -Destination $hostExe
+          python tools/smoke_windows_payload.py $payload --gpui-exe $hostExe

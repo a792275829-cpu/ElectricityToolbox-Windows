@@ -167,11 +167,6 @@ class ReviewClassificationTests(unittest.TestCase):
         self.assertTrue(all(path.read_bytes() == content for path, content in originals.items()))
         self.assertEqual(list(self.source.glob("*/*.xlsx")), [])
 
-    def test_template_is_excluded_from_default_date_fallback(self) -> None:
-        from toolbox.page_support import default_review_folder_for_date
-        from datetime import date
-        self.assertEqual(default_review_folder_for_date(date(2026, 10, 10), self.source.parent), self.source)
-
     def test_unit_prefixes_are_removed_and_duplicate_names_get_trailing_counters(self) -> None:
         first = self.workbook("1,2号机实时交易结果查询(2026-10-06).xlsx", "海门#1机组", "海门#2机组")
         second = self.workbook("3,4号机实时交易结果查询(2026-10-06).xlsx", "海门#3机组", "海门#4机组")

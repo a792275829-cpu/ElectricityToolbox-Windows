@@ -1,6 +1,7 @@
 ﻿param([Parameter(Mandatory=$true)][string]$PythonRoot, [string]$ForecastWorkbook, [switch]$FullOnly,
       [switch]$PruneArchive, [switch]$DryRun, [switch]$KeepGuard, [string]$ArchiveRoot,
       [switch]$DevelopmentBuild, [string]$BaselineInstaller,
+      [switch]$Gpui, [string]$Makensis = $env:TOOLBOX_MAKENSIS,
       [string]$SignCommandJson = $env:TOOLBOX_SIGN_COMMAND_JSON,
       [string]$CertificateThumbprint = $env:TOOLBOX_SIGN_CERT_THUMBPRINT)
 $ErrorActionPreference = 'Stop'
@@ -11,17 +12,13 @@ $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PATH = "$env:USERPROFILE/.cargo/bin;$root/.venv/Scripts;$env:PATH"
 $archiveRoot = if ($ArchiveRoot) { [IO.Path]::GetFullPath($ArchiveRoot) } else { Join-Path $root 'dist/build-archive' }
-# Generated trees are replaced by renaming them aside, so the build stays correct
-# even when the guard cannot be dropped; see docs/maintenance.md.
-function Archive-Generated([string]$LiteralPath, [string]$Name) {
-    if (-not (Test-Path -LiteralPath $LiteralPath)) { return }
-    $target = Join-Path $archiveRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
-    New-Item -ItemType Directory -Force -Path $target | Out-Null
-    $destination = Join-Path $target $Name
-    while (Test-Path -LiteralPath $destination) { $destination = "$destination-old" }
-    Move-Item -LiteralPath $LiteralPath -Destination $destination
-    Write-Host "Archived $Name -> $destination"
-}
+# Preserve the previous explicit GPUI development output path.
+$output = if ($DevelopmentBuild -and $Gpui) { Join-Path $root 'dist/windows-gpui-development' }
+          elseif ($DevelopmentBuild) { Join-Path $root 'dist/windows-development' }
+          else { Join-Path $root 'dist/windows' }
+$gpuiStage = Join-Path ([IO.Path]::GetTempPath()) ("tbg-" + [IO.Path]::GetRandomFileName())
+$payload = Join-Path $gpuiStage 'payload'
+if (-not $Makensis) { $Makensis = 'makensis.exe' }
 function Run-Native([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Program" }
@@ -41,11 +38,21 @@ function Assert-Authenticode([string]$File) {
         throw "Authenticode verification failed: $File"
     }
 }
+function Sign-GpuiFile([string]$File) {
+    if ($SignCommandJson) {
+        $signArgs = @($command.args | ForEach-Object { if ($_ -ceq '%1') { $File } else { $_ } })
+        Run-Native $command.cmd $signArgs
+    } elseif ($CertificateThumbprint) {
+        Run-Native 'signtool.exe' @('sign', '/sha1', $CertificateThumbprint, '/fd', 'SHA256', $File)
+    } else { return }
+    Assert-Authenticode $File
+}
 $arguments = @('packaging/windows/prepare_payload.py', '--python-root', $PythonRoot, '--archive-root', $archiveRoot)
 if ($ForecastWorkbook) { $arguments += @('--forecast-workbook', $ForecastWorkbook) }
 if ($DevelopmentBuild) { $arguments += '--development-build' }
+$arguments += @('--payload-dir', $payload)
 if ($DryRun) {
-    Run-Native "$root/.venv/Scripts/python.exe" @('packaging/windows/prepare_payload.py', '--dry-run', '--archive-root', $archiveRoot)
+    Run-Native "$root/.venv/Scripts/python.exe" ($arguments + '--dry-run')
     Write-Host 'Windows dry run complete; no file was changed.'
     exit 0
 }
@@ -70,14 +77,15 @@ if (-not (Test-Path -LiteralPath $runtimePython)) { throw "PythonRoot must conta
 $actualPython = Read-Native $runtimePython @('-c', "import sys;print('.'.join(map(str,sys.version_info[:3])))")
 Assert-PinnedVersion 'PythonRoot' $actualPython $expectedPython
 $expectedNode = (Get-Content -LiteralPath (Join-Path $root '.node-version') -Raw).Trim()
+if (Test-Path -LiteralPath "$root/runtime/node/node.exe") {
+    $env:PATH = "$root/runtime/node;$env:PATH"
+}
 Assert-PinnedVersion 'Node.js' (Read-Native 'node.exe' @('--version')) "v$expectedNode"
 $expectedRust = Read-Native "$root/.venv/Scripts/python.exe" @('-c', "import tomllib; print(tomllib.load(open('rust-toolchain.toml','rb'))['toolchain']['channel'])")
 $rustInfo = Read-Native 'rustc.exe' @('--version', '--verbose')
 Assert-PinnedVersion 'Rust' (($rustInfo -clike 'release: *') -replace '^release: ', '') $expectedRust
 Assert-PinnedVersion 'Rust host' (($rustInfo -clike 'host: *') -replace '^host: ', '') 'x86_64-pc-windows-msvc'
-
 $signing = 'unsigned'
-$signConfig = $null
 if ($SignCommandJson -and $CertificateThumbprint) { throw 'Choose one Authenticode signing method.' }
 if ($SignCommandJson) {
     try { $command = $SignCommandJson | ConvertFrom-Json }
@@ -86,58 +94,43 @@ if ($SignCommandJson) {
         $command.args -isnot [array] -or '%1' -cnotin $command.args) {
         throw 'Signing command needs cmd and an args array containing %1.'
     }
-    $signConfig = @{ signCommand = @{ cmd = $command.cmd; args = $command.args } }
 }
 if ($CertificateThumbprint) {
     if ($CertificateThumbprint -notmatch '^[a-fA-F0-9]{40}$') { throw 'Invalid signing certificate thumbprint.' }
-    $signConfig = @{ certificateThumbprint = $CertificateThumbprint; digestAlgorithm = 'sha256' }
 }
+$nsisVersion = Read-Native $Makensis @('/VERSION')
+Assert-PinnedVersion 'NSIS' $nsisVersion 'v3.11'
+$gpuiRustVersion = Read-Native "$root/.venv/Scripts/python.exe" @('-c', "import tomllib; print(tomllib.load(open('desktop/gpui/rust-toolchain.toml','rb'))['toolchain']['channel'])")
+$gpuiRust = Read-Native 'rustc.exe' @("+$gpuiRustVersion", '--version', '--verbose')
+Assert-PinnedVersion 'GPUI Rust' (($gpuiRust -clike 'release: *') -replace '^release: ', '') $gpuiRustVersion
+Assert-PinnedVersion 'GPUI Rust host' (($gpuiRust -clike 'host: *') -replace '^host: ', '') 'x86_64-pc-windows-msvc'
+$version = (Get-Content -LiteralPath "$root/desktop/package.json" -Raw | ConvertFrom-Json).version
+$downloadName = "ElectricityToolbox_${version}_windows_x64_setup.exe"
+$destination = Join-Path $output $downloadName
+if (Test-Path -LiteralPath $destination) { throw "Versioned installer already exists: $destination" }
 Write-Host "Pinned Python $expectedPython, Node.js $expectedNode, Rust $expectedRust (Windows x64)"
 Run-Native "$root/.venv/Scripts/python.exe" @('-m', 'pip', 'install', '--only-binary', ':all:', '--require-hashes', '-r', 'packaging/windows/build-requirements.txt')
 Run-Native "$root/.venv/Scripts/python.exe" $arguments
-# Verify the assembled payload against the checkout before invoking Tauri.
+# Verify the assembled payload against the checkout before building a host.
 $verifyArgs = @('packaging/windows/verify_payload.py')
 if ($DevelopmentBuild) { $verifyArgs += '--development-build' }
-Run-Native "$root/.venv/Scripts/python.exe" $verifyArgs
-Run-Native "$root/.venv/Scripts/python.exe" @("tools/smoke_windows_payload.py", "desktop/src-tauri/payload")
-$env:PATH = "$root/desktop/src-tauri/payload/runtime/node;$env:PATH"
-Archive-Generated (Join-Path $root 'desktop/node_modules') 'node_modules'
-Run-Native 'npm.cmd' @('--prefix', 'desktop', 'ci')
-Push-Location -LiteralPath (Join-Path $root 'desktop')
-$signFile = $null
-try {
-    $tauriArgs = @('run', 'build', '--', '--bundles', 'nsis')
-    if ($signConfig) {
-        $signFile = Join-Path ([IO.Path]::GetTempPath()) ("toolbox-sign-" + [guid]::NewGuid() + ".json")
-        $config = @{ bundle = @{ windows = $signConfig } } | ConvertTo-Json -Depth 8 -Compress
-        [IO.File]::WriteAllText($signFile, $config)
-        $tauriArgs += @('--config', $signFile)
-    }
-    Run-Native 'npm.cmd' $tauriArgs
-}
-finally {
-    if ($signFile -and (Test-Path -LiteralPath $signFile)) { Remove-Item -LiteralPath $signFile }
-    Pop-Location
-}
-$output = if ($DevelopmentBuild) { Join-Path $root 'dist/windows-development' } else { Join-Path $root 'dist/windows' }
+Run-Native "$root/.venv/Scripts/python.exe" ($verifyArgs + @('--payload-dir', $payload))
+$target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { "$root/desktop/gpui/target" }
+Run-Native 'cargo.exe' @("+$gpuiRustVersion", 'build', '--release', '--locked', '--manifest-path', 'desktop/gpui/Cargo.toml', '--target-dir', $target)
+$mainExe = Join-Path $gpuiStage 'electricity-toolbox.exe'
+Copy-Item -LiteralPath "$target/release/toolbox-gpui.exe" -Destination $mainExe
+Run-Native "$root/.venv/Scripts/python.exe" @('tools/smoke_windows_payload.py', $payload, '--gpui-exe', $mainExe)
+Sign-GpuiFile $mainExe
+$stagedInstaller = Join-Path $gpuiStage $downloadName
+$icon = Join-Path $root 'desktop/src-tauri/icons/icon.ico'
+Run-Native $Makensis @('/INPUTCHARSET', 'UTF8', '/WX', "/DVERSION=$version", "/DINSTALLER_OUTPUT=$stagedInstaller",
+                      "/DINSTALLER_ICON=$icon", "/DPAYLOAD_DIR=$payload", "/DGPUI_EXE=$mainExe", 'packaging/windows/installer.nsi')
+Sign-GpuiFile $stagedInstaller
+if ($SignCommandJson -or $CertificateThumbprint) { $signing = 'signed' }
 New-Item -ItemType Directory -Force $output | Out-Null
-$targetRoot = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { "$root/desktop/src-tauri/target" }
-$version = (Get-Content -LiteralPath "$root/desktop/package.json" -Raw | ConvertFrom-Json).version
-$downloadName = "ElectricityToolbox_${version}_windows_x64_setup.exe"
-$installers = @(Get-ChildItem -LiteralPath "$targetRoot/release/bundle/nsis" -Filter "*_${version}_x64-setup.exe")
-if ($installers.Count -ne 1) { throw 'NSIS build must produce exactly one installer for the current version.' }
-if ($signConfig) {
-    Assert-Authenticode $installers[0].FullName
-    Assert-Authenticode "$targetRoot/release/electricity-toolbox.exe"
-    $signing = 'signed'
-}
-$installers | ForEach-Object {
-    $destination = Join-Path $output $downloadName
-    if (Test-Path -LiteralPath $destination) { throw "Versioned installer already exists: $destination" }
-    Copy-Item -LiteralPath $_.FullName -Destination $destination
-    $digest = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText("$destination.sha256", "$digest  $downloadName`n")
-}
+Move-Item -LiteralPath $stagedInstaller -Destination $destination
+$digest = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+[IO.File]::WriteAllText("$destination.sha256", "$digest  $downloadName`n")
 Write-Host "Windows installer and SHA256: $output"
 $sourceArgs += @('--signing', $signing)
 if ($FullOnly) { $sourceArgs += '--full-only' }

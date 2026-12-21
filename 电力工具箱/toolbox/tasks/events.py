@@ -11,6 +11,7 @@ class EventBuffer:
         self._queue = deque(maxlen=capacity or None)
         self._lock = Lock()
         self.dropped_count = 0
+        self.wake = None
 
     @property
     def pending_count(self) -> int:
@@ -22,6 +23,9 @@ class EventBuffer:
             if self._queue.maxlen is not None and len(self._queue) == self._queue.maxlen:
                 self.dropped_count += 1
             self._queue.append(event)
+            wake = self.wake
+        if wake is not None:
+            wake()
 
     def drain(self, limit: int | None = None) -> list[TaskEvent]:
         events: list[TaskEvent] = []

@@ -277,8 +277,9 @@ class WindowsUpdater(GitHubUpdater):
         except (OSError, ValueError):
             return {}
 
-    def prepare_install(self, release, path):
-        if not self._reserved or self.downloaded is None or self.downloaded[:2] != (release.version, Path(path)):
+    def prepare_install(self, release, path, *, gpui_ping=None):
+        if ((not self._reserved and gpui_ping is None) or self.downloaded is None
+                or self.downloaded[:2] != (release.version, Path(path))):
             raise UpdateError('安装包未经过本次更新校验，请重新下载')
         try:
             root = Path(os.environ['TOOLBOX_INSTALL_ROOT']).resolve(strict=True)
@@ -292,7 +293,7 @@ class WindowsUpdater(GitHubUpdater):
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         if digest != self.downloaded[2]:
             raise UpdateError('下载后的安装包已变化，请重新下载')
-        ping = self.client.call('ping')
+        ping = self.client.call('ping') if gpui_ping is None else gpui_ping
         if ping.get('engine') != 'rust' or ping.get('protocol') != 3:
             raise UpdateError('界面与 Rust 更新后台不匹配，请重新安装完整版本')
         service = Path(__file__).resolve().parents[2]/'电力工具箱/bin/toolbox-service.exe'
@@ -306,10 +307,17 @@ class WindowsUpdater(GitHubUpdater):
         token = prepared.token if prepared else str(uuid.uuid4())
         self._plan = Path(path).parent/'plan.json'
         self._token = token
-        plan = dict(schema=2 if prepared else 1, installer=str(Path(path).resolve()), sha256=digest,
+        host_process = dict(pid=host, path=str(root/'electricity-toolbox.exe'))
+        service_process = dict(pid=ping['pid'], path=str(service))
+        if gpui_ping is None:
+            schema = 2 if prepared else 1
+            processes = [host_process, dict(pid=os.getpid(), path=str(Path(sys.executable).resolve())), service_process]
+        else:
+            schema = 4 if prepared else 3
+            processes = [dict(host_process, role='host'), dict(service_process, role='service')]
+        plan = dict(schema=schema, installer=str(Path(path).resolve()), sha256=digest,
             size=Path(path).stat().st_size, version=release.version.removeprefix('v'), target_dir=str(root), app_home=str(home),
-            token=token, processes=[dict(pid=host,path=str(root/'electricity-toolbox.exe')),
-                dict(pid=os.getpid(),path=str(Path(sys.executable).resolve())),dict(pid=ping['pid'],path=str(service))])
+            token=token, processes=processes)
         if prepared:
             plan['staging_dir'] = str(prepared.staging_dir)
         self._atomic_json(self._plan, plan)
@@ -330,6 +338,9 @@ class WindowsUpdater(GitHubUpdater):
                 raise UpdateError('Windows 安装助手未完成准备：'+detail)
             time.sleep(.02)
         raise UpdateError('Windows 安装助手准备超时，未替换程序')
+
+    def install_decision_path(self):
+        return self._plan.parent/'decision.json' if self._plan else None
 
     def commit_install(self):
         if self._plan is None or self._helper is None or self._helper.poll() is not None or self._status().get('state') != 'ready':

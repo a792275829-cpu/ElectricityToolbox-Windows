@@ -1,0 +1,1076 @@
+//! Electricity Toolbox Windows GPUI Desktop Client (synced 1:1 with macOS `gpui-pilot`).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod dates;
+mod forms;
+mod market;
+mod paths;
+mod platform;
+mod redaction;
+mod rpc;
+mod system;
+mod theme;
+mod updater;
+mod view;
+mod wps;
+
+use forms::ToolForms;
+use gpui_kit::{
+    component::input::{InputEvent, InputState},
+    prelude::*,
+    *,
+};
+use market::MarketEditor;
+use paths::ToolPaths;
+use platform::SingleInstanceGuard;
+use rpc::{python_service_command, Backend, Notice, DISCONNECTED_MESSAGE};
+use serde_json::{json, Value};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use system::SystemPanel;
+use theme::{sync_theme, DEFAULT_WINDOW_H, DEFAULT_WINDOW_W, MIN_WINDOW_H, MIN_WINDOW_W};
+use wps::Wps;
+
+const ONLINE: &str = "online-energy";
+const REPORT: &str = "market-report";
+const SOURCES: [(&str, &str, i64); 3] = [
+    ("day_report", "D 日收益表", 0),
+    ("previous_report", "D-1 日收益表", -1),
+    ("d2_report", "D-2 日收益表", -2),
+];
+const TOOL_IDS: [&str; 16] = [
+    "daily-pdf-parser",
+    "group-upload",
+    "guangdong-price",
+    "market-report",
+    "market-table",
+    "online-energy",
+    "power-benefit",
+    "private-batch-upload",
+    "report",
+    "section-analysis",
+    "spot-price",
+    "summary-upload",
+    "trade-analysis",
+    "transaction-info",
+    "wind-forecast",
+    "wps-writer",
+];
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn rows(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn active(task: &Value) -> bool {
+    matches!(
+        text(&task["state"]),
+        "created" | "queued" | "running" | "cancelling"
+    )
+}
+
+struct Pilot {
+    paths: ToolPaths,
+    backend: Arc<Backend>,
+    forms: ToolForms,
+    system: SystemPanel,
+    wps: Wps,
+    request: HashMap<String, (Value, String)>,
+    date_picker: Option<dates::DatePicker>,
+    date_errors: HashMap<EntityId, String>,
+    date_linked: bool,
+    forecast_predict: bool,
+    tool_settings: bool,
+    boot: Value,
+    tasks: Value,
+    dates: [Entity<InputState>; 2],
+    search: Entity<InputState>,
+    command_first: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+    report: Value,
+    current: String,
+    logs: HashMap<String, Vec<String>>,
+    cursor: u64,
+    refreshing: bool,
+    refresh_again: bool,
+    ready: bool,
+    error: String,
+    report_date: String,
+    manual: Value,
+    editor: Option<MarketEditor>,
+    commands: bool,
+    notes: bool,
+    status: bool,
+    logs_open: bool,
+    log_notice: String,
+    wind_preview: Option<PathBuf>,
+    log_search: Entity<InputState>,
+    log_scroll: ScrollHandle,
+    submitting: bool,
+    closing: bool,
+    topology_open: bool,
+    close_prompt: bool,
+}
+
+impl Pilot {
+    fn new(
+        paths: ToolPaths,
+        backend: Arc<Backend>,
+        notices: async_channel::Receiver<Notice>,
+        ready_event: Option<std::ffi::OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        sync_theme(window, cx);
+        let dates = std::array::from_fn(|_| {
+            cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"))
+        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("查找工具或操作…"));
+        let log_search = cx.new(|cx| InputState::new(window, cx).placeholder("查找日志…"));
+        let mut subscriptions = vec![
+            cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&log_search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            window.observe_window_appearance(|window, cx| {
+                sync_theme(window, cx);
+                window.refresh();
+            }),
+        ];
+        subscriptions.extend(dates.iter().map(|input| Self::bind_date(input, window, cx)));
+
+        let entity = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = entity.update(cx, |view, cx| view.close(window, cx));
+            false
+        });
+        let entity = cx.weak_entity();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, app| {
+            let handled = entity
+                .update(app, |view, cx| view.key(event, window, cx))
+                .unwrap_or(false);
+            if handled {
+                app.stop_propagation();
+            }
+        }));
+
+        let service = backend.clone();
+        let boot_paths = paths.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let initialized = cx
+                .background_spawn(async move {
+                    let boot = service.request("ui.bootstrap", json!({}))?;
+                    let tasks = service.request("tasks", json!({}))?;
+                    let wps = service.request("wps.get", json!({}))?;
+                    let events = service.request("events", json!({"after": 0}))?;
+                    let recovery = updater::recovery_message(&boot_paths);
+                    Ok::<_, String>((boot, tasks, events, wps, recovery))
+                })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                match initialized {
+                    Ok((boot, tasks, events, wps, recovery)) => {
+                        if let Some(tool) = rows(&boot["catalog"])
+                            .iter()
+                            .find(|tool| tool["id"] == ONLINE)
+                        {
+                            for (input, key) in view.dates.iter().zip(["start_date", "end_date"]) {
+                                if let Some(field) = rows(&tool["fields"])
+                                    .iter()
+                                    .find(|field| field["key"] == key)
+                                {
+                                    input.update(cx, |input, cx| {
+                                        input.set_value(text(&field["default"]), window, cx)
+                                    });
+                                }
+                            }
+                        }
+                        view.report = boot["initial"][REPORT].clone();
+                        view.forms = ToolForms::load(&boot, window, cx);
+                        view.wps.config = wps;
+                        view.boot = boot;
+                        view.apply_events(tasks, events);
+                        view.ready = true;
+                        if let Some(message) = recovery {
+                            view.system.version_status = message;
+                        }
+                        let last = text(&view.boot["last_tool"]);
+                        if rows(&view.boot["catalog"])
+                            .iter()
+                            .any(|tool| tool["id"] == last)
+                        {
+                            let last = last.to_owned();
+                            view.navigate(&last, window, cx);
+                        }
+                        if let Some(path) = view.report["day_report"]
+                            .as_str()
+                            .filter(|path| !path.is_empty())
+                        {
+                            view.detect_date(path.to_owned(), window, cx);
+                        }
+                        if let Some(event_name) = ready_event.clone() {
+                            let service = view.backend.clone();
+                            window.on_next_frame(move |window, _| {
+                                let event_name = event_name.clone();
+                                let service = service.clone();
+                                window.on_next_frame(move |window, _| {
+                                    if platform::is_window_visible(window)
+                                        && service.ping().is_ok()
+                                    {
+                                        platform::signal_update_ready(&event_name);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("工具箱启动失败：{error}");
+                        view.error = error;
+                    }
+                }
+                cx.notify();
+            });
+            while let Ok(notice) = notices.recv().await {
+                let _ = view.update_in(cx, |view, window, cx| match notice {
+                    Notice::Event(event)
+                        if matches!(text(&event["kind"]), "tasks-changed" | "task-finished") =>
+                    {
+                        view.refresh(window, cx)
+                    }
+                    Notice::Disconnected if !view.closing => {
+                        view.error = DISCONNECTED_MESSAGE.into();
+                        cx.notify();
+                    }
+                    _ => {}
+                });
+            }
+        })
+        .detach();
+
+        Self {
+            paths,
+            backend,
+            forms: ToolForms::default(),
+            system: SystemPanel::new(window, cx),
+            wps: Wps::default(),
+            request: HashMap::new(),
+            date_picker: None,
+            date_errors: HashMap::new(),
+            date_linked: true,
+            forecast_predict: true,
+            tool_settings: false,
+            boot: Value::Null,
+            tasks: Value::Null,
+            dates,
+            search,
+            command_first: cx.focus_handle(),
+            _subscriptions: subscriptions,
+            report: json!({}),
+            current: ONLINE.into(),
+            logs: HashMap::new(),
+            cursor: 0,
+            refreshing: false,
+            refresh_again: false,
+            ready: false,
+            error: String::new(),
+            report_date: String::new(),
+            manual: Value::Null,
+            editor: None,
+            commands: false,
+            notes: false,
+            status: false,
+            logs_open: false,
+            log_notice: String::new(),
+            wind_preview: None,
+            log_search,
+            log_scroll: ScrollHandle::default(),
+            submitting: false,
+            closing: false,
+            topology_open: false,
+            close_prompt: false,
+        }
+    }
+
+    fn call(
+        &self,
+        method: &'static str,
+        params: Value,
+        window: &Window,
+        cx: &Context<Self>,
+        done: impl FnOnce(&mut Self, Result<Value, String>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move { backend.request(method, params) })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                done(view, result, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_events(&mut self, tasks: Value, events: Value) {
+        self.tasks = tasks;
+        self.cursor = events["cursor"].as_u64().unwrap_or(self.cursor);
+        for event in rows(&events["events"]) {
+            if event["kind"] == "log" {
+                self.logs
+                    .entry(text(&event["task_id"]).into())
+                    .or_default()
+                    .push(text(&event["message"]).into());
+            }
+        }
+    }
+
+    fn refresh(&mut self, window: &Window, cx: &Context<Self>) {
+        if self.refreshing {
+            self.refresh_again = true;
+            return;
+        }
+        self.refreshing = true;
+        let after = self.cursor;
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let updated = cx
+                .background_spawn(async move {
+                    let tasks = backend.request("tasks", json!({}))?;
+                    let events = backend.request("events", json!({"after": after}))?;
+                    Ok::<_, String>((tasks, events))
+                })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.refreshing = false;
+                match updated {
+                    Ok((tasks, events)) => {
+                        view.apply_events(tasks, events);
+                        view.observe_wps(window, cx);
+                    }
+                    Err(error) if !view.closing => view.error = error,
+                    _ => {}
+                }
+                if std::mem::take(&mut view.refresh_again) {
+                    view.refresh(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn navigate(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wps_dirty(cx) && tool != self.current {
+            self.leave_wps_for(wps::WpsExit::Tool(tool.to_owned()), window, cx);
+            return;
+        }
+        self.current = tool.into();
+        self.date_picker = None;
+        self.tool_settings = false;
+        self.close_wps_panel();
+        self.error.clear();
+        self.logs_open = false;
+        self.log_notice.clear();
+        self.log_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.commands = false;
+        if tool == "wps-writer" {
+            self.open_wps_workspace(window, cx);
+            self.load_wps_recovery(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn task_for(&self, tool: &str) -> Option<&Value> {
+        let mut tasks = rows(&self.tasks)
+            .iter()
+            .rev()
+            .filter(|task| task["tool_id"] == tool);
+        let latest = tasks.next()?;
+        if active(latest) {
+            Some(latest)
+        } else {
+            tasks.find(|task| active(task)).or(Some(latest))
+        }
+    }
+
+    fn recent(&self) -> Option<&Value> {
+        self.task_for(&self.current)
+    }
+
+    fn busy(&self) -> bool {
+        self.submitting || self.system.installing || self.recent().is_some_and(active)
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current == "wps-writer" {
+            self.submit_wps(window, cx);
+        } else {
+            let action = self.main_action().to_owned();
+            self.start_action(&action, window, cx);
+        }
+    }
+
+    fn start_action(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current == "wps-writer"
+            && matches!(action, "run" | "preview")
+            && !self.wps_can_run(action, cx)
+        {
+            return;
+        }
+        let values = self.values(cx);
+        if self.current == "group-upload"
+            && action == "run"
+            && text(&self.forms.value("group-upload", "_selection", cx)).is_empty()
+        {
+            self.error = "请添加可识别的能销文件。".into();
+            cx.notify();
+            return;
+        }
+        if self.current == "daily-pdf-parser"
+            && values["mode"] == "upload"
+            && action == "run"
+            && text(&values["output_path"]).is_empty()
+        {
+            self.error = "请选择已有报价容量 Excel。".into();
+            cx.notify();
+            return;
+        }
+        self.prepare_action(
+            self.current.clone(),
+            action.to_owned(),
+            values,
+            String::new(),
+            window,
+            cx,
+        );
+    }
+
+    fn prepare_action(
+        &mut self,
+        tool: String,
+        action: String,
+        values: Value,
+        gate: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ready
+            || self.busy()
+            || self.closing
+            || self.backend.is_disconnected()
+            || self.system.installing
+        {
+            return;
+        }
+        self.error.clear();
+        self.submitting = true;
+        let service = self.backend.clone();
+        let params =
+            json!({"tool_id": tool, "action": action, "values": values, "field_feedback": true});
+        cx.spawn_in(window, async move |view, cx| {
+            let prepared = cx
+                .background_spawn(async move {
+                    let prepared = service.request("prepare_task", params.clone())?;
+                    if let Some(message) = prepared["field_error"]["message"].as_str() {
+                        return Err(message.to_owned());
+                    }
+                    if params["tool_id"] == "wps-writer"
+                        && matches!(text(&params["action"]), "run" | "preview")
+                    {
+                        let status = service.request(
+                            "ui.wps.login_status",
+                            json!({"config": prepared["values"]["config"]}),
+                        )?;
+                        if status["state"] != "logged_in" {
+                            return Err(status["message"]
+                                .as_str()
+                                .unwrap_or("请先登录 WPS。")
+                                .to_owned());
+                        }
+                    }
+                    let missing = service.request("ui.requires_credentials", params)? == true
+                        && service.request("credentials.get", json!({}))?["configured"] != true;
+                    Ok::<_, String>((prepared, missing))
+                })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                match prepared {
+                    Ok((_, true)) => {
+                        view.submitting = false;
+                        view.error = "请先填写并保存清能网站账号。".into();
+                        view.system.tab = system::SystemTab::Account;
+                        view.open_system(window, cx);
+                    }
+                    Ok((prepared, false)) => {
+                        let confirmation = [gate.as_str(), text(&prepared["confirmation"])]
+                            .into_iter()
+                            .filter(|value| !value.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        if confirmation.is_empty() {
+                            view.launch_task(tool, action, prepared["values"].clone(), window, cx);
+                        } else {
+                            let prompt = window.prompt(
+                                PromptLevel::Warning,
+                                "确认操作",
+                                Some(&confirmation),
+                                &["继续", "取消"],
+                                cx,
+                            );
+                            cx.spawn_in(window, async move |view, cx| {
+                                let confirmed = prompt.await == Ok(0);
+                                let _ = view.update_in(cx, |view, window, cx| {
+                                    if confirmed && !view.closing {
+                                        view.launch_task(
+                                            tool,
+                                            action,
+                                            prepared["values"].clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        view.submitting = false;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    Err(error) => {
+                        view.submitting = false;
+                        view.error = error;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn launch_task(
+        &mut self,
+        tool: String,
+        action: String,
+        values: Value,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let signature = json!([action, values]);
+        let entry = self
+            .request
+            .entry(tool.clone())
+            .or_insert_with(|| (Value::Null, String::new()));
+        if entry.0 != signature {
+            *entry = (signature, uuid::Uuid::new_v4().to_string());
+        }
+        let request_id = entry.1.clone();
+        self.call(
+            "start",
+            json!({
+                "tool_id": tool,
+                "action": action,
+                "values": values,
+                "request_id": request_id,
+                "confirmed": true
+            }),
+            window,
+            cx,
+            move |view, result, window, cx| match result {
+                Ok(id) => {
+                    view.request.remove(&tool);
+                    view.refresh(window, cx);
+                    view.wait_for_started_task(text(&id).to_owned(), window, cx);
+                }
+                Err(error) => {
+                    view.submitting = false;
+                    view.error = error;
+                }
+            },
+        );
+    }
+
+    fn wait_for_started_task(&self, id: String, window: &Window, cx: &Context<Self>) {
+        self.call(
+            "tasks",
+            json!({}),
+            window,
+            cx,
+            move |view, result, window, cx| {
+                view.submitting = false;
+                match result {
+                    Ok(tasks) if rows(&tasks).iter().any(|task| task["id"] == id) => {
+                        view.tasks = tasks;
+                        view.refresh(window, cx);
+                    }
+                    Ok(_) => view.error = "后台未返回新任务，请刷新任务状态。".into(),
+                    Err(error) => view.error = error,
+                }
+            },
+        );
+    }
+
+    fn retry_task(&self, id: String, window: &Window, cx: &Context<Self>) {
+        self.call(
+            "task.retry",
+            json!({"task_id": id}),
+            window,
+            cx,
+            |view, result, window, cx| match result {
+                Ok(task) if task["tool_id"] == view.current => view.prepare_action(
+                    text(&task["tool_id"]).into(),
+                    text(&task["action"]).into(),
+                    task["values"].clone(),
+                    "请核对原任务参数。重试会重新执行原来的操作。".into(),
+                    window,
+                    cx,
+                ),
+                Ok(_) => (),
+                Err(error) => view.error = error,
+            },
+        );
+    }
+
+    fn detect_date(&self, path: String, window: &Window, cx: &mut Context<Self>) {
+        self.call(
+            "ui.market.report_date",
+            json!({"path": path}),
+            window,
+            cx,
+            move |view, result, _, _| {
+                if view.report["day_report"] != path {
+                    return;
+                }
+                match result {
+                    Ok(date) => {
+                        let date = text(&date);
+                        if !view.manual.is_null() && view.manual["report_date"] != date {
+                            view.manual = Value::Null;
+                        }
+                        view.report_date = date.into();
+                    }
+                    Err(error) => view.error = error,
+                }
+            },
+        );
+    }
+
+    fn set_file(
+        &mut self,
+        key: &'static str,
+        path: Option<PathBuf>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        if path.as_ref().is_some_and(|path| {
+            !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+        }) {
+            self.error = "请选择 .xlsx 收益表。".into();
+            cx.notify();
+            return;
+        }
+        let value = path
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.report[key] = json!(value);
+        self.error.clear();
+        self.call(
+            "ui.dialog.remember",
+            json!({"key": format!("{REPORT}.{key}"), "path": value}),
+            window,
+            cx,
+            |view, result, _, _| {
+                if let Err(error) = result {
+                    view.error = error;
+                }
+            },
+        );
+        if key == "day_report" {
+            self.report_date.clear();
+            if !value.is_empty() {
+                self.detect_date(value, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_file(&self, key: &'static str, window: &Window, cx: &mut Context<Self>) {
+        let picked = platform::pick_file(window, "选择收益表", None, &["xlsx"]);
+        cx.spawn_in(window, async move |view, cx| {
+            if let Some(path) = picked.await {
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.set_file(key, Some(path), window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_path(&mut self, path: &str) {
+        if let Err(error) = platform::open_path_or_url(path) {
+            self.error = error;
+        }
+    }
+
+    fn output_dir(&self, window: &Window, cx: &Context<Self>) {
+        self.call(
+            "ui.output.directory",
+            json!({"tool_id": self.current, "values": self.values(cx)}),
+            window,
+            cx,
+            |view, result, _, _| match result {
+                Ok(path) => view.open_path(text(&path)),
+                Err(error) => view.error = error,
+            },
+        );
+    }
+
+    fn shutdown(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.closing || self.flush_account_before_shutdown(window, cx) {
+            return;
+        }
+        self.closing = true;
+        let service = self.backend.clone();
+        let last_tool = self.current.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            cx.background_spawn(async move {
+                if let Err(error) =
+                    service.request("ui.navigation.save", json!({"tool_id": last_tool}))
+                {
+                    eprintln!("无法保存上次使用的工具：{error}");
+                }
+                while !service.is_disconnected() {
+                    if service.request("shutdown", json!({"cancel": true})).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                let _ = service.wait();
+            })
+            .await;
+            let _ = view.update_in(cx, |_, window, cx| {
+                window.remove_window();
+                cx.quit();
+            });
+        })
+        .detach();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing || self.close_prompt {
+            return;
+        }
+        if self.system.installing {
+            self.open_system(window, cx);
+            return;
+        }
+        if self.wps_dirty(cx) {
+            self.leave_wps_for(wps::WpsExit::Close, window, cx);
+            return;
+        }
+        if self.editor.is_some() {
+            self.close_editor(window, cx);
+            return;
+        }
+        if !rows(&self.tasks).iter().any(active) && !self.submitting {
+            self.close_topology(window, cx);
+            return;
+        }
+        self.close_prompt = true;
+        let confirm = window.prompt(
+            PromptLevel::Warning,
+            "任务仍在运行",
+            Some("取消任务后退出？"),
+            &["继续运行", "退出"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let confirmed = confirm.await == Ok(1);
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.close_prompt = false;
+                if confirmed {
+                    view.close_topology(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn close_topology(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.topology_open || self.backend.is_disconnected() {
+            self.shutdown(window, cx);
+            return;
+        }
+        self.close_prompt = true;
+        self.call(
+            "ui.section.status",
+            json!({}),
+            window,
+            cx,
+            |view, result, window, cx| match result {
+                Ok(status) if status["dirty"] != true => {
+                    view.close_prompt = false;
+                    view.shutdown(window, cx);
+                }
+                Ok(_) => {
+                    let prompt = window.prompt(
+                        PromptLevel::Warning,
+                        "拓扑名单有未应用的修改",
+                        Some("退出将丢弃尚未应用的浏览器编辑。"),
+                        &["继续编辑", "退出"],
+                        cx,
+                    );
+                    cx.spawn_in(window, async move |view, cx| {
+                        let confirmed = prompt.await == Ok(1);
+                        let _ = view.update_in(cx, |view, window, cx| {
+                            view.close_prompt = false;
+                            if confirmed {
+                                view.shutdown(window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                Err(error) => {
+                    view.close_prompt = false;
+                    view.error = error;
+                }
+            },
+        );
+    }
+
+    fn key(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = &event.keystroke;
+        let ctrl = key.modifiers.control || key.modifiers.platform;
+        if ctrl && key.key == "q" {
+            self.close(window, cx);
+            return true;
+        }
+        if self.editor.is_some() {
+            return self.market_key(event, window, cx);
+        }
+        if ctrl && key.key == "s" && self.current == "wps-writer" {
+            self.validate_wps(window, cx);
+            return true;
+        }
+        if ctrl
+            && key.key == "enter"
+            && self.ready
+            && !self.status
+            && !self.commands
+            && !self.notes
+            && !self.wps_dirty(cx)
+        {
+            self.submit(window, cx);
+            return true;
+        }
+        if !ctrl && self.command_key(&key.key, window, cx) {
+            return true;
+        }
+        if ctrl && key.key == "." && self.ready {
+            if self.status {
+                self.status = false;
+                cx.notify();
+            } else {
+                self.open_system(window, cx);
+            }
+            return true;
+        }
+        if ctrl && key.key == "k" && self.ready {
+            self.open_commands(window, cx);
+            return true;
+        }
+        if !self.status && !self.commands && !self.notes && self.date_key(&key.key, window, cx) {
+            return true;
+        }
+        if key.key == "escape" && self.wind_preview.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && self.close_wps_panel() {
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && self.tool_settings {
+            self.tool_settings = false;
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && self.system.record.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && (self.commands || self.notes || self.status) {
+            self.commands = false;
+            self.notes = false;
+            self.status = false;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+}
+
+fn run_smoke_check(backend: &Arc<Backend>) -> Result<(), String> {
+    let ping = backend.ping()?;
+    if ping["protocol"].as_u64() != Some(3) {
+        return Err(format!("服务协议版本不匹配：{ping}"));
+    }
+    let boot = backend.request("ui.bootstrap", json!({}))?;
+    let mut ids: Vec<&str> = rows(&boot["catalog"])
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    ids.sort_unstable();
+    let mut expected = TOOL_IDS.to_vec();
+    expected.sort_unstable();
+    if ids != expected {
+        return Err(format!(
+            "工具目录不一致：got={ids:?}, expected={expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
+    let mut source = None;
+    let mut isolated = false;
+    let mut isolated_home = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--smoke") => {}
+            Some("--source") => {
+                let root = iter.next().ok_or("--source 需要源码工作区绝对路径。")?;
+                source = Some(PathBuf::from(root));
+            }
+            Some("--isolated") => isolated = true,
+            Some("--isolated-home") => {
+                let home = iter.next().ok_or("--isolated-home 需要绝对路径。")?;
+                isolated_home = Some(PathBuf::from(home));
+            }
+            Some("--allow-python-service") => {}
+            _ => return Err(format!("未知启动参数：{}", arg.to_string_lossy())),
+        }
+    }
+    if isolated_home.is_some() && !isolated {
+        return Err("--isolated-home 必须与 --isolated 一起使用。".into());
+    }
+    let paths = if let Some(source) = source {
+        if isolated {
+            return Err("源码模式已单独使用测试数据目录。".into());
+        }
+        ToolPaths::source(source)?
+    } else {
+        if smoke && !isolated {
+            return Err("安装冒烟需要 --isolated。".into());
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
+        let root = exe.parent().ok_or("无法定位安装目录。")?.to_path_buf();
+        ToolPaths::installed(root, isolated, isolated_home)?
+    };
+    let title = paths.window_title();
+
+    let _instance_guard = if smoke {
+        None
+    } else {
+        match SingleInstanceGuard::acquire(paths.mutex_name()) {
+            Ok(guard) => Some(guard),
+            Err(true) => {
+                SingleInstanceGuard::activate_existing_window(title);
+                return Ok(());
+            }
+            Err(false) => return Err("无法建立工具箱单实例锁，请重试。".into()),
+        }
+    };
+
+    paths.prepare()?;
+    let (tx, rx) = async_channel::unbounded();
+    let backend = Backend::spawn(python_service_command(&paths), move |notice| {
+        let _ = tx.try_send(notice);
+    })?;
+
+    if smoke {
+        let result = run_smoke_check(&backend);
+        let shutdown = backend.request("shutdown", json!({"cancel": true})).map(|_| ());
+        let _ = backend.wait();
+        result.and(shutdown)?;
+        println!("GPUI_SMOKE=OK");
+        return Ok(());
+    }
+
+    let ready_event = paths.installed.as_ref().and_then(|_| {
+        std::env::var_os("TOOLBOX_UPDATE_READY_EVENT").filter(|value| {
+            value.to_str().is_some_and(|name| {
+                name.strip_prefix(r"Local\ElectricityToolbox.UpdateReady.")
+                    .is_some_and(|suffix| !suffix.is_empty())
+            })
+        })
+    });
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(DEFAULT_WINDOW_W), px(DEFAULT_WINDOW_H)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(MIN_WINDOW_W), px(MIN_WINDOW_H))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            };
+            let service = backend.clone();
+            let app_paths = paths.clone();
+            let result = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| Pilot::new(app_paths, service, rx, ready_event, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(error) = result.await {
+                    eprintln!("无法打开 GPUI 窗口：{error}");
+                    let _ = backend.request("shutdown", json!({"cancel": true}));
+                    let _ = backend.wait();
+                    cx.update(|cx| cx.quit());
+                } else {
+                    cx.update(|cx| cx.activate(true));
+                }
+            })
+            .detach();
+        });
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let smoke = args.iter().any(|arg| arg == "--smoke");
+    if let Err(err) = run(&args, smoke) {
+        if smoke {
+            eprintln!("GPUI_SMOKE_ERR={err}");
+        } else {
+            platform::show_startup_error(&err);
+        }
+        std::process::exit(1);
+    }
+}

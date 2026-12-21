@@ -4,7 +4,7 @@ import unicodedata
 
 from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_native_excel import excel_session
-from toolbox_log_console import user_error_text
+from toolbox_errors import user_error_text
 from toolbox_task_output import TaskOutput
 
 

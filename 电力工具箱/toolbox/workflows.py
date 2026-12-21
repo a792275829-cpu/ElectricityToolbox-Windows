@@ -13,6 +13,7 @@ from toolbox_dates import normalize_date_input, parse_date_input
 from toolbox_task_output import STRUCTURED_TOOLS, capture_task_output
 from . import commands
 from .file_rules import default_output_for_pdf
+from .market_manual_data import normalize_manual_json
 from .runtime import load_module, node_executable, python_executable
 from .service_catalog import desktop_catalog
 from .tool_contracts import TOOL_CONTRACTS
@@ -156,9 +157,9 @@ def plan(paths, tool_id, action, p):
         if source.suffix.lower() != ".pdf":
             raise ValueError("请选择有效的 PDF 文件")
         output = required_path(p, "output_path", exists=False) if p["output_path"] else default_output_for_pdf(source)
-        output = output.with_suffix(".xlsx")
         if source == output:
             raise ValueError("输出不能覆盖输入")
+        output = output.with_suffix(".xlsx")
         if p["mode"] == "upload" and not output.is_file():
             raise ValueError("仅上传需要已生成的报价容量 Excel")
         p["output_path"] = str(output)
@@ -174,8 +175,7 @@ def plan(paths, tool_id, action, p):
         command = [py, str(paths.market_report_runner), report_day.isoformat(),
                    "--day-report", str(sources[0]), "--previous-report", str(sources[1]), "--d2-report", str(sources[2])]
         if str(p.get("manual_market", "")).strip():
-            from .market_editor import market_module
-            data = market_module().normalize_manual_market(json.loads(p["manual_market"]), report_day)
+            data = normalize_manual_json(p["manual_market"], report_day)
             command.extend(("--manual-market", json.dumps(data, ensure_ascii=False)))
         return [(command, paths.market_report_dir)]
     elif tool_id == "report":
@@ -245,7 +245,9 @@ def execute(paths, tool_id, action, p):
                 command = script_command(command)
             run_command(command, cwd, env=env)
 
-    if action in {"run", "preview"} and tool_id in STRUCTURED_TOOLS:
+    if (action in {"run", "preview"} and tool_id in STRUCTURED_TOOLS) or (
+        tool_id == "guangdong-price" and action == "predict"
+    ):
         with capture_task_output(os.environ) as (env, read_result):
             run_commands(env)
             result = read_result()
@@ -293,7 +295,11 @@ def execute(paths, tool_id, action, p):
         output = Path(p["output_file"]).expanduser()
         review = plan_review_folder(source, logger=log, excluded=(output,))
         if action == "preview":
-            return dict(files=[[station, file.name] for file, station, _ in review.files])
+            return dict(
+                files=[[station, file.name] for file, station, _ in review.files],
+                review_fingerprint=review.fingerprint,
+                output_review="existing" if output.exists() else "new",
+            )
         if p.get("review_fingerprint") and p["review_fingerprint"] != review.fingerprint:
             raise ValueError("复盘文件已变化，请重新预览并确认。")
         current_output = "existing" if output.exists() else "new"

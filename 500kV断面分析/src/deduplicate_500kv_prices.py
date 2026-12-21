@@ -345,80 +345,29 @@ def _safe_sheet_title(title: str, existing_titles: list[str]) -> str:
 
 
 def main() -> None:
-    import tkinter as tk
-    from tkinter import filedialog, messagebox
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from toolbox_file_button import FileSelectButton
-    from toolbox_log_console import LogConsole
+    import argparse
 
-    root = tk.Tk()
-    root.title("500kV节点电价去重")
-    root.geometry("760x460")
+    parser = argparse.ArgumentParser(description="500kV节点电价去重")
+    parser.add_argument("files", nargs="+", help="一个或多个实时节点电价 .xlsx 文件")
+    parser.add_argument("--topology", default=str(DEFAULT_TOPOLOGY_PATH), help="节点拓扑文件路径")
+    args = parser.parse_args()
 
-    selected_files: list[Path] = []
-
-    frame = tk.Frame(root, padx=14, pady=14)
-    frame.pack(fill=tk.BOTH, expand=True)
-
-    toolbar = tk.Frame(frame)
-    toolbar.pack(fill=tk.X)
-
-    status = tk.StringVar(value="未选择文件")
-    status_label = tk.Label(frame, textvariable=status, anchor="w")
-    status_label.pack(fill=tk.X, pady=(10, 6))
-
-    log = LogConsole(frame, module="500kV节点电价去重", compact=True, show_status=False)
-    log.pack(fill=tk.X)
-
-    def write_log(message: str) -> None:
-        log.append(message)
-        root.update_idletasks()
-
-    def choose_files() -> None:
-        paths = filedialog.askopenfilenames(
-            title="选择实时节点电价Excel文件",
-            filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
+    topology_path = Path(args.topology)
+    success_count = 0
+    for raw in args.files:
+        path = Path(raw)
+        try:
+            result = process_workbook(path, topology_path=topology_path)
+        except Exception as exc:
+            print(f"失败: {path}\n  {exc}", file=sys.stderr)
+            continue
+        success_count += 1
+        print(f"完成: {result.output_path}")
+        print(
+            f"  保留 {result.kept_rows} 行，删除 {result.removed_rows} 行，处理 {result.processed_sheets} 个工作表"
         )
-        if not paths:
-            return
-        selected_files.clear()
-        selected_files.extend(Path(path) for path in paths)
-        status.set(f"已选择 {len(selected_files)} 个文件")
-        log.begin()
-        for path in selected_files:
-            write_log(f"已选择: {path}")
-
-    def process_selected() -> None:
-        if not selected_files:
-            messagebox.showwarning("未选择文件", "请先选择一个或多个 .xlsx 文件。")
-            return
-
-        log.begin()
-        write_log("开始处理...")
-        success_count = 0
-        for path in selected_files:
-            try:
-                result = process_workbook(path, topology_path=DEFAULT_TOPOLOGY_PATH)
-            except Exception as exc:
-                write_log(f"失败: {path}")
-                write_log(f"  {exc}")
-                continue
-
-            success_count += 1
-            write_log(f"完成: {result.output_path}")
-            write_log(
-                f"  保留 {result.kept_rows} 行，删除 {result.removed_rows} 行，处理 {result.processed_sheets} 个工作表"
-            )
-
-        status.set(f"处理完成: 成功 {success_count} / {len(selected_files)} 个文件")
-
-    choose_button = FileSelectButton(toolbar, text="选择Excel文件", command=choose_files)
-    choose_button.pack(side=tk.LEFT)
-
-    process_button = tk.Button(toolbar, text="开始处理", width=12, command=process_selected)
-    process_button.pack(side=tk.LEFT, padx=(8, 0))
-
-    root.mainloop()
+    if success_count != len(args.files):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

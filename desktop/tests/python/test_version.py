@@ -34,7 +34,9 @@ class VersionTests(unittest.TestCase):
             if "lock" in name:
                 data["packages"] = {"": {"version": "0.1.3"}}
             path.write_text(json.dumps(data), encoding="utf-8")
-        for directory, name in zip(version.CARGO_DIRS, ("electricity-toolbox", "toolbox-price-xlsx")):
+        for directory, name in zip(version.CARGO_DIRS,
+                                   ("electricity-toolbox", "toolbox-price-xlsx", "electricity-toolbox-gpui"),
+                                   strict=True):
             cargo = self.root / directory
             cargo.mkdir(parents=True, exist_ok=True)
             (cargo / "Cargo.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.3"\n',
@@ -72,8 +74,12 @@ class VersionTests(unittest.TestCase):
                     file.write_text(json.dumps(data), encoding="utf-8")
                 package = self.root / "desktop/package.json"
                 package.write_bytes(b'{\r\n  "version": "0.1.3"\r\n}\r\n')
-                cargo = self.root / "desktop/src-tauri/Cargo.toml"
-                cargo.write_bytes(b'[package]\r\nname = "electricity-toolbox"\r\nversion = "0.1.3"\r\n')
+                for directory in version.CARGO_DIRS:
+                    for name in ("Cargo.toml", "Cargo.lock"):
+                        file = self.root / directory / name
+                        metadata = file.read_text(encoding="utf-8").replace('version = "0.1.4"', 'version = "0.1.3"')
+                        file.write_bytes(metadata.replace("\n", "\r\n").encode("utf-8"))
+                cargo = self.root / "desktop/gpui/Cargo.toml"
                 version.set_version("0.1.4", ["具体变更"], "2026-10-19")
                 self.assertEqual(path.read_bytes(), content.encode("utf-8").replace(b"\n", newline))
                 if os.linesep == "\r\n":
@@ -130,7 +136,7 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(version.check(), "v0.1.3")
         self.assertEqual((self.root / "CHANGELOG.md").read_text(encoding="utf-8"), self.history)
 
-    def test_both_cargo_locks_checked_and_only_local_packages_rewritten(self):
+    def test_all_cargo_locks_checked_and_only_local_packages_rewritten(self):
         for directory in version.CARGO_DIRS:
             lock = self.root / directory / "Cargo.lock"
             original = lock.read_text(encoding="utf-8")

@@ -16,7 +16,7 @@ from toolbox_storage import data_path, new_run_log
 from toolbox_cancellation import uses_checkpoints
 from .runtime import ToolPaths, TaskRegistry, python_executable, utf8_environment
 from .service_catalog import desktop_catalog
-from .catalog import default_catalog
+from .tool_metadata import TOOL_METADATA
 from .tasks import ProcessRunner, ProcessExecutionError, TaskEvent, TaskEventKind
 from .workflows import validate
 from .tasks.errors import RemoteTaskError, error_detail
@@ -41,9 +41,10 @@ class ToolboxService:
         self._journal = deque(maxlen=2000)
         self._dropped = 0
         self._tasks = {}
+        self._task_actions = {}
         self._cooperative_tasks = set()
         self._requests = {}
-        self._tool_names = {tool.tool_id: tool.name for tool in default_catalog()}
+        self._tool_names = {tool.tool_id: tool.name for tool in TOOL_METADATA}
 
     def collect_events(self):
         with self._lock:
@@ -59,12 +60,19 @@ class ToolboxService:
 
     def snapshots(self):
         return [dict(id=s.task_id, tool_id=self._tasks.get(s.task_id) or (s.replay or {}).get("tool_id", ""), name=s.name,
+                     action=self._task_actions.get(s.task_id) or (s.replay or {}).get("action"),
                      state=s.state.value, cancellable=s.cancellable, message=redact(s.message),
+                     created_at=s.started_at.isoformat() if s.started_at else None,
+                     started_at=s.started_at.isoformat() if s.started_at else None,
+                     progress=s.progress,
                      result=s.result, outputs=s.outputs, log_path=s.log_path,
                      can_retry=self._retry_available(s),
                      error=redact(str(s.error)) if s.error else None,
                      error_detail=error_detail(s.error, tool_id=self._tasks.get(s.task_id, ""), stage="worker") if s.error else None)
                 for s in self.registry.snapshots()]
+
+    def task_finished(self, snapshot, action):
+        """Hook for hosts that deliver terminal-state events."""
 
     def start(self, params):
         with self._lock:
@@ -145,19 +153,25 @@ class ToolboxService:
                     raise
                 finally:
                     request_path.unlink(missing_ok=True)
+            def finished(snapshot):
+                request_path.unlink(missing_ok=True)
+                self.task_finished(snapshot, action)
+
             try:
                 task_id = self.registry.start_callable(self._tool_names[tool_id], worker, cancellable=cancellable,
                     source_page=self._tool_names[tool_id], log_path=log_path, replay=safe_replay(tool_id, action, p),
-                    on_done=lambda _snapshot: request_path.unlink(missing_ok=True))
+                    on_done=finished)
             except BaseException:
                 request_path.unlink(missing_ok=True)
                 raise
             self._tasks[task_id] = tool_id
+            self._task_actions[task_id] = action
             if cooperative:
                 self._cooperative_tasks.add(task_id)
             self._requests[request_id] = (fingerprint, task_id)
             retained = {item.task_id for item in self.registry.snapshots()}
             self._tasks = {key: value for key, value in self._tasks.items() if key in retained}
+            self._task_actions = {key: value for key, value in self._task_actions.items() if key in retained}
             self._cooperative_tasks.intersection_update(retained)
             self._requests = {key: value for key, value in self._requests.items() if value[1] in retained}
             return task_id
@@ -213,8 +227,22 @@ class ToolboxService:
     def call(self, method, params):
         if not isinstance(params, dict):
             raise ValueError("请求参数必须是对象")
+        if method.startswith("ui."):
+            with self._lock:
+                if self.closed.is_set():
+                    raise ValueError("工具箱正在退出")
+                if not hasattr(self, "_desktop_ui"):
+                    from .desktop_ui import DesktopUI
+                    self._desktop_ui = DesktopUI(self)
+            return self._desktop_ui.call(method, params)
         if method == "ping":
             return dict(protocol=PROTOCOL_VERSION, ui="headless", workspace=str(self.paths.workspace), pid=os.getpid())
+        if method == "health.startup":
+            from toolbox_version import application_version
+            return dict(version=os.environ.get("TOOLBOX_APP_VERSION") or application_version())
+        if method == "online_energy.settings":
+            output = self.paths.online_energy_output_dir
+            return dict(output_dir=str(output), output_exists=output.is_dir())
         if method == "catalog":
             return desktop_catalog(self.paths)
         if method == "auto_match":
@@ -239,8 +267,17 @@ class ToolboxService:
             raise ValueError("该工具不支持自动匹配")
         if method == "prepare_task":
             tool, action = params.get("tool_id"), params.get("action", "run")
-            values = validate(self.paths, tool, action, params.get("values", {}))
-            return dict(values=values, confirmation=self.confirmation(tool, action, values))
+            try:
+                values = validate(self.paths, tool, action, params.get("values", {}))
+            except ValueError as error:
+                if params.get("field_feedback") is not True:
+                    raise
+                return dict(field_error=dict(field="", message=redact(str(error))))
+            public_values = values
+            catalog_tool = next((item for item in desktop_catalog(self.paths) if item["id"] == tool), None)
+            if catalog_tool is not None and params.get("field_feedback") is True:
+                public_values = {field["key"]: values[field["key"]] for field in catalog_tool["fields"]}
+            return dict(values=public_values, confirmation=self.confirmation(tool, action, values))
         if method == "start":
             return self.start(params)
         if method == "tasks":
@@ -259,6 +296,31 @@ class ToolboxService:
             return self.registry.cancel(str(params.get("task_id", "")))
         if method == "retry":
             return self.retry(str(params.get("task_id", "")), confirmed=params.get("confirmed") is True)
+        if method == "task.retry":
+            with self._lock:
+                task_id = str(params.get("task_id", ""))
+                try:
+                    snapshot = self.registry.snapshot(task_id)
+                except KeyError:
+                    raise ValueError("找不到该任务的运行记录。") from None
+                replay = snapshot.replay or {}
+                if replay.get("tool_id") == "wps-writer" and replay.get("action", "run") == "run":
+                    raise ValueError("不能整批重试，请返回 WPS 写入工具核对各目标结果。")
+                if not replay or snapshot.state != TaskState.FAILED:
+                    raise ValueError("只能重试有原始参数的失败任务")
+                return dict(tool_id=replay["tool_id"], action=replay.get("action", "run"), values=replay.get("values", {}))
+        if method == "wps.recovery":
+            from .wps_recovery import recovery_view
+            return recovery_view(self.paths, params["config"])
+        if method == "wps.review":
+            from .wps_recovery import finish_pending
+            with self._lock:
+                if any(self._tasks.get(s.task_id) == "wps-writer" for s in self.registry.active_snapshots()):
+                    raise ValueError("写入任务尚未结束。")
+                if params.get("reviewed") is not True:
+                    raise ValueError("请先核对在线表格。")
+                finish_pending(self.paths, params.get("revision"))
+                return True
         if method == "credentials.get":
             saved = CredentialStore(self.paths.workspace).load()
             return dict(username=saved.get("username", ""), configured=bool(saved.get("password")))
@@ -325,6 +387,8 @@ class ToolboxService:
                     raise ValueError("仍有不可安全中断的写入任务，请等待完成")
                 if self.registry.terminate_all():
                     raise ValueError("后台任务尚未退出，请稍后重试")
+                if hasattr(self, "_desktop_ui"):
+                    self._desktop_ui.close()
                 self.closed.set()
                 return True
         raise ValueError("不支持的服务操作")

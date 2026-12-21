@@ -3,7 +3,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from toolbox_file_dialogs import FileDialogState
 from toolbox_workbook_defaults import annual_workbook
-from .catalog import default_catalog
+from .tool_metadata import TOOL_METADATA
 from .tool_contracts import POWER_SOURCES, TOOL_CONTRACTS, WORKBOOK_PREVIEW_ACTION, field
 
 
@@ -90,4 +90,4 @@ def desktop_catalog(paths):
     }
     return [dict(id=t.tool_id, name=t.name, category=t.category, description=t.description,
                  fields=forms[t.tool_id][0], actions=[dict(id=k, label=v) for k, v in forms[t.tool_id][1]],
-                 notes=notes.get(t.tool_id, "")) for t in default_catalog()]
+                 notes=notes.get(t.tool_id, "")) for t in TOOL_METADATA]

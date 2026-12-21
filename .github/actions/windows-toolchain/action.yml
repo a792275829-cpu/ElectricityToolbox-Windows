@@ -27,7 +27,7 @@ runs:
       with:
         node-version-file: .node-version
         cache: npm
-        cache-dependency-path: desktop/package-lock.json
+        cache-dependency-path: 电力工具脚本/private-data-uploader-tool/package-lock.json
     - name: Install pinned Rust toolchain
       if: inputs.full == 'true'
       shell: pwsh
@@ -36,13 +36,17 @@ runs:
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         rustup toolchain install $channel --profile minimal
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        rustc --version
+        $gpuiChannel = python -c "import tomllib;print(tomllib.load(open('desktop/gpui/rust-toolchain.toml','rb'))['toolchain']['channel'])"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        rustup toolchain install $gpuiChannel --profile minimal
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        rustc "+$gpuiChannel" --version
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       if: inputs.full == 'true'
       with:
         workspaces: |
           native/price-xlsx -> target
-          desktop/src-tauri -> target
+          desktop/gpui -> target
     - shell: pwsh
       if: inputs.full == 'true'
       run: >-
@@ -60,6 +64,11 @@ runs:
       if: inputs.full == 'true'
       shell: pwsh
       run: ./start_source_test.ps1 -Smoke -Python (Get-Command python).Source
+    - name: Run GPUI desktop tests
+      if: inputs.full == 'true'
+      working-directory: desktop/gpui
+      shell: pwsh
+      run: cargo test --locked
     - run: python native/price-xlsx/build.py
       if: inputs.full == 'true'
       shell: pwsh
@@ -96,21 +105,3 @@ runs:
         TOOLBOX_REPORT_PDF_E2E: '1'
       shell: pwsh
       run: python tools/run_tests.py full --strict
-    - run: npm ci
-      if: inputs.full == 'true'
-      shell: pwsh
-      working-directory: desktop
-    - run: npm --prefix desktop test
-      if: inputs.full == 'true'
-      shell: pwsh
-    - run: npm run web:build
-      if: inputs.full == 'true'
-      shell: pwsh
-      working-directory: desktop
-    - name: Compile and test Rust desktop protocol
-      if: inputs.full == 'true'
-      shell: pwsh
-      run: |
-        New-Item -ItemType Directory -Force desktop/src-tauri/payload | Out-Null
-        cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

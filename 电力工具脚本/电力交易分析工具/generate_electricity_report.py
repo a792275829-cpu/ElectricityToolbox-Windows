@@ -5,20 +5,15 @@ import math
 import pathlib
 import subprocess
 import sys
-import threading
-import tkinter as tk
 import datetime
 import re
 from collections import deque
 from itertools import islice
-from tkinter import filedialog, messagebox, ttk
 
 
 WORKSPACE = pathlib.Path(__file__).resolve().parents[2]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
-from toolbox_file_button import FileSelectButton
-from toolbox_log_console import LogConsole
 from toolbox_native_excel import load_value_workbook
 from toolbox_platform import open_path
 from toolbox_native_domain import invoke as _invoke_domain, backend_mode, with_native_session
@@ -1088,161 +1083,16 @@ def generate_batch(xlsx_paths, output_dir):
     return [result for _, _, result, _ in iter_batch_reports(xlsx_paths, output_dir, generate_report)]
 
 
-class ReportApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("电力交易出清分析")
-        self.root.geometry("860x620")
-        self.files = []
-        self.output_dir = tk.StringVar(value=str(DEFAULT_OUTPUT_DIR))
-        self.status = tk.StringVar(value="请选择一个或多个 Excel 文件。")
-        self._build_ui()
-
-    def _build_ui(self):
-        frame = ttk.Frame(self.root, padding=16)
-        frame.pack(fill="both", expand=True)
-
-        title = ttk.Label(frame, text="电力交易出清分析", font=("Microsoft YaHei UI", 16, "bold"))
-        title.pack(anchor="w", pady=(0, 14))
-
-        toolbar = ttk.Frame(frame)
-        toolbar.pack(fill="x")
-        FileSelectButton(toolbar, text="添加文件", command=self.add_files).pack(side="left")
-        ttk.Button(toolbar, text="移除选中", command=self.remove_selected).pack(side="left", padx=(8, 0))
-        ttk.Button(toolbar, text="清空列表", command=self.clear_files).pack(side="left", padx=(8, 0))
-
-        list_frame = ttk.Frame(frame)
-        list_frame.pack(fill="both", expand=True, pady=(12, 12))
-        self.listbox = tk.Listbox(list_frame, selectmode=tk.EXTENDED, font=("Consolas", 10))
-        self.listbox.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview)
-        scrollbar.pack(side="right", fill="y")
-        self.listbox.configure(yscrollcommand=scrollbar.set)
-
-        output_frame = ttk.LabelFrame(frame, text="输出目录", padding=12)
-        output_frame.pack(fill="x")
-        ttk.Entry(output_frame, textvariable=self.output_dir).pack(side="left", fill="x", expand=True)
-        FileSelectButton(output_frame, text="选择目录", command=self.choose_output_dir).pack(side="left", padx=(8, 0))
-
-        action_frame = ttk.Frame(frame)
-        action_frame.pack(fill="x", pady=(14, 8))
-        self.run_button = ttk.Button(action_frame, text="开始分析", command=self.run_batch)
-        self.run_button.pack(side="left")
-        ttk.Button(action_frame, text="打开输出目录", command=self.open_output_dir).pack(side="left", padx=(8, 0))
-
-        self.log_console = LogConsole(frame, module="电力交易分析", compact=True, show_status=False)
-        self.log_console.pack(fill="x", pady=(8, 0))
-
-        status_bar = ttk.Label(frame, textvariable=self.status, foreground="#475467")
-        status_bar.pack(anchor="w", pady=(10, 0))
-
-    def add_files(self):
-        paths = filedialog.askopenfilenames(
-            title="选择出清 Excel 文件",
-            filetypes=[("Excel 文件", "*.xlsx"), ("所有文件", "*.*")],
-        )
-        if not paths:
-            return
-        existing = {str(path) for path in self.files}
-        for path in paths:
-            if path not in existing:
-                self.files.append(pathlib.Path(path))
-                self.listbox.insert(tk.END, path)
-        self.status.set(f"已选择 {len(self.files)} 个文件。")
-
-    def remove_selected(self):
-        selected = list(self.listbox.curselection())
-        if not selected:
-            return
-        for index in reversed(selected):
-            del self.files[index]
-            self.listbox.delete(index)
-        self.status.set(f"剩余 {len(self.files)} 个文件。")
-
-    def clear_files(self):
-        self.files.clear()
-        self.listbox.delete(0, tk.END)
-        self.status.set("文件列表已清空。")
-
-    def choose_output_dir(self):
-        path = filedialog.askdirectory(title="选择输出目录", initialdir=self.output_dir.get())
-        if path:
-            self.output_dir.set(path)
-
-    def open_output_dir(self):
-        path = pathlib.Path(self.output_dir.get())
-        open_directory(path)
-
-    def append_log(self, text):
-        self.log_console.append(text)
-
-    def run_batch(self):
-        if not self.files:
-            messagebox.showwarning("没有文件", "请先添加至少一个 Excel 文件。")
-            return
-        output_dir = pathlib.Path(self.output_dir.get())
-        files = list(self.files)
-        try:
-            plan_batch_outputs(files, output_dir)
-        except ValueError as exc:
-            messagebox.showerror("输出文件冲突", str(exc))
-            return
-        output_dir.mkdir(parents=True, exist_ok=True)
-        self.run_button.configure(state="disabled")
-        self.status.set("正在生成报告，请稍候...")
-        self.log_console.begin()
-        self.append_log(f"开始批量分析，共 {len(self.files)} 个文件。")
-        threading.Thread(target=self._run_batch_worker, args=(files, output_dir), daemon=True).start()
-
-    def _run_batch_worker(self, files, output_dir):
-        success = []
-        errors = []
-        for path, out_path, _, error in iter_batch_reports(files, output_dir, generate_report, continue_on_error=True):
-            if error is None:
-                success.append(out_path)
-                self.root.after(0, self.append_log, f"完成：{path.name} -> {out_path.name}")
-            else:
-                errors.append((path, error))
-                self.root.after(0, self.append_log, f"失败：{path.name} -> {error}")
-        self.root.after(0, self._finish_batch, success, errors)
-
-    def _finish_batch(self, success, errors):
-        self.run_button.configure(state="normal")
-        if errors:
-            self.status.set(f"完成 {len(success)} 个，失败 {len(errors)} 个。")
-            messagebox.showwarning("部分完成", f"成功 {len(success)} 个，失败 {len(errors)} 个。请查看日志。")
-        else:
-            self.status.set(f"全部完成，共生成 {len(success)} 个报告。")
-            messagebox.showinfo("完成", f"已生成 {len(success)} 个报告。")
-
-
-def launch_gui():
-    root = tk.Tk()
-    try:
-        root.iconbitmap(default="")
-    except Exception:  # noqa: BLE001
-        pass
-    ttk.Style().theme_use("vista")
-    ReportApp(root)
-    root.mainloop()
-
-
 def parse_args():
     parser = argparse.ArgumentParser(description="电力交易出清分析报告生成器")
-    parser.add_argument("xlsx", nargs="*", help="一个或多个 Excel 文件路径")
+    parser.add_argument("xlsx", nargs="+", help="一个或多个 Excel 文件路径")
     parser.add_argument("--output-dir", help="批量输出目录")
     parser.add_argument("--output", help="单文件输出 HTML 路径")
-    parser.add_argument("--no-gui", action="store_true", help="强制命令行模式")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    if not args.no_gui and not args.xlsx:
-        launch_gui()
-        return
-    if not args.xlsx:
-        raise SystemExit("命令行模式下至少传入一个 Excel 文件。")
     if len(args.xlsx) == 1:
         out_path = pathlib.Path(args.output) if args.output else DEFAULT_OUTPUT_DIR / DEFAULT_OUTPUT_NAME
         result = generate_report(args.xlsx[0], out_path=out_path)

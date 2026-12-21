@@ -281,6 +281,7 @@ class ReleaseTests(unittest.TestCase):
                              f"source-{TAG[1:]}.json"):
                     (args.dist / name).write_bytes(b"fixture")
                 release_ci.collect(TAG, args)
+                self.assertIn("--gpui", run.call_args.args[0])
                 self.assertEqual(run.call_args.args[0][-2:], ["--patch", updates / PATCH])
                 self.assertTrue((args.output / PATCH).is_file())
 
@@ -395,6 +396,24 @@ $build = Join-Path $env:TOOLBOX_FIXTURE 'packaging/windows/build.ps1'
             accept_installer.require_inventory({"stale": 1, "same-name": 3},
                                                {"missing": 2, "same-name": 4}, "覆盖升级")
         accept_installer.require_inventory({"same": 1}, {"same": 1}, "覆盖升级")
+
+    def test_installer_smoke_uses_the_requested_host(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(subprocess, "run") as run:
+            installation = Path(directory)
+            executable = installation / "electricity-toolbox.exe"
+            with self.assertRaisesRegex(RuntimeError, "缺少 GPUI 主程序"):
+                accept_installer.smoke_installation(installation, gpui=True)
+            run.assert_not_called()
+
+            executable.touch()
+            smoke = accept_installer.ROOT / "tools/smoke_windows_payload.py"
+            command = [sys.executable, smoke, installation / "payload"]
+            accept_installer.smoke_installation(installation, gpui=True)
+            run.assert_called_once_with(command + ["--gpui-exe", executable], check=True, timeout=600)
+
+            run.reset_mock()
+            accept_installer.smoke_installation(installation, gpui=False)
+            run.assert_called_once_with(command, check=True, timeout=600)
 
     def test_real_nsis_preinstall_removes_payload_and_preserves_user_files(self):
         nsis = Path(os.environ.get("TOOLBOX_MAKENSIS") or Path(os.environ["LOCALAPPDATA"]) / "tauri/NSIS/makensis.exe")

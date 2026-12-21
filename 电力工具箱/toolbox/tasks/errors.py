@@ -62,7 +62,7 @@ class UserFacingError:
 
 def classify_error(exc: BaseException, output: str = "") -> UserFacingError:
     import re
-    from toolbox_log_console import explain_error, redact
+    from toolbox_errors import explain_error, redact
     from toolbox_qingneng_login import LoginError
 
     detail = getattr(exc, "error_detail", {})

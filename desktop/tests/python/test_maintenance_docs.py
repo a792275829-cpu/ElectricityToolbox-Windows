@@ -92,9 +92,10 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         )
 
     def test_project_structure_covers_all_catalog_tool_ids(self):
-        catalog_text = (ROOT / "电力工具箱/toolbox/catalog.py").read_text(encoding="utf-8")
-        tool_ids = re.findall(r'ToolDescriptor\(\s*"([^"]+)"', catalog_text)
-        self.assertGreaterEqual(len(tool_ids), 1, "Failed to parse ToolDescriptor entries from catalog.py")
+        catalog_text = (ROOT / "电力工具箱/toolbox/tool_metadata.py").read_text(encoding="utf-8")
+        tool_ids = re.findall(r'ToolMetadata\(\s*"([^"]+)"', catalog_text)
+        self.assertEqual(len(tool_ids), 16)
+        self.assertEqual(len(set(tool_ids)), 16)
         structure_text = (ROOT / "docs/project-structure.md").read_text(encoding="utf-8")
         missing = [tid for tid in tool_ids if f"`{tid}`" not in structure_text]
         self.assertEqual(
@@ -148,7 +149,7 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         docs = (ROOT / "docs/maintenance.md").read_text(encoding="utf-8")
         common = "./.github/actions/windows-toolchain"
         action = (ROOT / ".github/actions/windows-toolchain/action.yml").read_text(encoding="utf-8")
-        for step in ("npm --prefix desktop test", "--require-hashes -r packaging/windows/build-requirements.txt",
+        for step in ("working-directory: desktop/gpui", "cargo test --locked", "--require-hashes -r packaging/windows/build-requirements.txt",
                      "packaging/windows/runtime-win-x64.lock.txt", "tools/run_tests.py full --strict"):
             self.assertIn(step, action)
         for path in workflows.glob("*.yml"):
