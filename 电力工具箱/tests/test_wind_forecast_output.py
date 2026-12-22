@@ -100,12 +100,13 @@ class WindForecastOutputTests(unittest.TestCase):
 
             def run(command, *, cwd, check, env):
                 with mock.patch.dict("os.environ", env):
-                    record_task_output(outputs=(output,))
+                    record_task_output(artifacts={"thumbnail": output})
 
             with mock.patch.object(workflows.subprocess, "run", side_effect=run) as runner:
                 result = workflows.execute(paths, "wind-forecast", "run", {"run_date": "2026-10-25"})
             runner.assert_called_once()
             self.assertEqual(result["outputs"], [str(output.resolve())])
+            self.assertEqual(result["artifacts"]["thumbnail"], str(output.resolve()))
 
 
 if __name__ == "__main__":

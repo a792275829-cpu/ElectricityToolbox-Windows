@@ -134,22 +134,28 @@ def plan(paths, tool_id, action, p):
                 start_date=optional_start, create_backup=p["create_backup"],
                 overwrite=p["overwrite"]), paths.transaction_info_update_dir)]
     elif tool_id == "power-benefit":
-        workbooks = [required_path(p, key + "_workbook") for key in ("guihu", "tuolian", "haifeng") if p[key + "_selected"]]
-        if not workbooks:
+        stations = {"guihu": "归湖", "tuolian": "鮀莲", "haifeng": "海风"}
+        selected = {label: required_path(p, key + "_workbook")
+                    for key, label in stations.items() if p[key + "_selected"]}
+        if not selected:
             raise ValueError("请至少选择一个工作簿")
-        for path in workbooks:
-            if path.suffix.lower() != ".xlsx" or sum(station in path.name for station in ("归湖", "鮀莲", "海风")) != 1:
-                raise ValueError("文件名必须包含且仅包含归湖、鮀莲或海风中的一个名称，并使用 .xlsx 格式")
-        if any("海风" in path.name for path in workbooks) and optional_start is None:
+        for label, path in selected.items():
+            matches = {station for station in stations.values() if station in path.stem}
+            if path.suffix.lower() != ".xlsx" or matches != {label}:
+                raise ValueError(f"「{label}」请选择文件名仅标明该场站的 .xlsx 工作簿：{path.name}")
+        if "海风" in selected and optional_start is None:
             raise ValueError("海风覆盖更新必须填写开始日期")
-        return [(commands.power_benefit(paths, workbooks, day("end_date"), start_date=optional_start,
+        return [(commands.power_benefit(paths, list(selected.values()), day("end_date"), start_date=optional_start,
                 create_backup=p["create_backup"], overwrite=p["overwrite"], dry_run=action == "preview"),
                 paths.power_benefit_update_dir)]
     elif tool_id == "spot-price":
+        from toolbox_workbook_defaults import validate_spot_price_workbook_station
         selected = [(k, v) for k, v in [("guihu", "归湖"), ("tuolian", "鮀莲"), ("haifeng", "海风")] if p[k + "_selected"]]
         workbooks = {label: required_path(p, key + "_workbook") for key, label in selected}
         if len(set(workbooks.values())) != len(workbooks):
             raise ValueError("已选场站不能选择同一个工作簿")
+        for label, path in workbooks.items():
+            validate_spot_price_workbook_station(label, path)
         return [(commands.spot_price(paths, day("start_date"), day("end_date"), workbooks,
                 overwrite=p["overwrite"], create_backup=p["create_backup"], selected=tuple(workbooks)), paths.spot_price_update_dir)]
     elif tool_id == "daily-pdf-parser":
@@ -166,12 +172,13 @@ def plan(paths, tool_id, action, p):
         return [(commands.daily_pdf(paths, source, output, p["mode"]), paths.daily_pdf_parser_dir)]
     elif tool_id == "market-report":
         sources = [required_path(p, key) for key in ("day_report", "previous_report", "d2_report")]
-        # 报告日期由表单手动选择；只有旧存档载荷缺该字段时才回退到按 D 日收益表识别。
+        # GPUI 提交已识别的日期；没有日期的调用按 D 日收益表识别。
         if str(p.get("report_date", "")).strip():
             report_day = day("report_date")
         else:
             from .market_report_dates import report_date_from_day_report
             report_day = report_date_from_day_report(sources[0])
+        p["report_date"] = report_day.isoformat()
         command = [py, str(paths.market_report_runner), report_day.isoformat(),
                    "--day-report", str(sources[0]), "--previous-report", str(sources[1]), "--d2-report", str(sources[2])]
         if str(p.get("manual_market", "")).strip():
@@ -211,6 +218,8 @@ def plan(paths, tool_id, action, p):
             raise ValueError("汇总文件请保存在复盘目录根目录或目录之外")
         p["output_file"] = str(output)
         if action != "preview" and p["mode"] != "summary":
+            if not p.get("review_fingerprint"):
+                raise ValueError("请先预览上传文件并核对目标。")
             node_executable()
     elif tool_id == "private-batch-upload":
         files = selected_files(p)
@@ -232,6 +241,8 @@ def plan(paths, tool_id, action, p):
             indexes = [int(v.strip()) - 1 for v in str(p["selected_indexes"]).split(",")]
             if not indexes or min(indexes) < 0 or len(indexes) != len(set(indexes)):
                 raise ValueError("配置序号必须是不重复的正整数")
+            if not isinstance(json.loads(p.get("operation") or "{}"), dict):
+                raise ValueError("WPS 操作参数必须是对象")
     return []
 
 
@@ -291,20 +302,34 @@ def execute(paths, tool_id, action, p):
     elif tool_id == "summary-upload":
         from .review_classification import (apply_review_plan, missing_review_stations, plan_review_folder,
                                              review_upload_manifest)
-        source = Path(p["input_dir"]).expanduser()
+        from toolbox_workbook_commit import workbook_fingerprint
+        from hashlib import sha256
+        source = required_path(p, "input_dir", directory=True)
         output = Path(p["output_file"]).expanduser()
         review = plan_review_folder(source, logger=log, excluded=(output,))
+        current_output = "existing" if output.exists() else "new"
+        output_stamp = workbook_fingerprint(output) if p["mode"] != "upload" and output.is_file() else None
+        fingerprint = sha256(json.dumps(
+            [review.fingerprint, p["mode"], str(output), current_output, output_stamp],
+        ).encode()).hexdigest()
         if action == "preview":
+            groups = {}
+            for file, station, destination in review.files:
+                group = groups.setdefault(station, dict(unit=station, files=[]))
+                original = file.relative_to(review.source)
+                target = destination.relative_to(review.source)
+                group["files"].append(str(original) if original == target else f"{original} → {target}")
             return dict(
                 files=[[station, file.name] for file, station, _ in review.files],
-                review_fingerprint=review.fingerprint,
-                output_review="existing" if output.exists() else "new",
+                upload_preview=dict(source=p["input_dir"], mode=p["mode"], groups=list(groups.values())),
+                review_fingerprint=fingerprint,
+                output_file=str(output),
+                output_review=current_output,
             )
-        if p.get("review_fingerprint") and p["review_fingerprint"] != review.fingerprint:
-            raise ValueError("复盘文件已变化，请重新预览并确认。")
-        current_output = "existing" if output.exists() else "new"
         if p["mode"] != "upload" and p.get("output_review") and p["output_review"] != current_output:
             raise ValueError("汇总目标已变化，请重新核对。")
+        if p.get("review_fingerprint") and p["review_fingerprint"] != fingerprint:
+            raise ValueError("复盘文件或汇总目标已变化，请重新预览并确认。")
         if p["mode"] != "summary" and not review.files:
             raise ValueError("没有可上传文件，已停止。")
         prepared = apply_review_plan(review, logger=log)
@@ -323,7 +348,7 @@ def execute(paths, tool_id, action, p):
                             paths.private_uploader_dir)
         return dict(outputs=outputs, missing=list(missing))
     elif tool_id == "wps-writer":
-        return execute_wps(action, p, log)
+        return execute_wps(action, p, log, paths=paths)
     return dict(message="任务已完成")
 
 
@@ -336,11 +361,12 @@ def run_command(command, cwd, *, env=None):
         raise
 
 
-def execute_wps(action, p, log):
+def execute_wps(action, p, log, *, paths=None):
     from wps自动 import wps_operations as module
     from toolbox_wps_config import normalize_runtime_config
+    from . import wps_recovery
 
-    operation = json.loads(p.get("operation", "{}"))
+    operation = json.loads(p.get("operation") or "{}")
     if action == "inspect":
         method = operation.get("method")
         if method not in {"read_online_document_info", "read_online_ranges"}:
@@ -362,20 +388,31 @@ def execute_wps(action, p, log):
         return dict(message=status.message, state=status.state, started=result.get("started", False))
     mappings = []
     indexes = [int(v.strip()) - 1 for v in p["selected_indexes"].split(",")]
+    targets = wps_recovery.targets_for(config, indexes)
     for index in indexes:
-        if index >= len(config["configs"]):
-            raise ValueError("配置序号超出范围")
         row = config["configs"][index]
         for region in row["regions"]:
             mappings.append(module.MappingRow(**region, kdocs_url=row["kdocs_url"], local_file=row["local_file"],
                             source_type=row["source_type"], source_url=row["source_url"]))
-    prepared = module.prepare_mappings(mappings, browser_mode=mode, cdp_url=cdp, log=log)
-    if not prepared:
-        raise ValueError("所选配置没有写入区域")
     if action == "preview":
+        prepared = module.prepare_mappings(mappings, browser_mode=mode, cdp_url=cdp, log=log)
+        if not prepared:
+            raise ValueError("所选配置没有写入区域")
         return dict(message=f"共 {len(prepared)} 个写入区域，涉及 {len({v.kdocs_url for v in prepared})} 份目标表格。", regions=[dict(index=v.index, sheet=v.target_sheet, range=v.target_range, values=v.values) for v in prepared])
     overwrite = operation.get("overwrite", config["overwrite"])
     if type(overwrite) is not bool:
         raise ValueError("WPS 写入方式无效。")
-    warnings = module.run_prepared_writes(prepared, log, browser_mode=mode, cdp_url=cdp, overwrite=overwrite)
+    with wps_recovery.write_lock(paths):
+        batch = wps_recovery.plan_write(paths, targets, operation)
+        prepared = module.prepare_mappings(mappings, browser_mode=mode, cdp_url=cdp, log=log)
+        if not prepared or {item.kdocs_url for item in prepared} != targets.keys():
+            raise ValueError("每份目标表格都必须有可写入的区域。")
+        if "revision" not in batch:
+            wps_recovery.save_pending(paths, batch)
+        warnings = module.run_prepared_writes(
+            prepared, log, browser_mode=mode, cdp_url=cdp, overwrite=overwrite,
+            on_target_state=lambda url, state: wps_recovery.checkpoint(paths, batch, targets[url], state),
+        )
+        if paths is not None and all(target["state"] == "verified" for target in batch["targets"]):
+            wps_recovery.finish_pending(paths, batch["revision"])
     return dict(message=f"{len(prepared)} 个区域已保存，回读核对一致", warnings=warnings)

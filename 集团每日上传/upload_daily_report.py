@@ -1200,13 +1200,33 @@ def province_output_path(source_path: Path, run_date: str, *, output_dir: Path |
             raise ValueError("使用内置省内模板时必须指定输出目录。")
         new_name = f"广东-省内数据-{compact_date}.xlsx"
     target_path = (output_dir or source_path.parent) / new_name
+    check_province_output_unlocked(target_path)
+    if target_path.exists() and target_path.resolve() != source_path.resolve():
+        log(f"省内数据目标文件已存在，将覆盖：{target_path.name}")
+    return target_path
+
+
+def check_province_output_unlocked(target_path: Path) -> None:
     lock_path = target_path.with_name(f"~${target_path.name}")
     if lock_path.exists():
         raise RuntimeError(f"省内数据目标文件正在被 Excel 打开，请先关闭：{target_path.name}")
 
-    if target_path.exists() and target_path.resolve() != source_path.resolve():
-        log(f"省内数据目标文件已存在，将覆盖：{target_path.name}")
-    return target_path
+
+def commit_province_output(temporary, target_path, target_fingerprint, *, source_path, source_fingerprint):
+    from toolbox_workbook_commit import backup_workbook, assert_workbook_unchanged, workbook_commit_lock
+
+    with workbook_commit_lock((target_path,)):
+        check_province_output_unlocked(target_path)
+        assert_workbook_unchanged(source_path, source_fingerprint)
+        if target_fingerprint is not None:
+            assert_workbook_unchanged(target_path, target_fingerprint)
+            backup = backup_workbook(target_path)
+            assert_workbook_unchanged(target_path, target_fingerprint)
+            log(f"省内数据备份：{backup}")
+        elif target_path.exists():
+            raise RuntimeError("省内数据输出位置出现了其他文件，停止覆盖，请重新选择输出位置。")
+        check_province_output_unlocked(target_path)
+        os.replace(temporary, target_path)
 
 
 def replace_capacity_in_formula(formula: str, capacity_value: float) -> str:
@@ -1282,7 +1302,7 @@ def update_province_excel_for_upload(
         province_upload.path, run_date,
         output_dir=energy_upload.path.parent if province_upload.builtin_template else None,
     )
-    from toolbox_workbook_commit import backup_workbook, workbook_fingerprint, assert_workbook_unchanged, workbook_commit_lock
+    from toolbox_workbook_commit import workbook_fingerprint
     source_fingerprint = workbook_fingerprint(province_upload.path)
     same_target = target_path.resolve() == province_upload.path.resolve()
     target_fingerprint = (source_fingerprint if same_target else workbook_fingerprint(target_path)) if target_path.exists() else None
@@ -1352,16 +1372,8 @@ def update_province_excel_for_upload(
                 raise RuntimeError("省内数据保存后公式来源回读不一致。")
         finally:
             check.close()
-        with workbook_commit_lock((target_path,)):
-            assert_workbook_unchanged(province_upload.path, source_fingerprint)
-            if target_fingerprint is not None:
-                assert_workbook_unchanged(target_path, target_fingerprint)
-                backup = backup_workbook(target_path)
-                assert_workbook_unchanged(target_path, target_fingerprint)
-                log(f"省内数据备份：{backup}")
-            elif target_path.exists():
-                raise RuntimeError("省内数据输出位置出现了其他文件，停止覆盖，请重新选择输出位置。")
-            os.replace(temporary, target_path)
+        commit_province_output(temporary, target_path, target_fingerprint,
+                               source_path=province_upload.path, source_fingerprint=source_fingerprint)
     finally:
         workbook.close()
         if temporary is not None:
@@ -1454,6 +1466,7 @@ def run_api_upload(
     force: bool = False,
     province_id: str = DEFAULT_PROVINCE_ID,
     create_report: bool = True,
+    before_upload=None,
 ) -> None:
     target_date, uploads = prepare_upload_files(paths)
     log(f"本次上传日期：{target_date}")
@@ -1485,6 +1498,9 @@ def run_api_upload(
                     login_refreshed = True
                     uploads = update_province_excel_for_upload(context, target_date, uploads)
 
+                if before_upload is not None:
+                    checkpoint()
+                    before_upload(next(item.path for item in uploads if item.kind == "省内"))
                 for item in uploads:
                     log(f"- {UPLOAD_TYPES[item.kind]['name']}：{item.path}")
 

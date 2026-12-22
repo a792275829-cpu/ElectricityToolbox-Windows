@@ -35,9 +35,10 @@ class GroupUploadSafetyTests(unittest.TestCase):
         for day, capacity, expected in (("2026-11-02", 50000, 49900), ("2026-11-03", 60000, 39900)):
             energy = self.folder / f"广东-能销数据-{day.replace('-', '')}.xlsx"
             energy.write_bytes(b"isolated-energy")
-            def generate(paths, *, force):
+            def generate(paths, *, force, before_upload):
                 selected_day, uploads = module.prepare_upload_files(paths)
-                module.update_province_excel_for_upload(object(), selected_day, uploads)
+                output, _ = module.update_province_excel_for_upload(object(), selected_day, uploads)
+                before_upload(output.path)
             with (mock.patch.object(module, "run_api_upload", side_effect=generate),
                   mock.patch.object(module, "fetch_startup_max", return_value=20),
                   mock.patch.object(module, "fetch_capacity_average", return_value=capacity)):

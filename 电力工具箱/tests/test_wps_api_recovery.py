@@ -557,7 +557,11 @@ class WpsOverwriteConfigTests(unittest.TestCase):
 
         item = SimpleNamespace(index=1, kdocs_url='https://example.invalid/doc',
                                target_sheet='目标', target_range='A1', rows=1, cols=1, values=[[9]])
-        config = {'overwrite': False, 'configs': [{'regions': []}]}
+        config = {'overwrite': False, 'configs': [
+            {'kdocs_url': item.kdocs_url, 'regions': [
+                {'target_sheet': item.target_sheet, 'target_start': 'A1', 'target_end': 'A1'},
+            ]},
+        ]}
         result = {'saved': True, 'results': [{'index': 1, 'value': 9}]}
         with (mock.patch.object(module, 'prepare_mappings', return_value=[item]),
               mock.patch.object(module, 'write_to_wps', return_value=result) as write):

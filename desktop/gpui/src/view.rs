@@ -6,6 +6,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, UI_FONT_FAMILY,
 };
 use gpui_kit::component::input::Input;
+use std::path::Path;
 
 impl Pilot {
     pub fn open_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -664,9 +665,20 @@ impl Pilot {
                         .text_color(rgb(if failed { p.danger } else { p.muted }))
                         .child(message),
                 );
-            let result_outputs = rows(&task["result"]["outputs"]);
-            if !text(&task["result"]["thumbnail"]).is_empty() {
-                if let Some(path) = result_outputs.first().and_then(Value::as_str) {
+            if self.current == "wind-forecast" {
+                let thumbnail = task["result"]["artifacts"]["thumbnail"]
+                    .as_str()
+                    .or_else(|| {
+                        rows(&task["outputs"])
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .find(|path| {
+                                Path::new(path)
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                            })
+                    });
+                if let Some(path) = thumbnail {
                     let path = PathBuf::from(path);
                     strip = strip.child(
                         line()

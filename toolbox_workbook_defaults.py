@@ -9,6 +9,13 @@ from pathlib import Path
 from toolbox_file_dialogs import FileDialogState
 
 
+def validate_spot_price_workbook_station(station: str, path: Path) -> None:
+    aliases = {"归湖": ("归湖", "华归"), "鮀莲": ("鮀莲",), "海风": ("海风", "海上风电")}
+    conflicting = [name for name, markers in aliases.items()
+                   if name != station and any(marker in path.stem for marker in markers)]
+    if conflicting:
+        raise ValueError(f"「{station}」工作簿文件名包含其他场站标识（{'、'.join(conflicting)}）：{path.name}")
+
 def default_workbook_directory() -> Path:
     return Path.home() / "Desktop" / "日常工作"
 

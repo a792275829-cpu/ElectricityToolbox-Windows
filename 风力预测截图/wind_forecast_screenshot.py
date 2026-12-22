@@ -420,7 +420,7 @@ def main() -> int:
             return 0
         run_date = validate_date(args.date or datetime.now().strftime("%Y-%m-%d"))
         path = generate_screenshot(run_date, config)
-        record_task_output(outputs=(path,))
+        record_task_output(artifacts={"thumbnail": path})
         return 0
     except ForecastDataUnavailable as exc:
         reason = f"运行日期 {run_date}。原因：{exc}"

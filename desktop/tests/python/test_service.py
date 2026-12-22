@@ -251,6 +251,93 @@ class ServiceTaskTests(unittest.TestCase):
             result = execute_wps('inspect', dict(operation=json.dumps(operation)), lambda _: None)
         self.assertEqual(result, [[[1, 2]]])
         self.assertEqual(read.call_args.kwargs['requests'], requests)
+
+    def test_wps_partial_batch_checkpoints_and_requires_target_review(self):
+        from toolbox.workflows import execute_wps
+        from toolbox.wps_recovery import read_pending
+        from wps自动 import wps_operations
+
+        paths = self.service.paths
+        urls = [f'https://example.invalid/document/{index}' for index in range(3)]
+        config = {'configs': [
+            dict(name=f'测试 {index}', kdocs_url=url,
+                 regions=[dict(target_sheet='目标', target_start='A1', target_end='A1')])
+            for index, url in enumerate(urls)
+        ]}
+        values = dict(config=json.dumps(config), selected_indexes='1,2,3')
+        def prepare(mappings, **_):
+            return [wps_operations.PreparedMapping(
+                index, mapping.kdocs_url, 'source.xlsx', '来源', 'A1', '目标', 'A1', 'A1', 1, 1, [[1]],
+            ) for index, mapping in enumerate(mappings, 1)]
+
+        written = []
+        def write(url, group, *_args, **_kwargs):
+            pending = read_pending(paths)
+            self.assertEqual(pending['targets'][urls.index(url)]['state'], 'unknown')
+            self.assertNotIn(url, json.dumps(pending))
+            written.append(url)
+            if url == urls[1] and written.count(url) == 1:
+                raise RuntimeError('模拟保存中断')
+            return dict(saved=True, results=[dict(index=group[0].index, value=[[1]])])
+
+        def run(**override):
+            return execute_wps('run', dict(values, **override), lambda _: None, paths=paths)
+
+        with (patch.object(wps_operations, 'prepare_mappings', side_effect=prepare),
+              patch.object(wps_operations, 'write_to_wps', side_effect=write)):
+            with self.assertRaisesRegex(RuntimeError, '模拟保存中断'):
+                run()
+            pending = self.service.call('wps.recovery', {'config': config})
+            self.assertEqual([target['state'] for target in pending['targets']],
+                             ['verified', 'unknown', 'pending'])
+            self.assertEqual([target['indexes'] for target in pending['targets']], [[0], [1], [2]])
+            recovery = dict(revision=pending['revision'])
+            with self.assertRaisesRegex(ValueError, '尚未核对'):
+                run()
+            with self.assertRaisesRegex(ValueError, '已完成'):
+                run(selected_indexes='1', operation=json.dumps(recovery))
+            with self.assertRaisesRegex(ValueError, '结果不明'):
+                run(selected_indexes='2', operation=json.dumps(recovery))
+            run(selected_indexes='2', operation=json.dumps(dict(recovery, reviewed=True)))
+            with self.assertRaisesRegex(ValueError, '尚未核对'):
+                run(selected_indexes='3', operation=json.dumps(recovery))
+            run(selected_indexes='3', operation=json.dumps({'revision': read_pending(paths)['revision']}))
+        self.assertEqual(written, [urls[0], urls[1], urls[1], urls[2]])
+        self.assertIsNone(read_pending(paths))
+
+    def test_summary_upload_keeps_preview_through_prepare_and_rejects_changed_files(self):
+        from openpyxl import Workbook
+        from toolbox.workflows import execute
+
+        source = self.root / 'review'
+        source.mkdir()
+        file = source / '日前交易结果查询(2026-10-20).xlsx'
+        book = Workbook()
+        book.active.title = '海门#1机组'
+        book.save(file)
+        book.close()
+        tool = 'summary-upload'
+        values = dict(input_dir=str(source), mode='upload')
+        preview_values = validate(self.service.paths, tool, 'preview', values)
+        preview = execute(self.service.paths, tool, 'preview', preview_values)
+        [group] = preview['upload_preview']['groups']
+        self.assertEqual(group['unit'], '海门')
+        self.assertIn(str(Path('海门') / file.name), group['files'][0])
+        payload = dict(tool_id=tool, values=values, field_feedback=True)
+        with patch('toolbox.workflows.node_executable', return_value='node'):
+            response = self.service.call('prepare_task', payload)
+            self.assertIn('请先预览', response['field_error']['message'])
+            for key in ('review_fingerprint', 'output_review', 'output_file'):
+                values[key] = preview[key]
+            prepared = self.service.call('prepare_task', payload)['values']
+            self.assertEqual(prepared['review_fingerprint'], preview['review_fingerprint'])
+            copy = file.with_name('日前交易结果查询(2026-10-21).xlsx')
+            copy.write_bytes(file.read_bytes())
+            with self.assertRaisesRegex(ValueError, '重新预览'):
+                execute(self.service.paths, tool, 'run', prepared)
+        self.assertTrue(file.exists())
+        self.assertFalse((source / '海门').exists())
+
     def test_real_summary_workbook_values_and_formats_are_read_back(self):
         from openpyxl import Workbook, load_workbook
         source = self.root / 'review'
@@ -302,6 +389,35 @@ class ServiceTaskTests(unittest.TestCase):
 
 
 class CommandContracts(unittest.TestCase):
+    def test_market_report_uses_the_detected_workbook_date_when_omitted(self):
+        from datetime import date
+        from openpyxl import Workbook
+
+        with tempfile.TemporaryDirectory() as folder:
+            paths = ToolPaths(Path(folder))
+            file = paths.workspace / 'sample.xlsx'
+            book = Workbook()
+            book.active.title = '新快报'
+            book.active['A6'] = date(2026, 8, 21)
+            book.save(file)
+            book.close()
+            values = validate(paths, 'market-report', 'run', dict(
+                day_report=str(file), previous_report=str(file), d2_report=str(file)))
+            with patch('toolbox.market_report_dates.report_date_from_day_report') as identify:
+                command, _ = plan(paths, 'market-report', 'run', values)[0]
+            identify.assert_not_called()
+            self.assertEqual(values['report_date'], '2026-08-21')
+            self.assertEqual(command[2], '2026-08-21')
+
+    def test_mismatched_station_workbooks_are_rejected_before_execution(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = ToolPaths(Path(folder))
+            book = paths.workspace / '2026年分析表-鮀莲.xlsx'
+            book.touch()
+            for tool, action in [('power-benefit', 'preview'), ('spot-price', 'run')]:
+                with self.subTest(tool=tool), self.assertRaisesRegex(ValueError, '归湖.*鮀莲'):
+                    validate(paths, tool, action, dict(guihu_selected=True, guihu_workbook=str(book)))
+
     def test_transaction_optional_date_and_backup_flags_are_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
             workbook = Path(directory)/'book.xlsx'; workbook.touch()

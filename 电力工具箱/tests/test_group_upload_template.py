@@ -99,12 +99,13 @@ class GroupUploadTemplateTests(unittest.TestCase):
 
     def test_staging_copies_builtin_output_back_to_energy_folder(self):
         observed = []
-        def upload(paths, *, force):
+        def upload(paths, *, force, before_upload):
             self.assertFalse(force)
             observed.extend(paths)
             self.assertNotEqual(paths[1].parent, self.folder)
             self.assertEqual(paths[0], self.template)
-            self.update(paths)
+            before_upload(self.update(paths)[0].path)
+            self.assert_output(self.folder / "广东-省内数据-20261023.xlsx")
         with mock.patch.object(self.module, "run_api_upload", side_effect=upload):
             run_group_upload_with_staging(self.module, [self.energy], force=False, on_log=lambda _: None)
         self.assert_output(self.folder / "广东-省内数据-20261023.xlsx")
@@ -114,11 +115,11 @@ class GroupUploadTemplateTests(unittest.TestCase):
         from shutil import copy2
         province = self.folder / "广东-省内数据-20261022.xlsx"
         copy2(self.template, province)
-        def upload(paths, *, force):
+        def upload(paths, *, force, before_upload):
             self.assertEqual(paths[0], self.template)
             self.assertNotEqual(paths[1].parent, province.parent)
             self.assertTrue(self.module.prepare_upload_files(paths)[1][0].builtin_template)
-            self.update(paths)
+            before_upload(self.update(paths)[0].path)
         with mock.patch.object(self.module, "run_api_upload", side_effect=upload):
             run_group_upload_with_staging(self.module, [self.energy], force=False, on_log=lambda _: None)
         self.assert_output(self.folder / "广东-省内数据-20261023.xlsx")
@@ -129,6 +130,31 @@ class GroupUploadTemplateTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "正在被 Excel 打开"):
             self.update([self.energy])
         self.assertEqual(self.template.read_bytes(), self.original_template)
+
+    def test_staging_checks_lock_in_real_output_folder_before_upload(self):
+        (self.folder / "~$广东-省内数据-20261023.xlsx").touch()
+        with mock.patch.object(self.module, "run_api_upload") as upload:
+            with self.assertRaisesRegex(ValueError, "正在被 Excel 打开"):
+                run_group_upload_with_staging(self.module, [self.energy], force=False, on_log=lambda _: None)
+        upload.assert_not_called()
+        self.assertFalse((self.folder / "广东-省内数据-20261023.xlsx").exists())
+
+    def test_staging_preserves_output_created_during_preparation(self):
+        target = self.folder / "广东-省内数据-20261023.xlsx"
+        submit = mock.Mock()
+
+        def upload(paths, *, force, before_upload):
+            staged = self.update(paths)[0].path
+            target.write_bytes(b"external edit")
+            before_upload(staged)
+            submit()
+
+        with mock.patch.object(self.module, "run_api_upload", side_effect=upload):
+            with self.assertRaisesRegex(ValueError, "输出位置出现了其他文件"):
+                run_group_upload_with_staging(self.module, [self.energy], force=False, on_log=lambda _: None)
+        submit.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"external edit")
+        self.assertEqual(list(self.folder.glob(".province-*")), [])
 
     def test_builtin_output_cannot_be_written_to_resource_directory(self):
         with self.assertRaisesRegex(ValueError, "必须指定输出目录"):

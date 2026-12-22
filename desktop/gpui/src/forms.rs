@@ -148,7 +148,8 @@ impl Pilot {
         }
         if self.current == REPORT {
             let mut values = self.report.clone();
-            if !self.manual.is_null() {
+            values["report_date"] = json!(self.report_date);
+            if !self.report_date.is_empty() && !self.manual.is_null() {
                 values["manual_market"] = json!(self.manual.to_string());
             }
             return values;
@@ -165,6 +166,18 @@ impl Pilot {
                 })
                 .collect(),
         )
+    }
+
+    pub(crate) fn summary_preview(&self, values: &Value) -> Option<&Value> {
+        let task = rows(&self.tasks).iter().rev().find(|task| {
+            task["tool_id"] == "summary-upload" && task["action"] == "preview"
+        })?;
+        let result = &task["result"];
+        let preview = &result["upload_preview"];
+        (task["state"] == "succeeded"
+            && preview["source"] == values["input_dir"]
+            && preview["mode"] == values["mode"])
+            .then_some(result)
     }
 
     pub(crate) fn main_action(&self) -> &str {
@@ -1398,33 +1411,22 @@ impl Pilot {
     fn form_extras(&self, mut form: Div, p: Palette, cx: &Context<Self>) -> Div {
         let tool = self.current.as_str();
         if tool == "summary-upload" {
-            let preview = self
-                .recent()
-                .map(|task| &task["result"]["upload_preview"])
-                .unwrap_or(&Value::Null);
-            if preview["source"] == self.forms.value(tool, "input_dir", cx) {
+            if let Some(result) = self.summary_preview(&self.values(cx)) {
+                let preview = &result["upload_preview"];
+                if rows(&preview["groups"]).is_empty() {
+                    form = form.child("没有可上传文件。");
+                }
                 for group in rows(&preview["groups"]) {
                     form = form
-                        .child(format!(
-                            "{} · {}",
-                            text(&group["unit"]),
-                            text(&group["target"])
-                        ))
+                        .child(format!("上传单元 · {}", text(&group["unit"])))
                         .children(
                             rows(&group["files"])
                                 .iter()
                                 .map(|file| text(file).to_owned()),
                         );
-                    if !rows(&group["duplicates"]).is_empty() {
-                        form = form.child(format!(
-                            "同类文件可能覆盖：{}",
-                            rows(&group["duplicates"])
-                                .iter()
-                                .map(text)
-                                .collect::<Vec<_>>()
-                                .join("、")
-                        ));
-                    }
+                }
+                if preview["mode"] == "both" {
+                    form = form.child(format!("汇总输出 · {}", text(&result["output_file"])));
                 }
             }
         }
