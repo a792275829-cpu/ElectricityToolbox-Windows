@@ -3,6 +3,8 @@ from __future__ import annotations
 import shutil
 import tempfile
 from pathlib import Path
+from toolbox_storage import sync_file
+from toolbox_workbook_commit import workbook_fingerprint
 
 
 def copy_upload_file(source: Path, destination_dir: Path) -> Path:
@@ -14,8 +16,36 @@ def copy_upload_file(source: Path, destination_dir: Path) -> Path:
 
 def run_group_upload_with_staging(module, paths: list[Path], *, force: bool, on_log) -> None:
     target_date, original_uploads = module.prepare_upload_files(paths)
-    original_province = next((item for item in original_uploads if item.kind == "省内"), None)
+    original_province = next(item for item in original_uploads if item.kind == "省内")
     original_energy = next(item for item in original_uploads if item.kind == "能销")
+    source = original_province.path
+    try:
+        target = module.province_output_path(
+            source, target_date,
+            output_dir=original_energy.path.parent if original_province.builtin_template else None,
+        )
+        source_stamp = workbook_fingerprint(source)
+        target_stamp = (source_stamp if target.resolve() == source.resolve()
+                        else workbook_fingerprint(target) if target.exists() else None)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"省内工作簿检查失败，已停止上传：{exc}") from exc
+
+    def save_output(staged_output):
+        try:
+            with tempfile.NamedTemporaryFile(prefix=".province-", suffix=".xlsx", dir=target.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+            try:
+                shutil.copyfile(staged_output, temporary)
+                sync_file(temporary)
+                if workbook_fingerprint(temporary)[-1] != workbook_fingerprint(staged_output)[-1]:
+                    raise RuntimeError("省内数据复制后回读不一致。")
+                module.commit_province_output(temporary, target, target_stamp,
+                                              source_path=source, source_fingerprint=source_stamp)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"省内工作簿保存失败，已停止上传：{exc}") from exc
+        on_log(f"已将更新后的省内数据保存到原目录：{target}")
 
     with tempfile.TemporaryDirectory(prefix="electricity-group-upload-") as directory:
         staging_dir = Path(directory)
@@ -24,20 +54,4 @@ def run_group_upload_with_staging(module, paths: list[Path], *, force: bool, on_
             item.path if item.builtin_template else copy_upload_file(item.path, staging_dir)
             for item in original_uploads
         ]
-        _, staged_uploads = module.prepare_upload_files(staged_paths)
-        staged_province = next((item for item in staged_uploads if item.kind == "省内"), None)
-        staged_output = None
-        if staged_province:
-            output_options = {"output_dir": staging_dir} if staged_province.builtin_template else {}
-            staged_output = module.province_output_path(staged_province.path, target_date, **output_options)
-
-        module.run_api_upload(staged_paths, force=force)
-
-        if original_province is None or staged_output is None:
-            return
-
-        copied_output = copy_upload_file(
-            staged_output,
-            original_energy.path.parent if original_province.builtin_template else original_province.path.parent,
-        )
-        on_log(f"已将更新后的省内数据复制回原目录：{copied_output}")
+        module.run_api_upload(staged_paths, force=force, before_upload=save_output)

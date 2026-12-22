@@ -30,7 +30,7 @@ from toolbox_dates import parse_date_input
 from toolbox_credentials import apply_credentials
 from toolbox_excel_read import read_cell_snapshots
 from toolbox_file_dialogs import FileDialogState
-from toolbox_workbook_defaults import annual_workbook
+from toolbox_workbook_defaults import annual_workbook, validate_spot_price_workbook_station
 import toolbox_native_workbook as native_workbook
 from toolbox_native_domain import with_native_session
 from toolbox_cancellation import TaskCancelled, checkpoint
@@ -1055,6 +1055,8 @@ def update_spot_price_workbooks(
         raise ValueError("请至少选择一个更新场站。")
     if len({target.workbook.resolve() for target in targets}) != len(targets):
         raise ValueError("已选场站不能指向同一个工作簿。")
+    for target in targets:
+        validate_spot_price_workbook_station(target.key, target.workbook)
     collected = collect_target_prices(
         start_date, end_date, targets, config=config
     )

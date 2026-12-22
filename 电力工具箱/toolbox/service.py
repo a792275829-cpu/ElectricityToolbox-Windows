@@ -218,6 +218,10 @@ class ToolboxService:
             return f"确认将 {len(p.get('files') or [])} 个文件上传到「{p.get('unit', '')}」？"
         if tool_id == "group-upload" and action == "run":
             return "确认上传当前选择的数据文件？"
+        if tool_id == "wps-writer" and action == "run":
+            from .wps_recovery import describe_write
+            targets = describe_write(p)
+            return "确认写入以下 WPS 目标？" + (f"\n{targets}" if targets else "")
         if tool_id == "summary-upload" and action == "run":
             return "混放的日前、实时文件会先移入六个单元文件夹。确认继续归类" + ("并上传？" if action == "run" and p["mode"] != "summary" else "？")
         if tool_id == "daily-pdf-parser" and p["mode"] != "upload" and Path(p["output_path"]).exists():
@@ -275,7 +279,7 @@ class ToolboxService:
                 return dict(field_error=dict(field="", message=redact(str(error))))
             public_values = values
             catalog_tool = next((item for item in desktop_catalog(self.paths) if item["id"] == tool), None)
-            if catalog_tool is not None and params.get("field_feedback") is True:
+            if tool != "summary-upload" and catalog_tool is not None and params.get("field_feedback") is True:
                 public_values = {field["key"]: values[field["key"]] for field in catalog_tool["fields"]}
             return dict(values=public_values, confirmation=self.confirmation(tool, action, values))
         if method == "start":
@@ -313,13 +317,14 @@ class ToolboxService:
             from .wps_recovery import recovery_view
             return recovery_view(self.paths, params["config"])
         if method == "wps.review":
-            from .wps_recovery import finish_pending
+            from .wps_recovery import finish_pending, write_lock
             with self._lock:
                 if any(self._tasks.get(s.task_id) == "wps-writer" for s in self.registry.active_snapshots()):
                     raise ValueError("写入任务尚未结束。")
                 if params.get("reviewed") is not True:
                     raise ValueError("请先核对在线表格。")
-                finish_pending(self.paths, params.get("revision"))
+                with write_lock(self.paths):
+                    finish_pending(self.paths, params.get("revision"))
                 return True
         if method == "credentials.get":
             saved = CredentialStore(self.paths.workspace).load()

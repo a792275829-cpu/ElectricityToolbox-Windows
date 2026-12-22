@@ -206,7 +206,7 @@ def plan_review_folder(
     stamps = []
     for path in candidates:
         info = path.stat()
-        stamps.append((str(path), info.st_size, info.st_mtime_ns))
+        stamps.append((str(path), info.st_size, info.st_mtime_ns, _digest(path)))
     signature = json.dumps([str(source), stamps, [(str(p), s, str(d)) for p, s, d in planned]])
     return ReviewPlan(source, tuple(planned), folders, hashlib.sha256(signature.encode()).hexdigest())
 

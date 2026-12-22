@@ -1015,6 +1015,7 @@ def _verify_write_result(group: list[PreparedMapping], result: Any, overwrite: b
 
 def run_prepared_writes(
     prepared: list[PreparedMapping], log, *, browser_mode: str, cdp_url: str, overwrite: bool = True,
+    on_target_state=None,
 ) -> list[str]:
     if not prepared:
         raise ValueError("所选配置没有写入区域")
@@ -1030,6 +1031,8 @@ def run_prepared_writes(
     for document, (url, group) in enumerate(groups.items(), start=1):
         checkpoint()
         failure = f"第 {document} 份目标表格未能完成核对"
+        if on_target_state is not None:
+            on_target_state(url, "unknown")
         try:
             result = write_to_wps(url, group, log, browser_mode=browser_mode, cdp_url=cdp_url, overwrite=overwrite)
         except TaskCancelled:
@@ -1043,6 +1046,8 @@ def run_prepared_writes(
         warnings.extend(group_warnings)
         if errors:
             raise RuntimeError(f"{failure}。已确认 {confirmed}/{len(prepared)} 个区域。{'；'.join(errors)}")
+        if on_target_state is not None:
+            on_target_state(url, "verified")
         log(f"第 {document}/{len(groups)} 份目标表格已保存，{count} 个区域回读核对一致。")
     return warnings
 

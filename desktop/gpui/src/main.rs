@@ -427,7 +427,17 @@ impl Pilot {
         {
             return;
         }
-        let values = self.values(cx);
+        let mut values = self.values(cx);
+        if self.current == "summary-upload" && action == "run" && values["mode"] != "summary" {
+            let Some(preview) = self.summary_preview(&values) else {
+                self.error = "请先预览上传文件并核对目标。".into();
+                cx.notify();
+                return;
+            };
+            for key in ["review_fingerprint", "output_file", "output_review"] {
+                values[key] = preview[key].clone();
+            }
+        }
         if self.current == "group-upload"
             && action == "run"
             && text(&self.forms.value("group-upload", "_selection", cx)).is_empty()

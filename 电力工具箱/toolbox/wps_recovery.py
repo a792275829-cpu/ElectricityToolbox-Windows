@@ -1,18 +1,35 @@
 """Local write-ahead checkpoint for the desktop WPS writer. No cell values or URLs stored."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 from uuid import uuid4
 from urllib.parse import urlsplit
 
 from toolbox_credentials import write_private_json
+from toolbox_platform import directory_lock
 from toolbox_storage import data_path
 from toolbox_wps_config import normalize_runtime_config
 
 
 def _path(paths):
     return data_path(paths.workspace / ".toolbox" / "wps-pending.json")
+
+
+@contextmanager
+def write_lock(paths):
+    if paths is None:
+        yield
+        return
+    folder = _path(paths).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(directory_lock(folder))
+        except BlockingIOError as exc:
+            raise ValueError("WPS 写入或核对正在进行，请等待该操作结束。") from exc
+        yield
 
 
 def read_pending(paths):
@@ -120,6 +137,10 @@ def plan_write(paths, targets, operation):
 
 def checkpoint(paths, batch, target, state):
     target["state"] = state
+    save_pending(paths, batch)
+
+
+def save_pending(paths, batch):
     batch["revision"] = uuid4().hex
     if paths is not None:
         write_private_json(_path(paths), batch)
