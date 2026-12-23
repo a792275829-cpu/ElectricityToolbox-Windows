@@ -143,13 +143,17 @@ mod implementation {
         let host = target.join("electricity-toolbox.exe");
         if plan.is_gpui() {
             let service = home.join("app/电力工具箱/bin/toolbox-service.exe");
+            let python_service = target.join("payload/runtime/python/python.exe");
             let [host_process, service_process] = plan.processes.as_slice() else {
                 return Err("GPUI 更新需要主程序和业务服务两个进程".into());
             };
+            let service_image = normalized(&service_process.path)?;
+            let known_service = [service, python_service].iter()
+                .any(|image| normalized(image).is_ok_and(|path| path == service_image));
             if host_process.role != Some(ProcessRole::Host)
                 || service_process.role != Some(ProcessRole::Service)
                 || normalized(&host_process.path)? != normalized(&host)?
-                || normalized(&service_process.path)? != normalized(&service)? {
+                || !known_service {
                 return Err("GPUI 更新进程角色或程序位置无效".into());
             }
         } else if plan.processes.len() != 3 || plan.processes.iter().any(|p| p.role.is_some())

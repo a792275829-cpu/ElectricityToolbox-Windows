@@ -184,22 +184,84 @@ class DailyClearingFillTests(unittest.TestCase):
                 self.assertEqual(dict(((name, unit), values) for name, unit, values in data["rows"])[("分公司火电", None)][23], "559")
                 self.assertEqual(target.read_bytes(), before)
 
-    def test_huadu_is_excluded_from_renewable_totals(self):
+    def test_huadu_is_included_after_guihu_and_uses_same_renewable_logic(self):
         book = load_workbook(self.workbook_path)
         sheet = book["快报"]
         sheet["A35"] = "花都光伏"
-        for row, energy, price in [(32, 10, 100), (33, 20, 200), (34, 10, 300), (35, 50, 900)]:
+        for row, energy, price, real_e, real_p, online, fee, mech_inc, spot_inc in [
+            (31, 90, 589, 28, 317, 28, 334, 182, 160),
+            (32, 10, 100, 0, 0, 0, 1, 0, 1),
+            (33, 20, 200, 0, 0, 0, 4, 0, 4),
+            (34, 10, 300, 0, 0, 0, 3, 0, 3),
+            (35, 50, 900, 28, 317, 28, 11.3, 2.6, 8.8),
+        ]:
             sheet.cell(row, 7).value = energy
             sheet.cell(row, 8).value = price
-            sheet.cell(row, 14).value = energy * price / 1000
-            sheet.cell(row, 26).value = energy
-        sheet["G31"] = 90
+            sheet.cell(row, 9).value = real_e
+            sheet.cell(row, 10).value = real_p
+            sheet.cell(row, 11).value = online
+            sheet.cell(row, 13).value = 410
+            sheet.cell(row, 14).value = fee
+            sheet.cell(row, 15).value = mech_inc
+            sheet.cell(row, 16).value = 0
+            sheet.cell(row, 28).value = spot_inc
         book.save(self.workbook_path)
         book.close()
-        data = load_daily_clearing_inputs("2026-12-09", self.workbook_path)
+        data = load_daily_clearing_inputs("2026-12-22", self.workbook_path)
+        labels = [label for label, _, _ in data["rows"]]
+        self.assertEqual(labels[labels.index("归湖") + 1], "花都")
         rows = {label: values for label, _, values in data["rows"]}
-        self.assertNotIn("花都", rows)
-        self.assertEqual([rows["分公司新能源"][i] for i in (5, 6, 22, 24)], ["40", "200", "8", "200"])
+        # 分公司新能源行直接沿用快报合计，不再剔除花都重算
+        self.assertEqual([rows["分公司新能源"][i] for i in (5, 6, 7, 8, 22)], ["90", "589", "28", "317", "334"])
+        # 花都行按与其他新能源一致的列映射与公式取数：(11.3 - 2.6) / 28 * 1000 = 310.7 -> 311
+        self.assertEqual(
+            [rows["花都"][i] for i in (5, 6, 7, 8, 9, 11, 20, 21, 22, 23, 24)],
+            ["50", "900", "28", "317", "28", "3", "9", "9", "11", "311", "410"],
+        )
+
+        document = Document(LOCAL_TEMPLATE_PATH)
+        filled = fill_daily_clearing_table(document.tables[0], data["rows"])
+        self.assertEqual(filled, 12)
+        target = Path(self._directory.name) / "with_huadu.docx"
+        document.save(target)
+        saved_table = Document(target).tables[0]
+        guihu_idx = _document_row_index(saved_table, "归湖")
+        huadu_idx = _document_row_index(saved_table, "花都")
+        self.assertEqual(huadu_idx, guihu_idx + 1)
+        self.assertEqual(saved_table.cell(huadu_idx, 4).text.strip(), "50")
+        self.assertEqual(saved_table.cell(huadu_idx, 6).text.strip(), "28")
+        self.assertEqual(saved_table.cell(huadu_idx, 22).text.strip(), "311")
+        self.assertEqual(saved_table.cell(huadu_idx, 23).text.strip(), "410")
+
+    def test_old_workbook_without_huadu_clears_huadu_row_to_slash(self):
+        document = Document(LOCAL_TEMPLATE_PATH)
+        table = document.tables[0]
+        huadu_idx = _document_row_index(table, "花都")
+        self.assertIsNotNone(huadu_idx)
+        table.cell(huadu_idx, 6).text = "999"
+        fill_daily_clearing_table(table, self.data["rows"])
+        self.assertEqual(
+            [table.cell(huadu_idx, c).text.strip() for c in range(2, 24)],
+            ["/"] * 22,
+        )
+
+    def test_renewable_company_price_recomputes_when_huadu_div_zero_poisons_iferror(self):
+        book = load_workbook(self.workbook_path)
+        sheet = book["快报"]
+        sheet["A35"] = "花都光伏"
+        # 模拟 12.20 场景：花都日前电量为 0、日前电价为 #DIV/0!，源表分公司行公式 IFERROR(...,0) 返回 0
+        sheet.cell(31, 7).value = 40
+        sheet.cell(31, 8).value = 0
+        for row, energy, price in [(32, 10, 100), (33, 20, 200), (34, 10, 300), (35, 0, "#DIV/0!")]:
+            sheet.cell(row, 7).value = energy
+            sheet.cell(row, 8).value = price
+        book.save(self.workbook_path)
+        book.close()
+        data = load_daily_clearing_inputs("2026-12-20", self.workbook_path)
+        rows = {label: values for label, _, values in data["rows"]}
+        # (10*100 + 20*200 + 10*300) / 40 = 200
+        self.assertEqual(rows["分公司新能源"][6], "200")
+        self.assertEqual(rows["花都"][6], "/")
 
     def test_excel_errors_do_not_become_zero_anywhere_in_table(self) -> None:
         for error in ("#DIV/0!", "#VALUE!", "#N/A", None):

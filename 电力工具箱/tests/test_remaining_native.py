@@ -24,6 +24,37 @@ from gd_price_forecast.features import build_features, FORECAST_COLUMNS
 from gd_pdf_tool.parser import _unmix_bar_colors_python
 
 
+class NativeWriteFailureTests(unittest.TestCase):
+    def test_auto_write_failure_preserves_existing_workbook_and_does_not_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "output.xlsx"
+            original = Workbook()
+            original.active["A1"] = "原始数据"
+            original.active["B1"] = 0.125
+            original.active["B1"].number_format = "0.0%"
+            original.save(target)
+            new = Workbook()
+            new.active["A1"] = "新数据"
+            with (
+                patch.object(writer, "backend_mode", return_value="auto"),
+                patch.object(writer, "native_binary", return_value="helper.exe"),
+                patch.object(writer, "call", return_value={"written": True}),
+                patch.object(writer.ExcelWriter, "write_data", side_effect=OSError("写压缩包失败")),
+                patch.object(new, "save") as fallback,
+            ):
+                with self.assertRaisesRegex(OSError, "写压缩包失败"):
+                    writer.save_workbook(new, target)
+                fallback.assert_not_called()
+            reopened = load_workbook(target)
+            try:
+                self.assertEqual(reopened.active["A1"].value, "原始数据")
+                self.assertEqual(reopened.active["B1"].value, 0.125)
+                self.assertEqual(reopened.active["B1"].number_format, "0.0%")
+            finally:
+                reopened.close()
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+
 class IndexedAndFeatureTests(unittest.TestCase):
     def test_index_preserves_exact_longest_alias_and_containment_priority(self):
         nodes = ["宝安", "宝安站", "宝安换流站", "凤城", "凤城站", "徐闻开关站", "柘林电厂"]

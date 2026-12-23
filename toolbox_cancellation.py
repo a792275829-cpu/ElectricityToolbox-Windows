@@ -30,6 +30,9 @@ class CancellationToken:
     def cancel(self):
         self._event.set()
 
+    def wait(self, timeout=None):
+        return self._event.wait(timeout)
+
     def raise_if_cancelled(self):
         if self.cancelled:
             raise TaskCancelled("任务已取消")

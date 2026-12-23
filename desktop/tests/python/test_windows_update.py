@@ -32,6 +32,39 @@ class Response(io.BytesIO):
     def geturl(self):return self.url
 
 class WindowsChannelTests(unittest.TestCase):
+    def test_gpui_install_plan_identifies_bundled_python_service(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            install = directory / 'installed'
+            home = directory / 'home'
+            cache = directory / 'cache'
+            for path in (install, home, cache):
+                path.mkdir()
+            (install / 'electricity-toolbox.exe').touch()
+            installer = cache / 'verified.exe'
+            installer.write_bytes(PAYLOAD)
+            updater = WindowsUpdater('0.1.21')
+            release = SimpleNamespace(version='v0.1.22')
+            updater.downloaded = (release.version, installer, hashlib.sha256(PAYLOAD).hexdigest())
+            with (
+                patch.dict(os.environ, {'TOOLBOX_INSTALL_ROOT': str(install),
+                                        'TOOLBOX_APP_HOME': str(home), 'TOOLBOX_HOST_PID': '11'}),
+                patch('windows_update.shutil.copy2'),
+                patch('windows_update.unblock_file'),
+                patch('windows_update.subprocess.Popen') as launch,
+                patch.object(updater, '_status', return_value={'state': 'ready'}),
+            ):
+                launch.return_value.poll.return_value = None
+                self.assertTrue(updater.prepare_install(release, installer,
+                                                       gpui_ping={'engine': 'python', 'protocol': 3, 'pid': 22}))
+            plan = json.loads((cache / 'plan.json').read_text(encoding='utf-8'))
+            self.assertEqual(plan['schema'], 3)
+            service = plan['processes'][1]
+            self.assertEqual((service['pid'], service['role']), (22, 'service'))
+            self.assertEqual(Path(service['path']), install.resolve() / 'payload/runtime/python/python.exe')
+
     def test_gpui_worker_waits_for_reservation_and_commit(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

@@ -138,14 +138,6 @@ impl Backend {
 
     pub fn is_disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Acquire)
-            || self
-                .child
-                .lock()
-                .unwrap()
-                .try_wait()
-                .ok()
-                .flatten()
-                .is_some()
     }
 
     pub fn request(&self, method: &str, params: Value) -> Result<Value, String> {

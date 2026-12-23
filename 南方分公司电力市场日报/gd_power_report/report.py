@@ -451,7 +451,7 @@ def _classify_appendix_rows(
                 else []
             )
             if compact_chinese_text in {
-                "日前出清", "当日合计", "汕头海风", "鮀莲光伏", "𬶍莲光伏", "归湖光伏", "实时偏差"
+                "日前出清", "当日合计", "汕头海风", "鮀莲光伏", "𬶍莲光伏", "归湖光伏", "花都光伏", "实时偏差"
             }:
                 cell["wrap_parts"] = [compact_chinese_text]
             elif compact_chinese_text == "分公司火电":

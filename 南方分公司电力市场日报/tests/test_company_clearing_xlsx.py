@@ -615,6 +615,71 @@ def haimen_recap_sheet(
     return sheet
 
 
+class RenewableAppendixTests(unittest.TestCase):
+    def test_huadu_uses_new_sheet_values_and_guihu_format(self):
+        from gd_power_report.report import _prepare_appendix_for_display
+
+        for separate, hidden in ((False, False), (False, True), (True, False)):
+            with self.subTest(separate=separate, hidden=hidden):
+                book = openpyxl.Workbook()
+                sheet = book.active
+                sheet.title = "新快报" if separate else "新"
+                source = book.create_sheet("新") if separate else sheet
+                sheet["A2"] = "2026-12-01"
+                source["A7"] = "2026-12-01"
+                sheet.merge_cells("A34:B34")
+                sheet["A34"] = "归湖光伏"
+                sheet["K34"].number_format = "0%"
+                sheet["K34"].font = openpyxl.styles.Font(bold=True)
+                row = 43 if separate else 35
+                source.cell(row - 1, 1, "归湖光伏")
+                source.cell(row, 1, "花都光伏")
+                source.cell(row, 3, 0)
+                source.cell(row, 11, 0.23)
+                source.cell(row, 17, -7)
+                sheet["C34"] = -1
+                sheet["C34"].number_format = "0;[Red]-0"
+                sheet["Q34"] = 1
+                sheet["Q34"].number_format = "0;[Red]-0"
+                source.row_dimensions[row].hidden = hidden
+                table = MODULE._day_appendix_model(sheet, "A32:Q35", [])
+                block = _prepare_appendix_for_display(
+                    table, "day_ahead", source_faithful_day_recap=True
+                )["blocks"][0]
+                rows = block["rows"]
+                self.assertEqual(sum(r["cells"][0]["value"] == "花都光伏" for r in rows), 1)
+                cells = rows[3]["cells"]
+                self.assertEqual(cells[0]["wrap_parts"], ["花都光伏"])
+                self.assertEqual(cells[0]["colspan"], 2)
+                self.assertEqual([cells[i]["value"] for i in (1, 9, 15)], ["0", "23%", "-7"])
+                self.assertEqual(cells[9]["style"], rows[2]["cells"][9]["style"])
+                self.assertNotIn("color:#FF0000", cells[1]["style"])
+                self.assertIn("color:#FF0000", cells[15]["style"])
+
+    def test_huadu_is_not_borrowed_without_a_matching_source_date(self):
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet.title = "新快报"
+        sheet["A6"] = "2026-12-01"
+        sheet["A34"] = "归湖光伏"
+        source = book.create_sheet("新")
+        source["A34"] = "归湖光伏"
+        source["A35"] = "花都光伏"
+        for source_date in (None, "2026-11-30"):
+            with self.subTest(source_date=source_date):
+                source["A6"] = source_date
+                table = MODULE._day_appendix_model(sheet, "A34:Q35", [])
+                self.assertEqual([r["cells"][0]["value"] for r in table["rows"]], ["归湖光伏", ""])
+
+    def test_old_template_keeps_notes_after_guihu(self):
+        sheet = openpyxl.Workbook().active
+        sheet.title = "新"
+        sheet["A34"] = "归湖光伏"
+        sheet["A35"] = "备注：说明"
+        table = MODULE._day_appendix_model(sheet, "A34:Q35", [])
+        self.assertEqual([r["cells"][0]["value"] for r in table["rows"]], ["归湖光伏", "备注：说明"])
+
+
 class HaimenSixUnitTests(unittest.TestCase):
     """海门 5、6 号机加入后，出清情况表与策略盈亏都不再按 4 台机组写死。"""
 

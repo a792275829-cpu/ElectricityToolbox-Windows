@@ -36,7 +36,7 @@ pub fn plain(path:&Path)->Result<fs::Metadata,String> {
     if info.file_attributes()&0x400!=0 || !(info.is_file() || info.is_dir()) {return Err("Windows 更新目录包含链接或特殊文件".into());}
     Ok(info)
 }
-fn managed(name:&str)->bool {matches!(name,"electricity-toolbox.exe"|"WebView2Loader.dll"|"uninstall.exe"|"payload") || name.starts_with("payload/")}
+fn managed(name:&str)->bool {matches!(name,"electricity-toolbox.exe"|"webview2loader.dll"|"uninstall.exe"|"payload") || name.starts_with("payload/")}
 fn validate(entries:&BTreeMap<String,Entry>)->Result<(),String> {
     if entries.is_empty() || entries.len()>100_000{return Err("Windows 文件清单大小无效".into());}
     let mut keys=HashSet::new();let mut total=0u64;

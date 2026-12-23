@@ -124,6 +124,17 @@ class DesktopUIRpcTests(unittest.TestCase):
         with patch.object(self.service.registry, "snapshot", return_value=snap):
             retried = self.service.call("task.retry", {"task_id": "t1"})
         self.assertEqual(retried["tool_id"], "online-energy")
+        cancelled = TaskSnapshot(task_id="t3", name="已取消", state=TaskState.CANCELLED, replay=snap.replay)
+        pending = TaskSnapshot(task_id="t4", name="待核对", state=TaskState.FAILED, replay=snap.replay,
+                               pending_verification=True)
+        external = TaskSnapshot(task_id="t5", name="上传", state=TaskState.FAILED,
+                                replay={"tool_id": "group-upload", "action": "run", "values": {}})
+        with patch.object(self.service.registry, "snapshot", return_value=cancelled):
+            self.assertEqual(self.service.call("task.retry", {"task_id": "t3"}), retried)
+        for blocked in (pending, external):
+            with patch.object(self.service.registry, "snapshot", return_value=blocked):
+                with self.assertRaisesRegex(ValueError, "请先核对"):
+                    self.service.call("task.retry", {"task_id": blocked.task_id})
 
         wps_snap = TaskSnapshot(
             task_id="t2",
@@ -163,6 +174,57 @@ class DesktopUIRpcTests(unittest.TestCase):
             self.service.call("wps.review", {"revision": "rev-1", "reviewed": True})
         )
         self.assertFalse(pending.exists())
+
+    def test_report_match_ignores_non_workbook_form_values(self) -> None:
+        """GPUI passes the full report form values (including boolean checkboxes) as paths."""
+        from datetime import date
+
+        downloads = self.data_root / "downloads"
+        downloads.mkdir(parents=True, exist_ok=True)
+        day_ahead = downloads / "2026.12.23出清情况.xlsx"
+        online = downloads / "2026.12.22出清情况.xlsx"
+        stale_daily = downloads / "2026.12.20出清情况.xlsx"
+        for file_path in (day_ahead, online, stale_daily):
+            file_path.write_bytes(b"placeholder")
+
+        fake_scan = {
+            date(2026, 12, 23): day_ahead,
+            date(2026, 12, 22): online,
+        }
+        with patch("toolbox.file_rules.scan_clearing_files", return_value=fake_scan):
+            result = self.service.call(
+                "ui.report.match",
+                {
+                    "report_date": "2026/12/23",
+                    "paths": {
+                        "report_date": "2026/12/23",
+                        "online_workbook": "",
+                        "day_ahead_workbook": "",
+                        "daily_workbook": str(stale_daily),
+                        "template_report": str(downloads / "2026.12.19模板.docx"),
+                        "fetch_data": True,
+                        "generate_word": True,
+                    },
+                },
+            )
+
+        self.assertEqual(result["day"], "2026-12-23")
+        self.assertEqual(
+            result["matched"],
+            {
+                "online_workbook": str(online),
+                "day_ahead_workbook": str(day_ahead),
+            },
+        )
+        self.assertEqual(
+            result["existing"],
+            {
+                "daily_workbook": {
+                    "path": str(stale_daily),
+                    "date": "2026-12-20",
+                }
+            },
+        )
 
 
 if __name__ == "__main__":

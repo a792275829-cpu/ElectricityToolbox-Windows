@@ -43,6 +43,8 @@ class DesktopService(ToolboxService):
             self.emit(dict(event=dict(kind="task-finished", name=snapshot.name, state=snapshot.state.value)))
 
     def call(self, method, params):
+        if method == "ping":
+            return dict(super().call(method, params), engine="python")
         if method == "health.startup":
             return {"version": self.updater.current}
         if method == "updates.reserve":
@@ -115,6 +117,9 @@ class DesktopService(ToolboxService):
                     class CancelEvent:
                         def is_set(self):
                             return token.cancelled
+
+                        def wait(self, timeout=None):
+                            return token.wait(timeout)
                     path = self.updater.download(release, CancelEvent(),
                         lambda fraction: emit(TaskEvent("", TaskEventKind.PROGRESS, progress=fraction)))
                     return dict(message="更新镜像已准备并校验，即将自动安装。", outputs=[str(path)])

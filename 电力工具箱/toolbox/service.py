@@ -185,16 +185,21 @@ class ToolboxService:
                 and not snapshot.pending_verification
                 and not is_external_submission(replay.get("tool_id"), replay.get("action"), replay.get("values") or {}))
 
-    def retry_request(self, task_id, *, confirmed=False):
+    def _retry_replay(self, task_id):
         try:
             snapshot = self.registry.snapshot(task_id)
         except KeyError:
             raise ValueError("找不到该任务的运行记录。") from None
         if snapshot.state not in {TaskState.FAILED, TaskState.CANCELLED} or not snapshot.replay:
             raise ValueError("该任务没有可重试的运行参数。")
+        if snapshot.replay.get("tool_id") == "wps-writer" and snapshot.replay.get("action", "run") == "run":
+            raise ValueError("不能整批重试，请返回 WPS 写入工具核对各目标结果。")
         if not self._retry_available(snapshot):
             raise ValueError("请先核对目标系统中的记录，再从所属工具重新核对并提交。")
-        return dict(snapshot.replay, request_id=uuid4().hex, confirmed=confirmed)
+        return snapshot.replay
+
+    def retry_request(self, task_id, *, confirmed=False):
+        return dict(self._retry_replay(task_id), request_id=uuid4().hex, confirmed=confirmed)
 
     def retry(self, task_id, *, confirmed=False):
         return self.start(self.retry_request(task_id, confirmed=confirmed))
@@ -303,15 +308,7 @@ class ToolboxService:
         if method == "task.retry":
             with self._lock:
                 task_id = str(params.get("task_id", ""))
-                try:
-                    snapshot = self.registry.snapshot(task_id)
-                except KeyError:
-                    raise ValueError("找不到该任务的运行记录。") from None
-                replay = snapshot.replay or {}
-                if replay.get("tool_id") == "wps-writer" and replay.get("action", "run") == "run":
-                    raise ValueError("不能整批重试，请返回 WPS 写入工具核对各目标结果。")
-                if not replay or snapshot.state != TaskState.FAILED:
-                    raise ValueError("只能重试有原始参数的失败任务")
+                replay = self._retry_replay(task_id)
                 return dict(tool_id=replay["tool_id"], action=replay.get("action", "run"), values=replay.get("values", {}))
         if method == "wps.recovery":
             from .wps_recovery import recovery_view

@@ -372,12 +372,15 @@ class DesktopUI:
             )
 
         if method == "ui.report.match":
-            day = normalize_date_input(params["report_date"])
+            day = normalize_date_input(str(params.get("report_date", "")))
             matched = self.service.call("auto_match", {"tool_id": "report", "report_date": day})
+            paths = params.get("paths") if isinstance(params.get("paths"), dict) else {}
             existing = {
                 field: dict(path=path, date=parsed.isoformat())
-                for field, path in params.get("paths", {}).items()
-                if path and (parsed := clearing_file_date(Path(path)))
+                for field in ("online_workbook", "day_ahead_workbook", "daily_workbook")
+                if isinstance((path := paths.get(field)), str)
+                and path.strip()
+                and (parsed := clearing_file_date(Path(path)))
             }
             return dict(day=day, matched=matched, existing=existing)
 

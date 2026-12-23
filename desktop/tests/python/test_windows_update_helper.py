@@ -99,10 +99,11 @@ class WindowsHelperTests(unittest.TestCase):
             except PermissionError:
                 if time.monotonic()>=deadline:raise
                 time.sleep(.02)
-    def children(self, *, gpui=False):
+    def children(self, *, gpui=False, python_service=False):
         host = self.target/'electricity-toolbox.exe'
         if gpui:
-            service = self.home/'app/电力工具箱/bin/toolbox-service.exe'
+            service = (self.target/'payload/runtime/python/python.exe' if python_service
+                       else self.home/'app/电力工具箱/bin/toolbox-service.exe')
             service.parent.mkdir(parents=True)
             shutil.copy2(SERVICE, service)
             paths = (host, service)
@@ -121,10 +122,11 @@ class WindowsHelperTests(unittest.TestCase):
         path=self.cache/'status.json'
         try:return json.loads(path.read_text(encoding='utf-8'))
         except (OSError,ValueError):return {}
-    def launch(self,kind='good',*,gpui=False,**changes):
+    def launch(self,kind='good',*,gpui=False,python_service=False,**changes):
         installer=self.cache/'installer.exe';shutil.copy2(self.installers[kind],installer)
         plan=dict(schema=3 if gpui else 1,installer=str(installer),sha256=hashlib.sha256(installer.read_bytes()).hexdigest(),size=installer.stat().st_size,
-                  version='9.0.1',target_dir=str(self.target),app_home=str(self.home),processes=self.children(gpui=gpui),token='test-owned',wait_timeout_ms=2000)
+                  version='9.0.1',target_dir=str(self.target),app_home=str(self.home),
+                  processes=self.children(gpui=gpui,python_service=python_service),token='test-owned',wait_timeout_ms=2000)
         plan.update(changes);(self.cache/'plan.json').write_text(json.dumps(plan),encoding='utf-8')
         self.helper=subprocess.Popen([str(SERVICE),'--windows-update-helper',str(self.cache/'plan.json')],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
         deadline=time.monotonic()+5
@@ -158,6 +160,14 @@ class WindowsHelperTests(unittest.TestCase):
         self.commit()
         self.assertEqual(self.status()['state'], 'succeeded', self.status())
         self.assertEqual(self.status()['mode'], 'full')
+        self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
+
+    def test_gpui_helper_accepts_owned_process_at_bundled_python_path(self):
+        self.launch(gpui=True, python_service=True)
+        (self.cache/'decision.json').write_text(json.dumps({'token':'test-owned','action':'abort'}))
+        self.helper.wait(timeout=8)
+        self.assertEqual(self.status()['state'], 'aborted')
+        self.assertTrue(all(child.poll() is None for child in self.processes))
         self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
 
     def test_relaunched_application_does_not_inherit_helper_log(self):

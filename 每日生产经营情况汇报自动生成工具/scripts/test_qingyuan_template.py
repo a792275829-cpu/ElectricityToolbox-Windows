@@ -10,11 +10,13 @@ from openpyxl import Workbook
 
 from generate_red_marked_report import (
     DAILY_CLEARING_REQUIRED_HEADERS,
+    HUADU_DAILY_CLEARING_VALUES,
     LOCAL_TEMPLATE_PATH,
     QINGYUAN_DAILY_CLEARING_VALUES,
     build_day_ahead_clearing_text,
     clear_auto_section_red,
     ensure_daily_clearing_table_structure,
+    ensure_huadu_daily_clearing_row,
     ensure_qingyuan_template_content,
     ensure_spot_deviation_analysis,
     is_current_daily_clearing_table,
@@ -63,6 +65,14 @@ class QingyuanTemplateTests(unittest.TestCase):
             [cell.text.strip() for cell in qingyuan_rows[0].cells],
             QINGYUAN_DAILY_CLEARING_VALUES,
         )
+        labels = [re.sub(r"\s+", "", row.cells[0].text) for row in document.tables[0].rows]
+        self.assertEqual(labels.count("花都"), 1)
+        self.assertEqual(labels.index("花都"), labels.index("归湖") + 1)
+        huadu_row = document.tables[0].rows[labels.index("花都")]
+        self.assertEqual(
+            [cell.text.strip() for cell in huadu_row.cells],
+            HUADU_DAILY_CLEARING_VALUES,
+        )
         table = document.tables[0]
         self.assertTrue(is_current_daily_clearing_table(table))
         self.assertEqual(len(table.columns), 24)
@@ -88,6 +98,20 @@ class QingyuanTemplateTests(unittest.TestCase):
         self.assertTrue(is_current_daily_clearing_table(document.tables[0]))
         paragraphs = [paragraph.text.strip() for paragraph in document.paragraphs]
         self.assertLess(paragraphs.index("3.现货偏差分析"), paragraphs.index("五、短期市场预测"))
+
+    def test_huadu_row_is_inserted_after_guihu_for_legacy_previous_report(self) -> None:
+        document = Document(LOCAL_TEMPLATE_PATH)
+        table = document.tables[0]
+        # 模拟昨日生成的旧报告：删掉花都行后再跑补齐逻辑
+        huadu = next(row for row in table.rows if re.sub(r"\s+", "", row.cells[0].text) == "花都")
+        table._tbl.remove(huadu._tr)
+        self.assertNotIn("花都", [re.sub(r"\s+", "", r.cells[0].text) for r in table.rows])
+
+        ensure_huadu_daily_clearing_row(table)
+        ensure_huadu_daily_clearing_row(table)
+        labels = [re.sub(r"\s+", "", r.cells[0].text) for r in table.rows]
+        self.assertEqual(labels.count("花都"), 1)
+        self.assertEqual(labels.index("花都"), labels.index("归湖") + 1)
 
     def test_recent_completion_descriptions_include_qingyuan(self) -> None:
         document = Document(LOCAL_TEMPLATE_PATH)

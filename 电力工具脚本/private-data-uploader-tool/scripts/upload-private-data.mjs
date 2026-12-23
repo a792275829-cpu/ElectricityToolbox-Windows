@@ -309,13 +309,17 @@ async function saveAuthState(context, config) {
   await markAccountSession(context, config);
 }
 
-async function isLoggedIn(context, config) {
-  log('检查登录态...');
+async function readTenantSession(context, config) {
   const response = await context.request.get(`${config.baseUrl}/usercenter/web/pf/tenant/user/info`, {
     timeout: 20_000,
   }).catch(() => undefined);
-  if (!response || response.status() >= 400) return false;
-  const body = await response.json().catch(() => undefined);
+  if (response?.status() !== 200) return undefined;
+  return response.json().catch(() => undefined);
+}
+
+async function isLoggedIn(context, config) {
+  log('检查登录态...');
+  const body = await readTenantSession(context, config);
   return body?.retCode === 'T200';
 }
 
@@ -390,23 +394,39 @@ function isLoginPage(page) {
   return page.url().includes('/usercenter/#/login');
 }
 
+async function openTenantImportPage(page, config, target) {
+  const switchResponse = await page.goto(`${config.baseUrl}/usercenter/web/switchTenant?tenantId=${target.tenantId}`, {
+    waitUntil: 'domcontentloaded',
+    timeout: 30_000,
+  });
+  if (!switchResponse?.ok() || isLoginPage(page)) {
+    throw new Error(`单位切换未成功（HTTP ${switchResponse?.status() ?? 'unknown'}）。`);
+  }
+  const result = await switchResponse.json().catch(() => undefined);
+  if (result?.retCode !== undefined && result.retCode !== 'T200') {
+    throw new Error('单位切换接口返回失败。');
+  }
+  const importResponse = await page.goto(`${config.baseUrl}${target.pagePath}`, {
+    waitUntil: 'domcontentloaded',
+    timeout: 60_000,
+  });
+  if (!importResponse?.ok() || isLoginPage(page)) {
+    throw new Error('无法进入目标单位的导入页面，请检查登录态。');
+  }
+  await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+  const session = await readTenantSession(page.context(), config);
+  if (session?.retCode !== 'T200' || session.data?.tenantId !== target.tenantId) {
+    throw new Error('无法确认当前单位与目标单位一致，已停止导入。');
+  }
+}
+
 async function switchTenant(page, config, target) {
   let lastError;
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     log(`切换单位：${target.key} -> ${target.company}`);
     try {
-      const switchResponse = await page.goto(`${config.baseUrl}/usercenter/web/switchTenant?tenantId=${target.tenantId}`, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30_000,
-      });
-      log(`切换接口返回：HTTP ${switchResponse?.status() ?? 'unknown'}`);
-      const importResponse = await page.goto(`${config.baseUrl}${target.pagePath}`, {
-        waitUntil: 'domcontentloaded',
-        timeout: 60_000,
-      });
-      log(`导入页面返回：HTTP ${importResponse?.status() ?? 'unknown'}，当前URL：${page.url()}`);
-      await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+      await openTenantImportPage(page, config, target);
     } catch (error) {
       lastError = error;
       if (attempt < 3) {
@@ -551,21 +571,8 @@ async function switchTenantForImport(page, config, target) {
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     log(`切换单位：${target.key} -> ${target.company}`);
     try {
-      const switchResponse = await page.goto(`${config.baseUrl}/usercenter/web/switchTenant?tenantId=${target.tenantId}`, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30_000,
-      });
-      log(`切换接口返回：HTTP ${switchResponse?.status() ?? 'unknown'}`);
-      const importResponse = await page.goto(`${config.baseUrl}${target.pagePath}`, {
-        waitUntil: 'domcontentloaded',
-        timeout: 60_000,
-      });
-      log(`导入页面返回：HTTP ${importResponse?.status() ?? 'unknown'}`);
-      if (!isLoginPage(page)) {
-        await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
-        return;
-      }
-      lastError = new Error('进入私有数据导入页面时登录态失效，请先重新登录。');
+      await openTenantImportPage(page, config, target);
+      return;
     } catch (error) {
       lastError = error;
     }

@@ -294,8 +294,10 @@ class WindowsUpdater(GitHubUpdater):
         if digest != self.downloaded[2]:
             raise UpdateError('下载后的安装包已变化，请重新下载')
         ping = self.client.call('ping') if gpui_ping is None else gpui_ping
-        if ping.get('engine') != 'rust' or ping.get('protocol') != 3:
-            raise UpdateError('界面与 Rust 更新后台不匹配，请重新安装完整版本')
+        engine = ping.get('engine')
+        if (ping.get('protocol') != 3 or not isinstance(ping.get('pid'), int)
+                or ping['pid'] <= 0 or (engine != 'rust' and (gpui_ping is None or engine != 'python'))):
+            raise UpdateError('界面与更新后台不匹配，请重新安装完整版本')
         service = Path(__file__).resolve().parents[2]/'电力工具箱/bin/toolbox-service.exe'
         helper = Path(path).parent/'toolbox-update.exe'
         prepared = self._prepared
@@ -308,7 +310,8 @@ class WindowsUpdater(GitHubUpdater):
         self._plan = Path(path).parent/'plan.json'
         self._token = token
         host_process = dict(pid=host, path=str(root/'electricity-toolbox.exe'))
-        service_process = dict(pid=ping['pid'], path=str(service))
+        service_image = root/'payload/runtime/python/python.exe' if engine == 'python' else service
+        service_process = dict(pid=ping['pid'], path=str(service_image))
         if gpui_ping is None:
             schema = 2 if prepared else 1
             processes = [host_process, dict(pid=os.getpid(), path=str(Path(sys.executable).resolve())), service_process]

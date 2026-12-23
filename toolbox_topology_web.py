@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
 import secrets
-from tempfile import NamedTemporaryFile
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from urllib.parse import unquote, urlparse
 
@@ -168,6 +168,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self.authorize(writing=True)
+        except PermissionError as exc:
+            self.respond(403, {'error': str(exc)})
+            return
+        try:
             length = int(self.headers.get('Content-Length', '0'))
             path = urlparse(self.path).path
             limit = 100 * 1024 * 1024 if path in ('/api/read-prices', '/api/read-map', '/api/import-backup') else 30 * 1024 * 1024
@@ -183,10 +187,10 @@ class Handler(BaseHTTPRequestHandler):
                 filename = Path(unquote(self.headers.get('X-File-Name', '节点电价.xlsx'))).name
                 if Path(filename).suffix.lower() != '.xlsx':
                     raise ValueError('请选择.xlsx节点电价表')
-                with NamedTemporaryFile(suffix='.xlsx') as temporary:
-                    temporary.write(raw)
-                    temporary.flush()
-                    imported = model.read_catalog(Path(temporary.name))
+                with TemporaryDirectory() as directory:
+                    temporary = Path(directory) / 'prices.xlsx'
+                    temporary.write_bytes(raw)
+                    imported = model.read_catalog(temporary)
                     imported['source'] = filename
                 self.respond(200, imported)
                 return
@@ -194,8 +198,6 @@ class Handler(BaseHTTPRequestHandler):
             with self.editor.lock:
                 result = self.editor.action(path.removeprefix('/api/'), body)
             self.respond(200, result)
-        except PermissionError as exc:
-            self.respond(403, {'error': str(exc)})
         except (ValueError, OSError, KeyError, TypeError) as exc:
             self.respond(400, {'error': str(exc)})
         except Exception:
