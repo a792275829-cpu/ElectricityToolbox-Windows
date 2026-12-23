@@ -6,7 +6,6 @@ import math
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -1399,13 +1398,15 @@ def managed_chrome_is_running(pid: int) -> bool:
 def is_managed_chrome_command(command: str) -> bool:
     profile = str(PROFILE_DIR)
     # Chrome may quote the profile argument when it normalizes the command line.
-    has_profile = (
-        f"--user-data-dir={profile}" in command
-        or f'--user-data-dir="{profile}"' in command
-    )
-    is_browser_main_process = (
-        any(name in command.lower() for name in ("chrome.exe", "msedge.exe"))
-    )
+    has_profile = re.search(
+        rf'(?:^|\s)(?:"--user-data-dir={re.escape(profile)}"|'
+        rf'--user-data-dir=(?:"{re.escape(profile)}"|{re.escape(profile)}))(?=\s|$)',
+        command, re.IGNORECASE,
+    ) is not None
+    executable = re.match(r'^\s*(?:"([^"]+)"|(\S+))', command)
+    is_browser_main_process = executable is not None and Path(
+        executable.group(1) or executable.group(2)
+    ).name.lower() in {"chrome.exe", "msedge.exe"}
     return (
         has_profile
         and is_browser_main_process
@@ -1547,22 +1548,58 @@ def managed_chrome_is_headless(pid: int) -> bool:
     return "--headless" in managed_chrome_command(pid)
 
 
-def select_managed_cdp_url(cdp_url: str) -> str:
-    """Never reuse another workspace's browser just because its port responds."""
+def managed_chrome_profile_command(pid: int) -> str | None:
+    """Return the command line only when the process is this workspace's browser."""
+    try:
+        rows = windows_browser_processes(pid)
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+    return next(
+        (command for row in rows
+         if is_managed_chrome_command(command := str(row.get("CommandLine") or ""))),
+        None,
+    )
+
+
+def owned_managed_cdp_endpoint(cdp_url: str) -> str | None:
+    """Require the listening process to own this workspace's WPS profile."""
     host, port = managed_cdp_host_port(cdp_url)
-    if not try_resolve_cdp_endpoint(cdp_url):
-        return cdp_url
+    address = f"{host}:{port}"
+    endpoint = try_resolve_cdp_endpoint(f"http://{address}")
+    if endpoint is None:
+        return None
     pid = managed_chrome_pid()
-    if pid is not None and re.search(
-        rf"--remote-debugging-port={port}(?:\s|$)", managed_chrome_command(pid)
-    ):
-        return cdp_url
-    # Keep the other installation's profile and browser intact. Persist the
-    # selected endpoint in the UI so subsequent reads/writes use this profile.
-    with socket.socket() as listener:
-        listener.bind((host, 0))
-        available_port = listener.getsockname()[1]
-    return f"http://{host}:{available_port}"
+    parsed = urllib.parse.urlparse(endpoint)
+    if (parsed.scheme == "ws" and parsed.port == port
+            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}):
+        result = subprocess.run(
+            [str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/netstat.exe"),
+             "-ano", "-p", "tcp"], capture_output=True, check=True, timeout=5,
+            **hidden_process_options(),
+        )
+        local_address = address.encode("ascii")
+        listeners = {
+            fields[-1] for line in result.stdout.splitlines()
+            if len(fields := line.split()) == 5 and fields[0] == b"TCP"
+            and fields[1] == local_address and fields[2] == b"0.0.0.0:0"
+        }
+        if len(listeners) == 1:
+            raw_owner = next(iter(listeners))
+            owner = int(raw_owner) if raw_owner.isdigit() else None
+            command = (managed_chrome_profile_command(owner)
+                       if owner is not None and owner != pid else None)
+            if owner == pid or command is not None:
+                if command is not None:
+                    try:
+                        remember_managed_chrome(
+                            owner,
+                            managed_chrome_state_version() or WPS_CHROME_LAUNCH_VERSION,
+                            headless="--headless" in command,
+                        )
+                    except OSError:
+                        pass
+                return endpoint
+    raise RuntimeError(f"WPS 专用端口 {port} 已被其他进程占用或无法确认归属，请更换专用端口。")
 
 
 def stop_outdated_managed_chrome(
@@ -1598,11 +1635,15 @@ def _ensure_wps_dedicated_chrome(
     *,
     preserve_running: bool = False,
 ) -> dict[str, Any]:
+    host, port = managed_cdp_host_port(cdp_url)
+    cdp_url = f"http://{host}:{port}"
+    existing_endpoint = owned_managed_cdp_endpoint(cdp_url)
     # A status probe must never migrate settings or switch a login window to
     # headless mode, even when its CDP endpoint temporarily stops responding.
     if not preserve_running:
         stop_outdated_managed_chrome(log, cdp_url, headless=headless)
-    existing_endpoint = try_resolve_cdp_endpoint(cdp_url)
+        if existing_endpoint:
+            existing_endpoint = owned_managed_cdp_endpoint(cdp_url)
     if existing_endpoint:
         ensure_wps_cdp_page(
             cdp_url,
@@ -1622,7 +1663,7 @@ def _ensure_wps_dedicated_chrome(
         # launching a second process against the same profile.
         recovery_deadline = time_module.monotonic() + 3
         while time_module.monotonic() < recovery_deadline:
-            endpoint = try_resolve_cdp_endpoint(cdp_url)
+            endpoint = owned_managed_cdp_endpoint(cdp_url)
             if endpoint:
                 ensure_wps_cdp_page(
                     cdp_url,
@@ -1674,7 +1715,7 @@ def _ensure_wps_dedicated_chrome(
     )
     deadline = time_module.monotonic() + timeout_seconds
     while time_module.monotonic() < deadline:
-        endpoint = try_resolve_cdp_endpoint(cdp_url)
+        endpoint = owned_managed_cdp_endpoint(cdp_url)
         if endpoint:
             ensure_wps_cdp_page(
                 cdp_url,
@@ -1682,9 +1723,9 @@ def _ensure_wps_dedicated_chrome(
                 require_initial_url=preload_url,
             )
             # Chrome may hand the browser over to a new main process and let
-            # the launcher exit with code 0. Record the process that actually
-            # owns the profile, otherwise liveness checks report a dead window.
-            launched_pid = managed_chrome_owner_pid(process.pid)
+            # the launcher exit with code 0. Keep the verified listener owner
+            # recorded so liveness checks follow the actual window.
+            launched_pid = managed_chrome_pid() or managed_chrome_owner_pid(process.pid)
             if launched_pid != process.pid:
                 try:
                     remember_managed_chrome(
@@ -1748,18 +1789,12 @@ def open_browser_context(
         if browser_mode == "managed_cdp":
             # Automatic reads/writes use the saved WPS profile in a headless
             # Chrome process. Only the explicit login button opens a window.
-            if for_login_check and try_resolve_cdp_endpoint(cdp_url):
-                # Do not close the visible browser while the user is logging in.
-                ensure_wps_cdp_page(cdp_url)
-            elif for_login_check:
-                ensure_wps_dedicated_chrome(
-                    cdp_url, log, headless=True, preserve_running=True
-                )
-            else:
-                ensure_wps_dedicated_chrome(cdp_url, log, headless=True)
+            endpoint = ensure_wps_dedicated_chrome(
+                cdp_url, log, headless=True, preserve_running=for_login_check
+            )["endpoint"]
         else:
             log(f"正在连接已打开的浏览器：{cdp_url}")
-        endpoint = resolve_cdp_endpoint(cdp_url)
+            endpoint = resolve_cdp_endpoint(cdp_url)
         log("正在连接浏览器并检查表格页面…")
         try:
             browser = playwright.chromium.connect_over_cdp(
@@ -1768,8 +1803,13 @@ def open_browser_context(
         except Exception as exc:
             if browser_mode != "managed_cdp":
                 raise
+            host, port = managed_cdp_host_port(cdp_url)
+            cdp_url = f"http://{host}:{port}"
             if "context management is not supported" in str(exc):
                 log("专用浏览器中没有页面，正在打开金山文档并重新连接。")
+                endpoint = owned_managed_cdp_endpoint(cdp_url)
+                if endpoint is None:
+                    raise
                 ensure_wps_cdp_page(cdp_url)
             elif not for_login_check and isinstance(exc, _browser_symbol("PlaywrightTimeoutError")):
                 # The HTTP status endpoint can still respond while every renderer
@@ -1782,13 +1822,12 @@ def open_browser_context(
                             "浏览器连接超时，请关闭专用浏览器后重新打开。"
                         ) from exc
                     stop_managed_chrome(pid, log, "表格页面无响应，连接超时")
-                    _ensure_wps_dedicated_chrome(
+                    endpoint = _ensure_wps_dedicated_chrome(
                         cdp_url, log, headless=True,
                         initial_url=initial_url or "https://www.kdocs.cn/",
-                    )
+                    )["endpoint"]
             else:
                 raise
-            endpoint = resolve_cdp_endpoint(cdp_url)
             try:
                 browser = playwright.chromium.connect_over_cdp(
                     endpoint, timeout=CDP_CONNECT_TIMEOUT_MS

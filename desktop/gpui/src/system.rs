@@ -550,6 +550,8 @@ impl Pilot {
         let id = text(&task["id"]).to_owned();
         let owner = text(&task["tool_id"]).to_owned();
         let failed = task["state"] == "failed" && !owner.is_empty();
+        let review_wps = failed && owner == "wps-writer" && task["action"] == "run";
+        let can_retry = task["can_retry"] == true && !owner.is_empty();
         let log = self
             .logs
             .get(&id)
@@ -634,11 +636,11 @@ impl Pilot {
                     line()
                         .gap_2()
                         .justify_end()
-                        .when(failed, |bar| {
+                        .when(can_retry || review_wps, |bar| {
                             bar.child(
                                 button(
                                     "retry-record",
-                                    if owner == "wps-writer" && task["action"] == "run" {
+                                    if review_wps {
                                         "前往 WPS 核对结果"
                                     } else {
                                         "重试任务"
@@ -652,7 +654,7 @@ impl Pilot {
                                     move |view, _, window, cx| {
                                         view.system.record = None;
                                         view.navigate(&owner, window, cx);
-                                        if owner != "wps-writer" {
+                                        if can_retry {
                                             view.retry_task(id.clone(), window, cx);
                                         }
                                     }
@@ -1174,14 +1176,18 @@ impl Pilot {
         );
     }
 
-    fn confirm_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.system.installing
+    fn update_blocked(&self, cx: &App) -> bool {
+        self.system.installing
             || self.submitting
             || rows(&self.tasks).iter().any(active)
-            || self.wps.draft.is_some()
+            || self.wps.saving
+            || self.wps_dirty(cx)
             || self.editor.is_some()
             || self.topology_open
-        {
+    }
+
+    fn confirm_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_blocked(cx) {
             self.system.version_status = "请先结束当前任务或关闭编辑器。".into();
             cx.notify();
             return;
@@ -1205,10 +1211,9 @@ impl Pilot {
             }
             let Some((paths, backend, cancel)) = view
                 .update_in(cx, |view, _, cx| {
-                    if view.system.installing
-                        || view.submitting
-                        || rows(&view.tasks).iter().any(active)
-                    {
+                    if view.update_blocked(cx) {
+                        view.system.version_status = "请先结束当前任务或关闭编辑器。".into();
+                        cx.notify();
                         return None;
                     }
                     let cancel = Arc::new(AtomicBool::new(false));

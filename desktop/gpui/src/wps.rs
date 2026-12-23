@@ -32,7 +32,7 @@ pub struct Wps {
     pub config: Value,
     selected: BTreeSet<usize>,
     pub draft: Option<Draft>,
-    saving: bool,
+    pub(crate) saving: bool,
     recovery: Value,
     observed_task: String,
     details: Value,

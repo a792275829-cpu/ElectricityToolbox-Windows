@@ -680,8 +680,11 @@ def _border_rule(
     return f"border-{edge}:{decoration}"
 
 
+_CELL_VALUE = object()
+
+
 def _cell_style(
-    cell: Any, theme_colors: list[str], border_cache: dict | None = None
+    cell: Any, theme_colors: list[str], border_cache: dict | None = None, *, value: Any = _CELL_VALUE
 ) -> str:
     if border_cache is None:
         border_cache = {}
@@ -728,10 +731,12 @@ def _cell_style(
         rule = _border_rule(getattr(cell.border, edge), edge, theme_colors, border_cache)
         if rule:
             rules.append(rule)
+    if value is _CELL_VALUE:
+        value = cell.value
     if (
-        isinstance(cell.value, (int, float))
-        and not isinstance(cell.value, bool)
-        and cell.value < 0
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value < 0
         and "[red]" in str(cell.number_format).lower()
     ):
         rules.append("color:#FF0000")
@@ -810,12 +815,19 @@ def validate_report_workbook(path: str | Path) -> Path:
     return source
 
 
-def _report_date_from_sheet(sheet: Any, source: Path) -> date:
-    """A6 -> A2 -> A7 -> filename, shared by every date-reading path."""
+def _day_sheet_date(sheet: Any) -> date | None:
     for coordinate in ("A6", "A2", "A7"):
         detected = _as_date(sheet[coordinate].value)
         if detected:
             return detected
+    return None
+
+
+def _report_date_from_sheet(sheet: Any, source: Path) -> date:
+    """A6 -> A2 -> A7 -> filename, shared by every date-reading path."""
+    detected = _day_sheet_date(sheet)
+    if detected:
+        return detected
     match = WORKBOOK_DATE_RE.search(source.name)
     if match:
         return date(int(match["year"]), int(match["month"]), int(match["day"]))
@@ -2139,6 +2151,49 @@ def _summary_cards(
     ]
 
 
+def _day_appendix_model(sheet: Any, day_range: str, theme_colors: list[str]) -> dict[str, Any]:
+    table = _table_model(sheet, day_range, theme_colors)
+    if ENERGY_METRICS_SHEET_NAME not in sheet.parent.sheetnames:
+        return table
+    source = sheet.parent[ENERGY_METRICS_SHEET_NAME]
+    if source is not sheet:
+        source_date = _day_sheet_date(source)
+        if source_date is None or source_date != _day_sheet_date(sheet):
+            return table
+
+    # “新”可能隐藏花都行，或与“新快报”的行号不同。只认归湖紧邻的花都行。
+    def guihu_row(ws: Any, cell_range: str) -> int | None:
+        _, start, _, end = range_boundaries(cell_range)
+        return next((r for r in range(start, min(end, ws.max_row) + 1)
+                     if _normalized_label(ws.cell(r, 1).value) == "归湖光伏"), None)
+
+    anchor = guihu_row(sheet, day_range)
+    if anchor is None or sheet.row_dimensions[anchor].hidden:
+        return table
+    source_anchor = anchor if source is sheet else guihu_row(source, _appendix_ranges(source)[0])
+    if source_anchor is None or _normalized_label(source.cell(source_anchor + 1, 1).value) != "花都光伏":
+        return table
+
+    rows = table["rows"]
+    template = next((row for row in rows if row["cells"]
+                     and _normalized_label(row["cells"][0]["value"]) == "归湖光伏"), None)
+    if template is None:
+        return table
+    cells = []
+    column = 1
+    for cell in template["cells"]:
+        value = source.cell(source_anchor + 1, column).value
+        format_cell = sheet.cell(anchor, column)
+        display = _display_value(value, format_cell.number_format)
+        cells.append({**cell, "value": display if column > 1 else "花都光伏",
+                      "style": _cell_style(format_cell, theme_colors, value=value)})
+        column += cell["colspan"]
+    rows[:] = [row for row in rows if not row["cells"]
+               or _normalized_label(row["cells"][0]["value"]) != "花都光伏"]
+    rows.insert(rows.index(template) + 1, {**template, "cells": cells})
+    return table
+
+
 def _appendix_ranges(sheet: Any) -> tuple[str, str]:
     time_rows = _time_rows(sheet)
     first_time_row = min(time_rows) if time_rows else 68
@@ -2380,7 +2435,7 @@ def parse_daily_report_workbook(
         },
         "strategies": strategies,
         "appendices": {
-            "day_ahead": _table_model(sheet, day_ahead_appendix_range, theme_colors),
+            "day_ahead": _day_appendix_model(sheet, day_ahead_appendix_range, theme_colors),
             "realtime": _table_model(sheet, realtime_appendix_range, theme_colors),
         },
     }

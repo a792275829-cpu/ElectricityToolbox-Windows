@@ -192,13 +192,59 @@ class WpsAuthStateTests(unittest.TestCase):
         browser = playwright.chromium.connect_over_cdp.return_value
         browser.contexts = [self.context]
         with (
-            mock.patch.object(self.module, "try_resolve_cdp_endpoint", return_value="endpoint"),
-            mock.patch.object(self.module, "resolve_cdp_endpoint", return_value="endpoint"),
-            mock.patch.object(self.module, "ensure_wps_dedicated_chrome"),
+            mock.patch.object(self.module, "ensure_wps_dedicated_chrome", return_value={"endpoint": "owned"}),
             mock.patch.object(self.module, "restore_wps_auth_state") as restore,
         ):
             self.module.open_browser_context(playwright, "managed_cdp", "local", mock.Mock())
+        playwright.chromium.connect_over_cdp.assert_called_once_with(
+            "owned", timeout=self.module.CDP_CONNECT_TIMEOUT_MS
+        )
         restore.assert_called_once_with(self.context)
+
+    def test_managed_context_checks_port_owner_before_restoring_login(self):
+        url = "http://127.0.0.1:9222"
+        endpoint = "ws://127.0.0.1:9222/devtools/browser/testing"
+        for owner in (4321, 1234):
+            with (
+                self.subTest(owner=owner),
+                mock.patch.object(self.module, "try_resolve_cdp_endpoint", return_value=endpoint),
+                mock.patch.object(self.module, "managed_chrome_pid", return_value=1234),
+                mock.patch.object(self.module.subprocess, "run", return_value=mock.Mock(
+                    stdout=f"TCP 127.0.0.1:9222 0.0.0.0:0 LISTENING {owner}".encode()
+                )),
+                mock.patch.object(self.module, "restore_wps_auth_state") as restore,
+            ):
+                if owner == 1234:
+                    self.assertEqual(self.module.owned_managed_cdp_endpoint(url), endpoint)
+                else:
+                    playwright = mock.Mock()
+                    with self.assertRaisesRegex(RuntimeError, "无法确认归属"):
+                        self.module.open_browser_context(playwright, "managed_cdp", url, mock.Mock(),
+                                                         for_login_check=True)
+                    playwright.chromium.connect_over_cdp.assert_not_called()
+                    restore.assert_not_called()
+
+    def test_managed_context_adopts_verified_browser_after_chrome_handover(self):
+        url = "http://127.0.0.1:9222"
+        endpoint = "ws://localhost:9222/devtools/browser/testing"
+        command = (f'"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" '
+                   f'--user-data-dir="{self.module.PROFILE_DIR}" --remote-debugging-port=9222')
+        with (
+            mock.patch.object(self.module, "try_resolve_cdp_endpoint", return_value=endpoint),
+            mock.patch.object(self.module, "managed_chrome_pid", return_value=1234),
+            mock.patch.object(self.module, "managed_chrome_state_version", return_value=6),
+            mock.patch.object(
+                self.module.subprocess, "run",
+                return_value=mock.Mock(stdout=b"TCP 127.0.0.1:9222 0.0.0.0:0 LISTENING 4321"),
+            ),
+            mock.patch.object(
+                self.module, "windows_browser_processes",
+                return_value=[{"ProcessId": 4321, "CommandLine": command}],
+            ),
+            mock.patch.object(self.module, "remember_managed_chrome") as remember,
+        ):
+            self.assertEqual(self.module.owned_managed_cdp_endpoint(url), endpoint)
+        remember.assert_called_once_with(4321, 6, headless=False)
 
     def test_open_browser_context_leaves_a_user_browser_alone(self):
         playwright = mock.Mock()

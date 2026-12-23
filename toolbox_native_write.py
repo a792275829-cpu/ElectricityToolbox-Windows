@@ -1,6 +1,9 @@
 """Native sheet-data serialization with openpyxl's unchanged style/package XML."""
 import os
 import warnings
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from openpyxl import Workbook
@@ -21,6 +24,30 @@ class SkeletonWriter(WorksheetWriter):
         self.xf.send(None)
 
 
+@contextmanager
+def _workbook_archive(path):
+    target = Path(path)
+    with TemporaryDirectory(prefix=".toolbox-xlsx-", dir=target.parent) as directory:
+        temporary = Path(directory) / target.name
+        with ZipFile(temporary, "w", ZIP_DEFLATED, allowZip64=True) as archive:
+            yield archive
+        os.replace(temporary, target)
+
+
+def _unsupported_workbook(workbook):
+    if workbook.write_only or workbook.read_only:
+        return "Rust 写表需要普通工作簿"
+    for sheet in workbook.worksheets:
+        if sheet._charts or sheet._images or sheet._tables or sheet._pivots or sheet.legacy_drawing:
+            return "复杂工作簿使用原 Python 写入"
+        for cell in sheet._cells.values():
+            if cell._comment or cell.hyperlink or (
+                cell.value is not None and not isinstance(cell.value, (str, int, float, bool))
+            ):
+                return "特殊单元格使用 Python 写入"
+    return None
+
+
 def save_workbook(workbook, path):
     mode = backend_mode()
     binary = native_binary() if mode != "python" else None
@@ -28,14 +55,15 @@ def save_workbook(workbook, path):
         return workbook.save(path)
     if binary is None:
         raise RuntimeError("未安装 Rust 写表后端")
+    if reason := _unsupported_workbook(workbook):
+        if mode == "rust":
+            raise ValueError(reason)
+        warnings.warn(f"Rust 写表不可用，改用 Python: {reason}", RuntimeWarning)
+        return workbook.save(path)
     prepared = {}
     writers = []
     try:
-        if workbook.write_only:
-            raise ValueError("Rust 写表不支持 write_only 工作簿")
         for ws in workbook.worksheets:
-            if ws._charts or ws._images or ws._tables or ws._pivots or ws.legacy_drawing:
-                raise ValueError("复杂工作簿使用原 Python 写入")
             writer = SkeletonWriter(ws)
             writers.append(writer)
             writer.write_top()
@@ -45,8 +73,6 @@ def save_workbook(workbook, path):
                 attrs.update(dict(ws.row_dimensions.get(row_number, {})))
                 row = []
                 for cell in cells:
-                    if cell._comment or cell.hyperlink or (cell.value is not None and not isinstance(cell.value, (str,int,float,bool))):
-                        raise ValueError("特殊单元格使用 Python 写入")
                     if cell._value is None and not cell.has_style:
                         continue
                     value, cell_attrs = _set_attributes(cell, cell.has_style)
@@ -68,13 +94,8 @@ def save_workbook(workbook, path):
                 ws._rels = writer._rels
                 self._archive.write(writer.out, ws.path[1:])
                 self.manifest.append(ws)
-        with ZipFile(path, "w", ZIP_DEFLATED, allowZip64=True) as archive:
+        with _workbook_archive(path) as archive:
             NativeExcelWriter(workbook, archive).write_data()
-    except Exception as exc:
-        if mode == "rust":
-            raise
-        warnings.warn(f"Rust 写表不可用，改用 Python: {exc}", RuntimeWarning)
-        workbook.save(path)
     finally:
         for writer in writers:
             try:
@@ -152,13 +173,11 @@ def apply_table_style(cell, style):
 def save_frame(frame, path, sheet_name, layout):
     """Write a fresh dataframe table through a bounded-memory native XML stream.
 
-    Returns False for Python mode or optional-helper failure; the caller retains
+    Returns False when the native writer is unavailable before writing; the caller retains
     its original streaming writer and atomic replacement policy.
     """
     import json
-    import tempfile
     from datetime import date, datetime, time, timedelta
-    from pathlib import Path
     import pandas as pd
     from openpyxl.cell.cell import Cell, ERROR_CODES, ILLEGAL_CHARACTERS_RE
     from openpyxl.utils.datetime import to_excel, time_to_days, timedelta_to_days
@@ -172,6 +191,7 @@ def save_frame(frame, path, sheet_name, layout):
             raise RuntimeError("未安装 Rust 写表后端")
         return False
     writers = []
+    write_started = False
     try:
         if "write_frame" not in call(binary, "capabilities", "").get("operations", []):
             raise ValueError("Rust 后端不支持流式表格写入")
@@ -213,7 +233,7 @@ def save_frame(frame, path, sheet_name, layout):
                     return ["n", value[1:], style_id, True]
                 return ["e" if value in ERROR_CODES else "inlineStr", value, style_id]
             return ["b" if kind == "bool" else "n", safe_string(value), style_id]
-        with tempfile.TemporaryDirectory(prefix="toolbox-table-") as directory:
+        with TemporaryDirectory(prefix="toolbox-table-") as directory:
             rows_path = Path(directory) / "rows.jsonl"
             with rows_path.open("w", encoding="utf-8") as rows_file:
                 rows_file.write(json.dumps([encode(column, i, True) for i, column in enumerate(frame.columns)], ensure_ascii=False) + "\n")
@@ -231,9 +251,10 @@ def save_frame(frame, path, sheet_name, layout):
             writer.close()
             # Match openpyxl write_only: omit dimensions instead of advertising
             # the empty skeleton's A1:A1 or truncating future streaming reads.
-            xml = Path(writer.out).read_text()
+            xml = Path(writer.out).read_text(encoding="utf-8")
             xml = xml.replace('<dimension ref="A1:A1"/>', "", 1)
-            Path(writer.out).write_text(xml)
+            Path(writer.out).write_text(xml, encoding="utf-8")
+            write_started = True
             response = call(binary, "write_frame", "", payload=dict(path=writer.out, rows_path=str(rows_path)))
             if response.get("written") is not True or response.get("rows") != len(frame) + 1:
                 raise ValueError("Rust 流式写入行数不匹配")
@@ -243,11 +264,11 @@ def save_frame(frame, path, sheet_name, layout):
                     ws._rels = writer._rels
                     self._archive.write(writer.out, ws.path[1:])
                     self.manifest.append(ws)
-            with ZipFile(path, "w", ZIP_DEFLATED, allowZip64=True) as archive:
+            with _workbook_archive(path) as archive:
                 TableWriter(book, archive).write_data()
         return True
     except Exception as exc:
-        if mode == "rust":
+        if mode == "rust" or write_started:
             raise
         warnings.warn(f"Rust 流式写表不可用，改用 Python: {exc}", RuntimeWarning)
         return False
