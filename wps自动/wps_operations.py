@@ -1548,6 +1548,19 @@ def managed_chrome_is_headless(pid: int) -> bool:
     return "--headless" in managed_chrome_command(pid)
 
 
+def managed_chrome_profile_command(pid: int) -> str | None:
+    """Return the command line only when the process is this workspace's browser."""
+    try:
+        rows = windows_browser_processes(pid)
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+    return next(
+        (command for row in rows
+         if is_managed_chrome_command(command := str(row.get("CommandLine") or ""))),
+        None,
+    )
+
+
 def owned_managed_cdp_endpoint(cdp_url: str) -> str | None:
     """Require the listening process to own this workspace's WPS profile."""
     host, port = managed_cdp_host_port(cdp_url)
@@ -1557,7 +1570,8 @@ def owned_managed_cdp_endpoint(cdp_url: str) -> str | None:
         return None
     pid = managed_chrome_pid()
     parsed = urllib.parse.urlparse(endpoint)
-    if pid is not None and parsed.scheme == "ws" and parsed.netloc == address:
+    if (parsed.scheme == "ws" and parsed.port == port
+            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}):
         result = subprocess.run(
             [str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/netstat.exe"),
              "-ano", "-p", "tcp"], capture_output=True, check=True, timeout=5,
@@ -1569,8 +1583,22 @@ def owned_managed_cdp_endpoint(cdp_url: str) -> str | None:
             if len(fields := line.split()) == 5 and fields[0] == b"TCP"
             and fields[1] == local_address and fields[2] == b"0.0.0.0:0"
         }
-        if listeners == {str(pid).encode("ascii")}:
-            return endpoint
+        if len(listeners) == 1:
+            raw_owner = next(iter(listeners))
+            owner = int(raw_owner) if raw_owner.isdigit() else None
+            command = (managed_chrome_profile_command(owner)
+                       if owner is not None and owner != pid else None)
+            if owner == pid or command is not None:
+                if command is not None:
+                    try:
+                        remember_managed_chrome(
+                            owner,
+                            managed_chrome_state_version() or WPS_CHROME_LAUNCH_VERSION,
+                            headless="--headless" in command,
+                        )
+                    except OSError:
+                        pass
+                return endpoint
     raise RuntimeError(f"WPS 专用端口 {port} 已被其他进程占用或无法确认归属，请更换专用端口。")
 
 
@@ -1695,9 +1723,9 @@ def _ensure_wps_dedicated_chrome(
                 require_initial_url=preload_url,
             )
             # Chrome may hand the browser over to a new main process and let
-            # the launcher exit with code 0. Record the process that actually
-            # owns the profile, otherwise liveness checks report a dead window.
-            launched_pid = managed_chrome_owner_pid(process.pid)
+            # the launcher exit with code 0. Keep the verified listener owner
+            # recorded so liveness checks follow the actual window.
+            launched_pid = managed_chrome_pid() or managed_chrome_owner_pid(process.pid)
             if launched_pid != process.pid:
                 try:
                     remember_managed_chrome(
