@@ -83,7 +83,7 @@ def desktop_catalog(paths):
     for tool_id in ("spot-price", "transaction-info", "daily-pdf-parser", "power-benefit", "report", "market-report", "summary-upload"):
         forms[tool_id][1].append(("login", "登录"))
     notes = {
-        "section-analysis": "相邻节点一涨一跌＋价差严格大于阈值＋全天累计至少4个时点。",
+        "section-analysis": "相邻节点一涨一跌＋价差严格大于阈值＋全天累计至少4个时点；分析时自动按 Excel 标题日期拉取并叠加 500kV 线路检修信息。",
         "transaction-info": "来源口径：日前 D、实际 D-3；目标 Sheet1。优先补已有日期组空值，保留非空值与公式，再从表尾接续。",
         "power-benefit": "归湖、鮀莲按 0–23 点更新 C 原始功率、J 申报功率、K 日前电量、L 日前电价、M 上网电量和 N 实时电价。默认覆盖已有数值并保留公式，取消覆盖后只补空白。海风在所选日期范围内覆盖 C 原始功率、R 申报功率、N 上网电量、M 日前电价和 O 实时电价中已完整发布的值及公式，开始日期必填。",
         "report": "三个 Excel 来源日期依次为 D-1、D、D-2。",

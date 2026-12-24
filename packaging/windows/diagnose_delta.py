@@ -113,7 +113,16 @@ def recoverable(name, current, before):
     if not name.startswith('payload/'):
         return False
     if item['type'] == 'dir':
-        return path.name == '__pycache__' and before.get(path.parent.as_posix()) == {'type': 'dir'}
+        if path.name == '__pycache__' and before.get(path.parent.as_posix()) == {'type': 'dir'}:
+            return True
+        parts = path.parts
+        if (len(parts) == 6 and parts[:3] == ('payload', 'runtime', 'ms-playwright')
+                and parts[3].startswith('chromium') and parts[4].startswith('chrome-')
+                and parts[5] == 'locales'
+                and before.get(path.parent.as_posix()) == {'type': 'dir'}):
+            prefix = name + '/'
+            return not any(other.startswith(prefix) for other in current)
+        return False
     match = PYC.fullmatch(path.name)
     if match is None or path.parent.name != '__pycache__':
         return False

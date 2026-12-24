@@ -60,6 +60,10 @@ def collect(tag, args):
     installer = args.dist / installer_name(tag)
     command = [sys.executable, "packaging/windows/accept_installer.py", "--old", args.old,
                "--new", installer, "--expected-version", version, "--gpui"]
+    if getattr(args, "new_root", None) is not None:
+        command += ["--new-root", args.new_root]
+    if getattr(args, "old_root", None) is not None:
+        command += ["--old-root", args.old_root]
     if args.full_only:
         if index["patches"]:
             raise ReleaseError("完整包基线索引须为空")
@@ -162,6 +166,8 @@ def main():
     stage.add_argument("--output", required=True, type=Path)
     stage.add_argument("--full-only", action="store_true")
     stage.add_argument("--repair-old", type=Path)
+    stage.add_argument("--new-root", type=Path)
+    stage.add_argument("--old-root", type=Path)
     subparsers.add_parser("candidate")
     verify = subparsers.add_parser("seal")
     verify.add_argument("--assets", required=True, type=Path)

@@ -297,6 +297,42 @@ class PatchTests(unittest.TestCase):
             self.delta.cleanup_stage(self.new, self.old, prepared.token)
         self.assertTrue(self.new.is_dir())
 
+    def test_parallel_inventory_matches_digests_and_honors_cancel(self):
+        batch = self.old / 'payload/app/batch'
+        batch.mkdir(parents=True)
+        for index in range(40):
+            (batch / f'file_{index:02d}.bin').write_bytes(f'payload-{index}'.encode() * 128)
+        entries = self.delta.inventory(self.old)
+        self.assertEqual(entries['payload/app/batch/file_39.bin']['sha256'],
+                         self.delta.digest(batch / 'file_39.bin'))
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(Cancelled):
+            self.delta.inventory(self.old, cancel=cancel)
+
+    def test_empty_headless_chromium_locales_dir_is_removed_only_from_the_stage(self):
+        """Headless Chromium creates an empty chrome-win/locales dir at runtime."""
+        chrome = Path('payload/runtime/ms-playwright/chromium_headless_shell-1187/chrome-win')
+        for tree in (self.old, self.new):
+            (tree / chrome).mkdir(parents=True, exist_ok=True)
+            (tree / chrome / 'headless_shell.exe').write_bytes(b'MZheadless')
+        archive = self.patch()
+        locales = self.old / chrome / 'locales'
+        locales.mkdir()
+        before = self.delta.inventory(self.old)
+        prepared = self.delta.prepare_update(self.old, [(archive, '1.0.1', '1.0.2')], '1.0.2', self.root)
+        self.addCleanup(lambda: self.delta.cleanup_stage(prepared.staging_dir, self.old, prepared.token))
+        self.assertEqual(self.delta.inventory(prepared.staging_dir), self.delta.inventory(self.new))
+        self.assertFalse((prepared.staging_dir / chrome / 'locales').exists())
+        self.assertEqual(self.delta.inventory(self.old), before)
+        self.assertTrue(locales.is_dir())
+        # Non-empty locales directory must still be rejected.
+        stage = self.root / 'non-empty-locales'
+        self.delta.clone_installation(self.old, stage)
+        (stage / chrome / 'locales/extra.pak').write_bytes(b'unknown')
+        with self.assertRaises(UpdateError):
+            self.delta.apply_patch(stage, archive, '1.0.1', '1.0.2')
+
 
 if __name__ == '__main__':
     unittest.main()

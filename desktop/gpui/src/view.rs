@@ -3,7 +3,7 @@
 use super::*;
 use crate::theme::{
     button, column, control, icon, line, overlay, quiet, shift_date, shortcut, Palette,
-    MONO_FONT_FAMILY, UI_FONT_FAMILY,
+    UI_FONT_FAMILY,
 };
 use gpui_kit::component::input::Input;
 use std::path::Path;
@@ -494,8 +494,7 @@ impl Pilot {
             let output = self.logs.get(&id);
             let tail = if active(task) {
                 output
-                    .and_then(|lines| lines.last())
-                    .cloned()
+                    .and_then(|entries| logs::latest_friendly_preview(entries))
                     .unwrap_or_default()
             } else {
                 text(&task["result"]["message"]).to_owned()
@@ -584,7 +583,7 @@ impl Pilot {
                                         .truncate()
                                         .text_color(rgb(p.muted))
                                         .child(if preview.is_empty() {
-                                            "暂无运行日志".into()
+                                            "正在启动任务…".into()
                                         } else {
                                             preview
                                         }),
@@ -771,7 +770,7 @@ impl Pilot {
                         )
                     })
                     .when(failed && has_log, |bar| {
-                        let errors = problem_lines(output);
+                        let errors = logs::extract_error_lines(output);
                         bar.child(
                             quiet("copy-task-error", "复制错误", p, false)
                                 .h(px(26.))
@@ -807,7 +806,13 @@ impl Pilot {
         }
         if self.busy() {
             if task.is_none() && self.submitting {
-                dock = dock.child(line().h(px(52.)).px(padding).child("正在准备…"));
+                dock = dock.child(
+                    line()
+                        .h(px(52.))
+                        .px(padding)
+                        .text_color(rgb(p.muted))
+                        .child("正在校验参数并启动任务…"),
+                );
             }
             return dock;
         }
@@ -913,157 +918,37 @@ impl Pilot {
     pub(crate) fn log_drawer(
         &self,
         task: &Value,
-        output: Option<&Vec<String>>,
+        output: Option<&Vec<logs::LogEntry>>,
         padding: Pixels,
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let query = self.log_search.read(cx).value();
-        let started = text(&task["started_at"]);
-        let mut header = format!(
-            "模块：{}  版本：{}",
-            text(&self.tool()["name"]),
-            text(&self.boot["version"])
-        );
-        if !started.is_empty() {
-            header.push_str(&format!("  最近任务开始时间：{started}"));
-        }
-        let data = output.map(|lines| lines.join("\n")).unwrap_or_default();
-        let all = format!("{header}\n{data}");
-        let copy = all.clone();
-        let errors = problem_lines(output);
-        let matches: Vec<_> = all
-            .lines()
-            .filter(|line| query.is_empty() || line.contains(query.as_ref()))
-            .map(str::to_owned)
-            .collect();
         column()
             .px(padding)
             .pt_2()
             .pb(px(10.))
-            .gap(px(6.))
             .border_b_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.subtle))
-            .child(
-                line()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(12.))
-                            .child("运行日志"),
-                    )
-                    .child(
-                        line()
-                            .h(px(24.))
-                            .w(px(164.))
-                            .rounded(px(6.))
-                            .bg(rgb(p.surface))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .child(
-                                Input::new(&self.log_search)
-                                    .appearance(false)
-                                    .aria_label("查找日志"),
-                            ),
-                    )
-                    .when(!query.is_empty(), |bar| {
-                        bar.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(p.muted))
-                                .child(format!("匹配 {} 行", matches.len())),
-                        )
-                    })
-                    .when(!self.log_notice.is_empty(), |bar| {
-                        bar.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(p.muted))
-                                .child(self.log_notice.clone()),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        quiet("copy-error", "复制错误", p, false)
-                            .h(px(24.))
-                            .text_size(px(11.5))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.copy_error_lines(&errors, cx)
-                            })),
-                    )
-                    .child(
-                        quiet("copy-log", "复制全部", p, false)
-                            .h(px(24.))
-                            .text_size(px(11.5))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                view.log_notice = "日志已复制".into();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        quiet("save-log", "导出", p, false)
-                            .h(px(24.))
-                            .text_size(px(11.5))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.call(
-                                    "ui.logs.save",
-                                    json!({"tool_id": view.current, "text": all}),
-                                    window,
-                                    cx,
-                                    |view, result, window, cx| match result {
-                                        Ok(path) => {
-                                            let _ = window.prompt(
-                                                PromptLevel::Info,
-                                                "保存日志",
-                                                Some(&format!("已保存：{}", text(&path))),
-                                                &["确定"],
-                                                cx,
-                                            );
-                                        }
-                                        Err(error) => view.error = error,
-                                    },
-                                );
-                            })),
-                    )
-                    .child(
-                        quiet("close-log", "×", p, false)
-                            .aria_label("收起日志")
-                            .px_1()
-                            .h(px(24.))
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.toggle_log(window, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                column()
-                    .id("execution-log")
-                    .track_scroll(&self.log_scroll)
-                    .h(px(210.))
-                    .px(px(10.))
-                    .py_2()
-                    .overflow_y_scroll()
-                    .text_size(px(11.5))
-                    .font_family(MONO_FONT_FAMILY)
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .bg(rgb(p.surface))
-                    .when(matches.is_empty(), |log| log.child("未找到匹配内容"))
-                    .when(query.is_empty() && data.is_empty(), |log| {
-                        log.child("暂无运行日志")
-                    })
-                    .when(!query.is_empty() || !data.is_empty(), |log| {
-                        log.children(
-                            matches
-                                .into_iter()
-                                .map(|item| div().flex_shrink_0().child(item)),
-                        )
-                    }),
-            )
+            .child(self.render_log_panel(
+                logs::LogPanelSpec {
+                    id_prefix: "drawer",
+                    task,
+                    tool_id: self.current.clone(),
+                    tool_name: text(&self.tool()["name"]).to_owned(),
+                    entries: output,
+                    loading: false,
+                    mode: self.log_mode,
+                    search: &self.log_search,
+                    scroll: &self.log_scroll,
+                    notice: &self.log_notice,
+                    height: px(210.),
+                    closable: true,
+                    is_record: false,
+                },
+                p,
+                cx,
+            ))
     }
 
     fn copy_error_lines(&mut self, errors: &[String], cx: &mut Context<Self>) {
@@ -1076,16 +961,11 @@ impl Pilot {
         cx.notify();
     }
 
-    fn toggle_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.logs_open = !self.logs_open;
         if self.logs_open {
-            let scroll = self.log_scroll.clone();
-            window.on_next_frame(move |window, _| {
-                window.on_next_frame(move |window, _| {
-                    scroll.scroll_to_bottom();
-                    window.refresh();
-                });
-            });
+            self.log_follow = true;
+            self.scroll_log_to_bottom(window);
         }
         cx.notify();
     }
@@ -1191,7 +1071,6 @@ impl Pilot {
         self.commands = false;
         match id {
             "update" => {
-                self.system.tab = system::SystemTab::Diagnostics;
                 self.open_system(window, cx);
                 self.check_updates(window, cx);
             }
@@ -1307,19 +1186,6 @@ impl Pilot {
             cx.notify();
         })))
     }
-}
-
-fn problem_lines(output: Option<&Vec<String>>) -> Vec<String> {
-    output
-        .into_iter()
-        .flatten()
-        .filter(|line| {
-            ["错误", "失败", "Error", "Exception", "Traceback"]
-                .iter()
-                .any(|needle| line.contains(needle))
-        })
-        .cloned()
-        .collect()
 }
 
 pub(crate) fn task_label(state: &str) -> &'static str {

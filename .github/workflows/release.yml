@@ -62,6 +62,7 @@ jobs:
       - uses: ./.github/actions/windows-toolchain
         with:
           full: 'true'
+          run_tests: ${{ inputs.rehearsal && 'true' || 'false' }}
       - name: Validate source version and prepare release notes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -92,8 +93,13 @@ jobs:
           # The first GPUI release establishes a new baseline when upgrading from Tauri.
           $fullOnly = $env:FULL_ONLY -eq 'true' -or $series -ne $oldSeries -or [version]$oldVersion -le [version]'0.1.50'
           Write-Host "Installer acceptance: v$oldVersion -> $env:RELEASE_TAG (full-only: $fullOnly)"
-          ./packaging/windows/build.ps1 -PythonRoot $env:PAYLOAD_PYTHON_ROOT -BaselineInstaller $old -FullOnly:$fullOnly
+          $unpackedDir = Join-Path $env:RUNNER_TEMP 'toolbox-unpacked'
+          ./packaging/windows/build.ps1 -PythonRoot $env:PAYLOAD_PYTHON_ROOT -BaselineInstaller $old -FullOnly:$fullOnly -DeferRestoreCheck -UnpackedDir $unpackedDir
           $accept = @('--old', $old, '--dist', 'dist/windows', '--output', 'dist/release-assets')
+          $unpackedNew = Join-Path $unpackedDir 'new'
+          $unpackedOld = Join-Path $unpackedDir 'old'
+          if (Test-Path -LiteralPath $unpackedNew) { $accept += @('--new-root', $unpackedNew) }
+          if (Test-Path -LiteralPath $unpackedOld) { $accept += @('--old-root', $unpackedOld) }
           if ($fullOnly) { $accept += '--full-only' }
           if ($repair) { $accept += @('--repair-old', $repair) }
           python tools/release_ci.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG collect @accept

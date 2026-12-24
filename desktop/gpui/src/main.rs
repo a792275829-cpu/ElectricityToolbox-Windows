@@ -3,6 +3,7 @@
 
 mod dates;
 mod forms;
+mod logs;
 mod market;
 mod paths;
 mod platform;
@@ -91,7 +92,7 @@ struct Pilot {
     _subscriptions: Vec<Subscription>,
     report: Value,
     current: String,
-    logs: HashMap<String, Vec<String>>,
+    logs: HashMap<String, Vec<logs::LogEntry>>,
     cursor: u64,
     refreshing: bool,
     refresh_again: bool,
@@ -104,10 +105,17 @@ struct Pilot {
     notes: bool,
     status: bool,
     logs_open: bool,
+    log_mode: logs::LogViewMode,
+    log_follow: bool,
     log_notice: String,
     wind_preview: Option<PathBuf>,
     log_search: Entity<InputState>,
     log_scroll: ScrollHandle,
+    record_log_mode: logs::LogViewMode,
+    record_log_search: Entity<InputState>,
+    record_log_notice: String,
+    record_log_scroll: ScrollHandle,
+    record_log_loading: Option<String>,
     submitting: bool,
     closing: bool,
     topology_open: bool,
@@ -129,6 +137,7 @@ impl Pilot {
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("查找工具或操作…"));
         let log_search = cx.new(|cx| InputState::new(window, cx).placeholder("查找日志…"));
+        let record_log_search = cx.new(|cx| InputState::new(window, cx).placeholder("查找日志…"));
         let mut subscriptions = vec![
             cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -136,6 +145,11 @@ impl Pilot {
                 }
             }),
             cx.subscribe(&log_search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&record_log_search, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
@@ -200,8 +214,21 @@ impl Pilot {
                         view.apply_events(tasks, events);
                         view.ready = true;
                         if let Some(message) = recovery {
-                            view.system.version_status = message;
+                            view.system.version_status = message.clone();
+                            view.system.update_error = true;
+                            let notice = window.prompt(
+                                PromptLevel::Warning,
+                                "上次更新未完成",
+                                Some(&message),
+                                &["知道了"],
+                                cx,
+                            );
+                            cx.spawn_in(window, async move |_, _| {
+                                let _ = notice.await;
+                            })
+                            .detach();
                         }
+                        view.check_updates_silent(window, cx);
                         let last = text(&view.boot["last_tool"]);
                         if rows(&view.boot["catalog"])
                             .iter()
@@ -288,10 +315,17 @@ impl Pilot {
             notes: false,
             status: false,
             logs_open: false,
+            log_mode: logs::LogViewMode::Friendly,
+            log_follow: true,
             log_notice: String::new(),
             wind_preview: None,
             log_search,
             log_scroll: ScrollHandle::default(),
+            record_log_mode: logs::LogViewMode::Friendly,
+            record_log_search,
+            record_log_notice: String::new(),
+            record_log_scroll: ScrollHandle::default(),
+            record_log_loading: None,
             submitting: false,
             closing: false,
             topology_open: false,
@@ -320,17 +354,44 @@ impl Pilot {
         .detach();
     }
 
-    fn apply_events(&mut self, tasks: Value, events: Value) {
-        self.tasks = tasks;
-        self.cursor = events["cursor"].as_u64().unwrap_or(self.cursor);
-        for event in rows(&events["events"]) {
-            if event["kind"] == "log" {
-                self.logs
-                    .entry(text(&event["task_id"]).into())
-                    .or_default()
-                    .push(text(&event["message"]).into());
+    fn scroll_log_to_bottom(&self, window: &mut Window) {
+        let scroll = self.log_scroll.clone();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, _| {
+                scroll.scroll_to_bottom();
+                window.refresh();
+            });
+        });
+    }
+
+    fn apply_events(&mut self, tasks: Value, events: Value) -> bool {
+        if self.logs_open {
+            let max_y = self.log_scroll.max_offset().y;
+            let cur_y = -self.log_scroll.offset().y;
+            if max_y > px(0.) && max_y - cur_y > px(32.) {
+                self.log_follow = false;
+            } else if max_y <= px(0.) || max_y - cur_y <= px(24.) {
+                self.log_follow = true;
             }
         }
+        self.tasks = tasks;
+        self.cursor = events["cursor"].as_u64().unwrap_or(self.cursor);
+        let current_task_id = self.recent().map(|task| text(&task["id"]).to_owned());
+        let mut received_for_current = false;
+        for event in rows(&events["events"]) {
+            if event["kind"] == "log" {
+                let tid = text(&event["task_id"]);
+                let time = logs::format_time_hms(text(&event["created_at"]));
+                self.logs
+                    .entry(tid.into())
+                    .or_default()
+                    .push(logs::LogEntry::new(time, text(&event["message"])));
+                if current_task_id.as_deref() == Some(tid) {
+                    received_for_current = true;
+                }
+            }
+        }
+        received_for_current
     }
 
     fn refresh(&mut self, window: &Window, cx: &Context<Self>) {
@@ -353,7 +414,10 @@ impl Pilot {
                 view.refreshing = false;
                 match updated {
                     Ok((tasks, events)) => {
-                        view.apply_events(tasks, events);
+                        let received = view.apply_events(tasks, events);
+                        if received && view.logs_open && view.log_follow {
+                            view.scroll_log_to_bottom(window);
+                        }
                         view.observe_wps(window, cx);
                     }
                     Err(error) if !view.closing => view.error = error,

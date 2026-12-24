@@ -1055,7 +1055,7 @@ impl Pilot {
             "section-analysis" => (
                 "分析与拓扑设置",
                 format!(
-                    "阈值 {} · 拓扑与检修 ⌄",
+                    "阈值 {} · 拓扑设置 ⌄",
                     self.forms
                         .value(tool, "threshold", cx)
                         .as_str()
@@ -1101,12 +1101,7 @@ impl Pilot {
                                     },
                                 );
                             }),
-                        ))
-                        .child(
-                            quiet("section-login", "检修登录", p, false).on_click(cx.listener(
-                                |view, _, window, cx| view.start_action("login", window, cx),
-                            )),
-                        ),
+                        )),
                 );
         } else if tool == "guangdong-price" {
             content = content

@@ -1,6 +1,7 @@
 """Headless adapters for desktop hosts; business execution stays in ToolboxService."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 import json
@@ -499,10 +500,35 @@ class DesktopUI:
                 self.dialogs.remember_file("section-analysis.topology_path", applied)
             return dict(dirty=self.browser.dirty, closed=self.browser.closed, applied=applied)
 
+        if method == "ui.logs.read":
+            task_id = str(params.get("task_id", "")).strip()
+            if not task_id:
+                return dict(lines=[])
+            snapshot = next(
+                (item for item in self.service.registry.snapshots() if item.task_id == task_id),
+                None,
+            )
+            if snapshot is None or not snapshot.log_path:
+                return dict(lines=[])
+            allowed_root = data_path(self.paths.workspace / "logs").resolve()
+            target = Path(snapshot.log_path).expanduser().resolve()
+            if not target.is_relative_to(allowed_root):
+                raise ValueError("日志文件路径不在工作区日志目录内")
+            if not target.is_file():
+                return dict(lines=[])
+            with target.open("r", encoding="utf-8", errors="replace") as stream:
+                tail = deque(stream, maxlen=2000)
+            return dict(lines=[redact(line.rstrip("\r\n")) for line in tail])
+
         if method == "ui.logs.save":
             output = data_path(self.paths.workspace / "电力工具箱/logs") / str(params["tool_id"])
             output.mkdir(parents=True, exist_ok=True)
-            path = output / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".log")
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            path = output / f"{stamp}.log"
+            index = 1
+            while path.exists():
+                path = output / f"{stamp}-{index}.log"
+                index += 1
             path.write_text(redact(str(params["text"])), encoding="utf-8")
             return str(path)
 

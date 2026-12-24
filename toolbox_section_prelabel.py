@@ -18,6 +18,127 @@ from toolbox_section_annotation_geometry import match_text_candidates, detect_ci
 from toolbox_storage import WORKSPACE_ROOT, data_path
 
 DEFAULT_OCR_ENGINE = 'ppocrv6'
+GRADING_RULE_VERSION = 'v1-conservative'
+BATCH_VERIFIED_SYMBOL_KINDS = ('circle',)
+HIGH_CONFIDENCE_MIN_MATCH_SCORE = 0.95
+HIGH_CONFIDENCE_MIN_CIRCLE_SCORE = 0.85
+HIGH_CONFIDENCE_MIN_CIRCLE_MARGIN = 0.08
+
+
+def validate_prelabel_limit(limit) -> int | None:
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError('初标数量须为正整数或 null（全部未标注）')
+    return limit
+
+
+def grade_candidate_row(row: dict, *, voltage: int | None, ambiguous: bool = False) -> tuple[str, str]:
+    """Classify a prelabel candidate conservatively; missing warning is never a safety signal."""
+    if row.get('ocr_conflict'):
+        return 'conflict', '多次 OCR 站名冲突，需人工定位'
+    if ambiguous:
+        return 'conflict', '同名多位置或跨电压歧义，需人工定位'
+    if row.get('vision_status') == '不一致':
+        return 'conflict', '视觉复核结果不一致，需人工定位'
+    if row.get('competing_labels'):
+        return 'conflict', '邻近存在其他站名归属竞争，需人工定位'
+    if row.get('facility_symbol_conflict'):
+        return 'conflict', '站名与设施图符类型冲突，需人工定位'
+    if row.get('partial_symbol_conflicts'):
+        return 'conflict', '邻近存在未拟合局部符号冲突，需人工定位'
+    if row.get('warning'):
+        return 'conflict', str(row['warning'])
+    if not row.get('point'):
+        return 'unmatched', str(row.get('reason') or '未识别到可用候选')
+    if voltage not in (500, 220):
+        return 'review_required', '电压未明确，仅支持人工快审'
+    if row.get('vision_status') != '已复核':
+        return 'review_required', '未经视觉复核，首版保守仅支持人工快审'
+    symbol_kind = row.get('symbol_kind', 'circle')
+    if symbol_kind not in BATCH_VERIFIED_SYMBOL_KINDS:
+        return 'review_required', f'图符类型 {symbol_kind} 未经批量验证，仅支持人工快审'
+    if not row.get('circle_refined'):
+        return 'review_required', '圆周精定位证据不足，需人工复核'
+    if float(row.get('match_score') or 0) < HIGH_CONFIDENCE_MIN_MATCH_SCORE:
+        return 'review_required', '站名匹配分未达高可信阈值，需人工复核'
+    if float(row.get('circle_score') or 0) < HIGH_CONFIDENCE_MIN_CIRCLE_SCORE:
+        return 'review_required', '符号定位分未达高可信阈值，需人工复核'
+    if float(row.get('circle_margin') or 0) < HIGH_CONFIDENCE_MIN_CIRCLE_MARGIN:
+        return 'review_required', '候选符号区分度不足，需人工复核'
+    return 'high_confidence', '站名唯一、电压明确、圆点精定位且视觉复核一致'
+
+
+def grade_stored_candidate(node: dict) -> tuple[str, str]:
+    """Re-verify a stored map_candidate on a node before allowing batch confirmation."""
+    candidate = node.get('map_candidate')
+    if not isinstance(candidate, dict):
+        return 'unmatched', '缺少待核对初标候选'
+    if candidate.get('rule_version') != GRADING_RULE_VERSION:
+        return 'review_required', '旧版候选缺少当前规则版本证据，仅支持人工快审'
+    return grade_candidate_row(candidate, voltage=node.get('voltage'), ambiguous=False)
+
+
+def batch_confirm_high_confidence(data: dict, group_keys: list[tuple[str, int]] | None = None) -> dict:
+    """Atomically promote verified high-confidence candidate groups; fails without partial writes."""
+    model.validate_catalog(data)
+    if not data.get('base_map'):
+        raise ValueError('请先导入底图')
+    by_group = {}
+    for n in data['nodes']:
+        if n['present'] and not n.get('map_anchor') and n.get('map_candidate'):
+            by_group.setdefault((n['station'], n['voltage']), []).append(n)
+
+    if group_keys is not None:
+        normalized = []
+        for item in group_keys:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError('批量确认分组参数无效')
+            normalized.append((item[0], item[1]))
+        target_keys = list(dict.fromkeys(normalized))
+    else:
+        target_keys = sorted(by_group.keys(), key=lambda g: (str(g[0]), g[1] or 0))
+
+    if not target_keys:
+        raise ValueError('当前筛选范围内没有可批量确认的高可信站点')
+
+    approved = []
+    excluded = []
+    for g in target_keys:
+        nodes = by_group.get(g)
+        if not nodes:
+            if group_keys is not None:
+                raise ValueError(f'站点「{g[0]}」已标注或无待核对候选，已取消本次批量确认')
+            continue
+        grades = [grade_stored_candidate(n) for n in nodes]
+        if any(grade != 'high_confidence' for grade, _ in grades):
+            reason = next(r for gr, r in grades if gr != 'high_confidence')
+            if group_keys is not None:
+                raise ValueError(f'站点「{g[0]}」未通过高可信复核（{reason}），已取消本次批量确认')
+            excluded.append(dict(station=g[0], voltage=g[1], reason=reason))
+            continue
+        approved.append(g)
+
+    if not approved:
+        raise ValueError('没有通过高可信校验的站点可供批量确认')
+
+    result = deepcopy(data)
+    approved_set = set(approved)
+    confirmed_nodes = 0
+    for n in result['nodes']:
+        if n['present'] and (n['station'], n['voltage']) in approved_set and not n.get('map_anchor') and n.get('map_candidate'):
+            n['map_anchor'] = deepcopy(n['map_candidate']['point'])
+            del n['map_candidate']
+            confirmed_nodes += 1
+    result['schematic_generated'] = False
+    model.validate_catalog(result)
+    return dict(
+        data=result,
+        confirmed_groups=len(approved),
+        confirmed_nodes=confirmed_nodes,
+        excluded=excluded,
+        rule_version=GRADING_RULE_VERSION,
+    )
 
 
 def tiles(width, height, size=1500, overlap=300):
@@ -603,6 +724,7 @@ def recognize(image: Image.Image, engine=DEFAULT_OCR_ENGINE, *, station_names=()
 
 def sample_groups(groups, matches, limit):
     """Round-robin density strata plus unresolved names, no anchor ground truth used."""
+    target = len(groups) if limit is None else min(limit, len(groups))
     strata = []
     for voltage in sorted({g[1] for g in groups}):
         found, missing = [], []
@@ -620,20 +742,31 @@ def sample_groups(groups, matches, limit):
             buckets[min(2, i*3//max(1, len(found)))].append(group)
         strata.extend(buckets)
     result = []
-    while len(result) < min(limit, len(groups)):
+    while len(result) < target:
         for bucket in strata:
-            if bucket and len(result) < limit:
+            if bucket and len(result) < target:
                 # Spread observations throughout each stratum deterministically.
                 result.append(bucket.pop(len(bucket)//2))
     return result
 
 
-def prelabel(data, *, limit=30, engine=DEFAULT_OCR_ENGINE, records=None, reviewer=None, sample=None, enhanced=True):
+def prelabel(
+    data,
+    *,
+    limit=30,
+    engine=DEFAULT_OCR_ENGINE,
+    records=None,
+    reviewer=None,
+    sample=None,
+    enhanced=True,
+    include_candidates=False,
+    cancel_event=None,
+    progress_callback=None,
+):
     model.validate_catalog(data)
     if not data.get('base_map'):
         raise ValueError('请先导入底图')
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 30:
-        raise ValueError('小样数量须为1至30站；完成复核后再决定全图方案')
+    limit = validate_prelabel_limit(limit)
     try:
         import cv2
         import numpy as np
@@ -644,14 +777,41 @@ def prelabel(data, *, limit=30, engine=DEFAULT_OCR_ENGINE, records=None, reviewe
         raise ValueError('底图尺寸不一致')
     groups = {}
     protected = {(n['station'], n['voltage']) for n in data['nodes']
-                 if n.get('map_anchor') or n.get('map_candidate')}
+                 if n.get('map_anchor') or (not include_candidates and n.get('map_candidate'))}
     for n in data['nodes']:
         if n['present'] and n['voltage'] in (500, 220) and (n['station'], n['voltage']) not in protected:
             groups.setdefault((n['station'], n['voltage']), []).append(n['id'])
     if sample is not None:
-        if not sample or len(sample) > limit or len(set(sample)) != len(sample) or any(g not in groups for g in sample):
-            raise ValueError('固定小样须为1至30个不重复、未标注的现有站点及电压')
+        if (not sample or (limit is not None and len(sample) > limit)
+                or len(set(sample)) != len(sample) or any(g not in groups for g in sample)):
+            raise ValueError('固定小样须为不重复、未标注的现有站点及电压，且不超过数量上限')
+    counts = dict(high_confidence=0, review_required=0, conflict=0, unmatched=0)
+    planned_total = len(sample) if sample is not None else (len(groups) if limit is None else min(limit, len(groups)))
+    if progress_callback is not None:
+        progress_callback(dict(phase='ocr', processed=0, total=planned_total, counts=dict(counts),
+                               message='正在按原始清晰度识别底图文字…'))
+    if cancel_event is not None and cancel_event.is_set():
+        return dict(data=deepcopy(data), report=dict(
+            engine=engine, algorithm_version=ALGORITHM_VERSION if enhanced else 'baseline',
+            recipe=OCR_RECIPE if enhanced else 'native1500-baseline', rule_version=GRADING_RULE_VERSION,
+            tiles=len(tiles(*image.size)), ocr_boxes=0, ocr_retried=0, ocr_conflicts=0, ocr_recovered=0,
+            sample_selection='fixed' if sample is not None else ('all' if limit is None else 'ocr-stratified-exploration'),
+            total_eligible=len(groups), sampled=0, processed=0, matched=0, candidates=0, vision_reviewed=0,
+            counts=counts, cancelled=True, rows=[],
+        ))
     records = recognize(image, engine, station_names=[g[0] for g in groups], enhanced=enhanced) if records is None else records
+    if cancel_event is not None and cancel_event.is_set():
+        return dict(data=deepcopy(data), report=dict(
+            engine=engine, algorithm_version=ALGORITHM_VERSION if enhanced else 'baseline',
+            recipe=OCR_RECIPE if enhanced else 'native1500-baseline', rule_version=GRADING_RULE_VERSION,
+            tiles=len(tiles(*image.size)), ocr_boxes=len(records),
+            ocr_retried=sum(bool(r.get('ocr_retried')) for r in records),
+            ocr_conflicts=sum(bool(r.get('ocr_conflict')) for r in records),
+            ocr_recovered=sum(bool(r.get('ocr_recovered')) for r in records),
+            sample_selection='fixed' if sample is not None else ('all' if limit is None else 'ocr-stratified-exploration'),
+            total_eligible=len(groups), sampled=0, processed=0, matched=0, candidates=0, vision_reviewed=0,
+            counts=counts, cancelled=True, rows=[],
+        ))
     # Index established name variants once. Uncertain OCR stays unresolved;
     # fuzzy all-pairs matching is both slow and unsafe for short Chinese names.
     by_name = {}
@@ -695,8 +855,13 @@ def prelabel(data, *, limit=30, engine=DEFAULT_OCR_ENGINE, records=None, reviewe
     label_records = {r['id']: r for _, r in labels}
     ownership_circles = {}
     result = deepcopy(data); report = []
-    for group in selected:
+    cancelled = False
+    for index, group in enumerate(selected, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
         texts = matches[group]
+        ambiguous = False
         row = dict(station=group[0], voltage=group[1], text=None, point=None, reason='未匹配站名', vision_status='未配置')
         if texts:
             text = texts[0]; row.update(text=text.matched_text, match_score=text.score, box=text.record['box'], reason='未找到圆点')
@@ -711,12 +876,24 @@ def prelabel(data, *, limit=30, engine=DEFAULT_OCR_ENGINE, records=None, reviewe
             row['alternatives'] = text.record.get('alternatives', [])
             if conflict:
                 row['reason'] = '多次OCR站名冲突，需人工核对'
+                grade, grade_reason = grade_candidate_row(row, voltage=group[1], ambiguous=ambiguous)
+                row.update(grade=grade, grade_reason=grade_reason, rule_version=GRADING_RULE_VERSION)
+                counts[grade] += 1
                 report.append(row)
+                if progress_callback is not None:
+                    progress_callback(dict(phase='matching', processed=index, total=len(selected),
+                                           counts=dict(counts), message=f'正在匹配站点 {index}/{len(selected)}…'))
                 continue
             if enhanced and ((text.record.get('ocr_retried') and not text.record.get('retry_agreed'))
                              or float(text.record.get('confidence', 0)) < .8 and not text.record.get('retry_agreed')):
                 row['reason'] = '站名置信不足或复识别未一致，需人工核对'
+                grade, grade_reason = grade_candidate_row(row, voltage=group[1], ambiguous=ambiguous)
+                row.update(grade=grade, grade_reason=grade_reason, rule_version=GRADING_RULE_VERSION)
+                counts[grade] += 1
                 report.append(row)
+                if progress_callback is not None:
+                    progress_callback(dict(phase='matching', processed=index, total=len(selected),
+                                           counts=dict(counts), message=f'正在匹配站点 {index}/{len(selected)}…'))
                 continue
             if (circles or reviewer is not None and ambiguous) and text.score >= .9 and (not ambiguous or reviewer is not None):
                 chosen = circles[0] if circles else None; row['reason'] = '待人工核对'
@@ -809,24 +986,46 @@ def prelabel(data, *, limit=30, engine=DEFAULT_OCR_ENGINE, records=None, reviewe
                 row['reason'] = '同名多位置或跨电压，需人工定位'
             elif texts[0].score < .9:
                 row['reason'] = '站名匹配不足，需人工定位'
+        grade, grade_reason = grade_candidate_row(row, voltage=group[1], ambiguous=ambiguous)
+        row.update(grade=grade, grade_reason=grade_reason, rule_version=GRADING_RULE_VERSION)
+        counts[grade] += 1
         if row['point']:
             candidate = dict(point=row['point'], text=row['text'], ocr_engine=engine,
                              vision_status=row['vision_status'], match_score=row['match_score'],
-                             circle_score=row['circle_score'], circle_margin=row['circle_margin'])
+                             circle_score=row['circle_score'], circle_margin=row['circle_margin'],
+                             circle_refined=bool(row.get('circle_refined', False)),
+                             grade=grade, grade_reason=grade_reason, rule_version=GRADING_RULE_VERSION)
             if row.get('symbol_kind') != 'circle':
                 candidate['symbol_kind'] = row['symbol_kind']
             for n in result['nodes']:
                 if n['id'] in groups[group]:
                     n['map_candidate'] = deepcopy(candidate)
         report.append(row)
+        if progress_callback is not None:
+            progress_callback(dict(phase='matching', processed=index, total=len(selected),
+                                   counts=dict(counts), message=f'正在匹配站点 {index}/{len(selected)}…'))
     model.validate_catalog(result)
-    return dict(data=result, report=dict(engine=engine, algorithm_version=ALGORITHM_VERSION if enhanced else 'baseline', recipe=OCR_RECIPE if enhanced else 'native1500-baseline', tiles=len(tiles(*image.size)), ocr_boxes=len(records),
-                                        ocr_retried=sum(bool(r.get('ocr_retried')) for r in records),
-                                        ocr_conflicts=sum(bool(r.get('ocr_conflict')) for r in records),
-                                        ocr_recovered=sum(bool(r.get('ocr_recovered')) for r in records),
-                                        sample_selection='fixed' if sample is not None else 'ocr-stratified-exploration', sampled=len(report),
-                                        matched=sum(r['text'] is not None for r in report), candidates=sum(r['point'] is not None for r in report),
-                                        vision_reviewed=sum(r['vision_status']=='已复核' for r in report), rows=report))
+    return dict(data=result, report=dict(
+        engine=engine,
+        algorithm_version=ALGORITHM_VERSION if enhanced else 'baseline',
+        recipe=OCR_RECIPE if enhanced else 'native1500-baseline',
+        rule_version=GRADING_RULE_VERSION,
+        tiles=len(tiles(*image.size)),
+        ocr_boxes=len(records),
+        ocr_retried=sum(bool(r.get('ocr_retried')) for r in records),
+        ocr_conflicts=sum(bool(r.get('ocr_conflict')) for r in records),
+        ocr_recovered=sum(bool(r.get('ocr_recovered')) for r in records),
+        sample_selection='fixed' if sample is not None else ('all' if limit is None else 'ocr-stratified-exploration'),
+        total_eligible=len(groups),
+        sampled=len(report),
+        processed=len(report),
+        matched=sum(r['text'] is not None for r in report),
+        candidates=sum(r['point'] is not None for r in report),
+        vision_reviewed=sum(r['vision_status'] == '已复核' for r in report),
+        counts=counts,
+        cancelled=cancelled,
+        rows=report,
+    ))
 
 
 if __name__ == '__main__':

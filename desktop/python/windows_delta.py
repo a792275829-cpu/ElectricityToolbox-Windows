@@ -1,6 +1,7 @@
 """Windows file deltas: prepare an isolated, hard-linked installation sibling."""
 from __future__ import annotations
 
+import concurrent.futures
 from dataclasses import dataclass
 import io
 import json
@@ -135,6 +136,7 @@ def inventory(root, cancel=None):
     """
     root, result = _io_path(root), {}
     _plain(root)
+    files = []
     for top in ('electricity-toolbox.exe', 'uninstall.exe', 'payload'):
         path = root / top
         if not path.exists():
@@ -147,10 +149,21 @@ def inventory(root, cancel=None):
             cancelled(cancel)
             name = path.relative_to(root).as_posix()
             windows_name(name)
-            result[name] = ({'type': 'dir'} if stat.S_ISDIR(info.st_mode) else
-                dict(type='file', size=info.st_size, sha256=digest(path, cancel)))
+            if stat.S_ISDIR(info.st_mode):
+                result[name] = {'type': 'dir'}
+            else:
+                result[name] = None
+                files.append((name, path, info.st_size))
             if len(result) > MAX_ENTRIES:
                 raise UpdateError('Windows 程序文件过多')
+    if len(files) >= 32:
+        workers = min(8, max(2, os.cpu_count() or 4))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for (name, _, size), sha in zip(files, pool.map(lambda item: digest(item[1], cancel), files)):
+                result[name] = dict(type='file', size=size, sha256=sha)
+    else:
+        for name, path, size in files:
+            result[name] = dict(type='file', size=size, sha256=digest(path, cancel))
     validate_inventory(result)
     return result
 
@@ -234,6 +247,19 @@ def _metadata(raw, base, target):
         raise UpdateError('Windows 补丁清单无效') from error
 
 
+def _is_runtime_empty_browser_locales(path, name, current, expected):
+    """Headless Chromium creates an empty locales/ dir next to headless_shell.exe at runtime."""
+    parts = path.parts
+    if (len(parts) != 6 or parts[:3] != ('payload', 'runtime', 'ms-playwright')
+            or not parts[3].startswith('chromium') or not parts[4].startswith('chrome-')
+            or parts[5] != 'locales'):
+        return False
+    if expected.get(path.parent.as_posix()) != {'type': 'dir'}:
+        return False
+    prefix = name + '/'
+    return not any(other.startswith(prefix) for other in current)
+
+
 def _remove_added_bytecode(stage, current, expected):
     """Discard regenerable extra caches in staging without relaxing managed hashes."""
     if any(current.get(name) != item for name, item in expected.items()):
@@ -244,7 +270,8 @@ def _remove_added_bytecode(stage, current, expected):
         if not name.startswith('payload/'):
             return False
         if item['type'] == 'dir':
-            if path.name != '__pycache__' or expected.get(path.parent.as_posix()) != {'type': 'dir'}:
+            is_pycache = path.name == '__pycache__' and expected.get(path.parent.as_posix()) == {'type': 'dir'}
+            if not is_pycache and not _is_runtime_empty_browser_locales(path, name, current, expected):
                 return False
         else:
             match = re.fullmatch(r'(.+)\.cpython-[0-9]+(?:\.opt-[12])?\.pyc', path.name)

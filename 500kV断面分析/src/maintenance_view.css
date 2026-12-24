@@ -1,0 +1,20 @@
+#edges .edge.maintenance {
+  stroke: #000 !important;
+  stroke-width: 4 !important;
+  opacity: 1;
+  filter: none !important;
+  transition: opacity .16s ease, stroke-width .16s ease;
+}
+#edges .edge.maintenance.active, #edges .edge.maintenance.hover { stroke-width: 6 !important; }
+#edges .edge.maintenance.context-dimmed { opacity: .55; }
+.maintenance-panel { margin: 0 0 14px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.maintenance-panel summary { cursor: pointer; font-size: 13px; font-weight: 650; }
+.maintenance-panel p, .maintenance-panel li { font-size: 12px; line-height: 1.6; }
+.maintenance-panel ul { padding-left: 18px; }
+.maintenance-panel button { color: var(--blue); text-align: left; border: 0; background: none; cursor: pointer; padding: 4px 0; }
+.maintenance-panel button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.maintenance-date { color: var(--muted); }
+#nodePriceTooltip { max-width: min(420px, calc(100vw - 24px)); }
+#nodePriceValue { display: block; white-space: pre-line; }
+#mapPriceMaintenance { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 8px; white-space: pre-line; overflow-wrap: anywhere; font-size: 12px; }
+#mapPriceMaintenance[hidden] { display: none; }

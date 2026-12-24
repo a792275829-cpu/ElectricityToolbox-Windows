@@ -596,5 +596,115 @@ class TaskRegistryTests(unittest.TestCase):
         self.assertEqual((), registry.terminate_all())
 
 
+class ServiceLogRefactorTests(unittest.TestCase):
+    def test_snapshots_and_events_use_second_precision_and_emit_startup_log(self) -> None:
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from toolbox.service import ToolboxService, RESULT_PREFIX
+        from toolbox.tasks import ProcessResult
+
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            service = ToolboxService(workspace)
+
+            def fake_run(self_runner, command, *, cwd, env, token, on_output, **kwargs):
+                on_output("常规输出行\n")
+                on_output(RESULT_PREFIX + '{"message": "全部完成", "outputs": []}\n')
+                return ProcessResult(returncode=0)
+
+            with patch("toolbox.service.validate", return_value={}), \
+                 patch("toolbox.service.ProcessRunner.run", new=fake_run):
+                task_id = service.call("start", {
+                    "tool_id": "online-energy",
+                    "action": "run",
+                    "values": {},
+                    "request_id": "req-log-test-1",
+                    "confirmed": True,
+                })
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    snaps = service.call("tasks", {})
+                    target = next((s for s in snaps if s["id"] == task_id), None)
+                    if target and target["state"] == "succeeded":
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(target)
+                self.assertEqual(target["state"], "succeeded")
+                for key in ("created_at", "started_at", "finished_at"):
+                    val = target[key]
+                    self.assertIsInstance(val, str)
+                    self.assertEqual(len(val), 19, f"{key} should be YYYY-MM-DDTHH:MM:SS, got {val}")
+                    self.assertNotIn(".", val)
+
+                ev_resp = service.call("events", {"after": 0})
+                log_events = [e for e in ev_resp["events"] if e["task_id"] == task_id and e["kind"] == "log"]
+                self.assertGreaterEqual(len(log_events), 2)
+                self.assertIn("任务已开始，正在准备", log_events[0]["message"])
+                for ev in log_events:
+                    self.assertIn("created_at", ev)
+                    self.assertEqual(len(ev["created_at"]), 19)
+                    self.assertNotIn(".", ev["created_at"])
+
+                read_resp = service.call("ui.logs.read", {"task_id": task_id})
+                self.assertTrue(any("任务已开始，正在准备" in line for line in read_resp["lines"]))
+                self.assertTrue(any("常规输出行" in line for line in read_resp["lines"]))
+
+    def test_ui_logs_read_redacts_and_rejects_outside_paths(self) -> None:
+        from datetime import datetime
+        from tempfile import TemporaryDirectory
+        from toolbox.service import ToolboxService
+        from toolbox.tasks.models import TaskSnapshot, TaskState
+        from toolbox_storage import data_path
+
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            service = ToolboxService(workspace)
+            logs_dir = data_path(workspace / "logs" / "runs")
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            valid_log = logs_dir / "sample.log"
+            valid_log.write_text("普通日志\npassword=super-secret-value\n", encoding="utf-8")
+            outside_log = workspace / "outside.log"
+            outside_log.write_text("secret", encoding="utf-8")
+
+            service.registry._snapshots["t-valid"] = TaskSnapshot(
+                task_id="t-valid",
+                name="测试任务",
+                state=TaskState.SUCCEEDED,
+                log_path=str(valid_log),
+                finished_at=datetime.now(),
+            )
+            service.registry._snapshots["t-outside"] = TaskSnapshot(
+                task_id="t-outside",
+                name="越界任务",
+                state=TaskState.SUCCEEDED,
+                log_path=str(outside_log),
+                finished_at=datetime.now(),
+            )
+
+            res = service.call("ui.logs.read", {"task_id": "t-valid"})
+            self.assertEqual(res["lines"][0], "普通日志")
+            self.assertNotIn("super-secret-value", res["lines"][1])
+            self.assertIn("[已隐藏]", res["lines"][1])
+
+            with self.assertRaises(ValueError):
+                service.call("ui.logs.read", {"task_id": "t-outside"})
+
+    def test_ui_logs_save_uses_second_precision_filename(self) -> None:
+        import re
+        from tempfile import TemporaryDirectory
+        from toolbox.service import ToolboxService
+
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            service = ToolboxService(workspace)
+            saved1 = Path(service.call("ui.logs.save", {"tool_id": "online-energy", "text": "hello"}))
+            saved2 = Path(service.call("ui.logs.save", {"tool_id": "online-energy", "text": "world"}))
+            self.assertTrue(saved1.is_file())
+            self.assertTrue(saved2.is_file())
+            self.assertNotEqual(saved1, saved2)
+            self.assertRegex(saved1.name, r"^\d{8}-\d{6}(?:-\d+)?\.log$")
+            self.assertRegex(saved2.name, r"^\d{8}-\d{6}(?:-\d+)?\.log$")
+
+
 if __name__ == "__main__":
     unittest.main()

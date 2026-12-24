@@ -199,6 +199,7 @@ def build_map_html(
     analysis_data: dict | None = None,
     processed_stats: dict[str, int] | None = None,
     threshold: float = 80.0,
+    maintenance_data: dict | None = None,
 ) -> None:
     topology_path = Path(topology_path)
     original_price_path = Path(original_price_path)
@@ -282,6 +283,39 @@ def build_map_html(
                     "prices": [curve_rows[name]["prices"].get(t) for t in time_headers] if name in curve_rows else []}
                    for region in curve_regions for city in region["cities"] for name in city["nodes"]]
 
+    uncomputed_edges = []
+    calculable_edges = 0
+    for edge in edges:
+        missing_ends = [name for name in (edge.a, edge.b) if name not in matched_rows]
+        if missing_ends:
+            uncomputed_edges.append({
+                "edge": f"{edge.a}-{edge.b}",
+                "a": edge.a,
+                "b": edge.b,
+                "missing_endpoints": missing_ends,
+                "reason": f"端点缺少电价（{'、'.join(missing_ends)}）",
+            })
+            continue
+        pa = matched_rows[edge.a]["prices"]
+        pb = matched_rows[edge.b]["prices"]
+        has_pair = any(
+            pa.get(time_headers[i]) is not None
+            and pb.get(time_headers[i]) is not None
+            and pa.get(time_headers[i - 1]) is not None
+            and pb.get(time_headers[i - 1]) is not None
+            for i in range(1, len(time_headers))
+        )
+        if not has_pair:
+            uncomputed_edges.append({
+                "edge": f"{edge.a}-{edge.b}",
+                "a": edge.a,
+                "b": edge.b,
+                "missing_endpoints": [],
+                "reason": "两端缺少共同有效的相邻时点电价",
+            })
+        else:
+            calculable_edges += 1
+
     data = {
         "nodes": nodes,
         "regions": regions,
@@ -298,6 +332,9 @@ def build_map_html(
             "processed_rows": processed_stats["rows"],
             "skipped_duplicate_edges": skipped_duplicates,
             "missing_price_nodes": [node for node in topology_nodes if node not in matched_rows],
+            "topology_edges": len(edges),
+            "calculable_edges": calculable_edges,
+            "uncomputed_edges": uncomputed_edges,
             "min_section_intervals": MIN_SECTION_INTERVALS,
             "threshold": float(threshold),
             "section_interval_basis": "daily_accumulated",
@@ -307,6 +344,18 @@ def build_map_html(
             **coordinate_metadata,
         },
     }
+
+    if maintenance_data is not None:
+        from toolbox_section_maintenance import attach_maintenance
+        attach_maintenance(data, maintenance_data)
+        summary = data["maintenance"]
+        print(
+            f"检修核对：运行日 {summary['run_date']}，对比日 {summary['compare_date']}；"
+            f"500kV 检修 {summary['voltage_500']} 条，线路/开关 {summary['line_records']} 条，"
+            f"匹配 {summary['matched_edges']} 条边（{summary['matched_records']} 条），"
+            f"未匹配 {len(summary['unmatched'])} 条，其他设备 {len(summary['separate'])} 条。",
+            flush=True,
+        )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(_render_html(data), encoding="utf-8")
@@ -739,6 +788,8 @@ def _outline_points() -> str:
 def _render_html(data: dict[str, object]) -> str:
     json_data = json.dumps(data, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
     curve_css, curve_js = view_assets()
+    maintenance_css = Path(__file__).with_name("maintenance_view.css").read_text(encoding="utf-8")
+    maintenance_js = Path(__file__).with_name("maintenance_view.js").read_text(encoding="utf-8")
     outline = _outline_points()
     diagram_mode = data.get("metadata", {}).get("coordinate_mode") == "wiring-diagram"
     try:
@@ -759,6 +810,20 @@ def _render_html(data: dict[str, object]) -> str:
         """
     else:
         substrate = f'<polygon class="province" points="{outline}"></polygon><polyline class="coast" points="{outline}"></polyline>'
+    uncomputed_list = data.get("metadata", {}).get("uncomputed_edges") or []
+    calculable_count = data.get("metadata", {}).get("calculable_edges")
+    if uncomputed_list:
+        items_html = "".join(
+            f"<li><strong>{html.escape(item['edge'])}</strong>：{html.escape(item['reason'])}</li>"
+            for item in uncomputed_list
+        )
+        uncomputed_disclosure = (
+            f'<details class="uncomputed-disclosure" role="region" aria-label="未计算价差范围说明">'
+            f'<summary>可计算 {calculable_count} 条 · 缺价未计算 {len(uncomputed_list)} 条（未计算不代表未发现阻塞，点击查看明细）</summary>'
+            f'<ul>{items_html}</ul></details>'
+        )
+    else:
+        uncomputed_disclosure = ""
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1174,6 +1239,17 @@ def _render_html(data: dict[str, object]) -> str:
     .map-legend ul {{ margin:4px 0; padding-inline-start:1.2rem; }}
     .map-feedback {{ margin:0 8px; color:var(--muted); }}
     .map-feedback:empty {{ display:none; }}
+    .uncomputed-disclosure {{
+      margin: 4px 12px 0;
+      padding: 6px 10px;
+      border: 1px solid #d8b27c;
+      border-radius: 8px;
+      background: #fff6e5;
+      color: #805522;
+      font-size: 12.5px;
+    }}
+    .uncomputed-disclosure summary {{ cursor: pointer; font-weight: 600; }}
+    .uncomputed-disclosure ul {{ margin: 6px 0 2px; padding-left: 18px; max-height: 120px; overflow: auto; }}
     @media (max-height: 640px) {{
       .map-pane {{ height:auto; min-height:100dvh; }}
       #map {{ min-height: min(360px, 60vh); }}
@@ -1200,6 +1276,7 @@ def _render_html(data: dict[str, object]) -> str:
     }}
   </style>
   <style>{curve_css}</style>
+  <style>{maintenance_css}</style>
 </head>
 <body data-theme="light">
   <div class="app">
@@ -1232,6 +1309,7 @@ def _render_html(data: dict[str, object]) -> str:
         </div>
         <input class="node-search" id="nodeSearch" type="search" placeholder="搜索节点，回车或移开焦点定位" aria-label="搜索节点">
         </div>
+        {uncomputed_disclosure}
         <p class="map-feedback" id="nodeSearchStatus" role="status"></p>
         <span id="mapKeyHelp" class="map-key-help">方向键平移，加号和减号缩放，Home 键重置视野。</span>
         <svg id="map" viewBox="0 0 {SVG_W} {SVG_H}" role="group" tabindex="0" aria-label="{map_label}" aria-describedby="mapKeyHelp">
@@ -1261,7 +1339,7 @@ def _render_html(data: dict[str, object]) -> str:
         </section>
       </div>
     </main>
-    <aside class="side">
+    <aside class="side" id="sideContent">
       <section id="selectionDetails" hidden aria-label="所选节点或线路电价">
       <p class="panel-title" id="detailTitle"></p>
       <p id="detailTimePrice" class="source"></p>
@@ -1283,6 +1361,7 @@ def _render_html(data: dict[str, object]) -> str:
   </div>
   <div id="nodePriceTooltip" class="curve-tooltip" role="tooltip" hidden>
     <b id="nodePriceValue"></b>
+    <div id="mapPriceMaintenance" hidden></div>
   </div>
   <script>
     const DATA = {json_data};
@@ -1757,36 +1836,55 @@ def _render_html(data: dict[str, object]) -> str:
       nodePriceHover?.element.removeAttribute('aria-describedby');
       nodePriceHover = null;
     }}
-    function showNodePriceTooltip(node, element, clientX, clientY) {{
+    function showNodePriceTooltip(node, element, clientX, clientY, edge = null) {{
       const tooltip = document.getElementById('nodePriceTooltip');
       if (nodePriceHover?.element !== element) nodePriceHover?.element.removeAttribute('aria-describedby');
-      const cached = nodePriceHover?.node === node && nodePriceHover.element === element && nodePriceHover.slot === topologyTimeSlot && !tooltip.hidden;
+      const cached = nodePriceHover?.node === node && nodePriceHover.edge === edge && nodePriceHover.element === element && nodePriceHover.slot === topologyTimeSlot && !tooltip.hidden;
       let box = cached ? nodePriceHover.box : null;
       if (!cached) {{
         element.setAttribute('aria-describedby', 'nodePriceTooltip');
-        const price = node.prices[topologyTimeIndices[topologyTimeSlot]];
-        document.getElementById('nodePriceValue').textContent = Number.isFinite(price) ? price.toFixed(4) : '暂无数据';
+        const priceAt = n => n?.prices[topologyTimeIndices[topologyTimeSlot]];
+        const price = priceAt(node);
+        document.getElementById('nodePriceValue').textContent = edge
+          ? [topologyTimes[topologyTimeSlot], ...[edge.a, edge.b].map(name => {{
+              const value = priceAt(nodeByName.get(name));
+              return `${{name}}：${{Number.isFinite(value) ? value.toFixed(4) + ' 元/MWh' : '暂无数据'}}`;
+            }})].join('\\n')
+          : Number.isFinite(price) ? price.toFixed(4) : '暂无数据';
+        const records = edge ? (edge.maintenance || [])
+          : (edgesByNode.get(node.name) || []).flatMap(item => item.maintenance || []);
+        const maintenance = document.getElementById('mapPriceMaintenance');
+        maintenance.textContent = [...new Set(records.map(record => `${{record.elementName}}\\n开始：${{record.startDate}}`))].join('\\n');
+        maintenance.hidden = !records.length;
         tooltip.hidden = false;
         box = tooltip.getBoundingClientRect();
       }}
-      nodePriceHover = {{node, element, clientX, clientY, box, slot:topologyTimeSlot}};
+      nodePriceHover = {{node, edge, element, clientX, clientY, box, slot:topologyTimeSlot}};
       const left = clientX + 16 + box.width < innerWidth - 12 ? clientX + 16 : clientX - box.width - 16;
       tooltip.style.left = `${{Math.max(12, Math.min(innerWidth - box.width - 12, left))}}px`;
       tooltip.style.top = `${{Math.max(12, Math.min(innerHeight - box.height - 12, clientY + 14))}}px`;
     }}
-    function bindNodePriceTooltip(element, node) {{
-      const show = event => showNodePriceTooltip(node, element, event.clientX, event.clientY);
+    function bindNodePriceTooltip(element, node, edge = null) {{
+      const show = event => showNodePriceTooltip(node, element, event.clientX, event.clientY, edge);
       element.addEventListener('pointerenter', show);
       element.addEventListener('pointermove', show);
-      element.addEventListener('pointerleave', hideNodePriceTooltip);
+      element.addEventListener('pointerleave', event => {{
+        if (event.pointerType !== 'touch') hideNodePriceTooltip();
+      }});
+      element.addEventListener('pointerup', event => {{
+        if (event.pointerType === 'touch') show(event);
+      }});
       element.addEventListener('focus', () => requestAnimationFrame(() => {{
         if (document.activeElement !== element) return;
         const box = element.getBoundingClientRect();
-        showNodePriceTooltip(node, element, box.x + box.width / 2, box.y + box.height / 2);
+        showNodePriceTooltip(node, element, box.x + box.width / 2, box.y + box.height / 2, edge);
       }}));
       element.addEventListener('blur', hideNodePriceTooltip);
     }}
     window.addEventListener('scroll', hideNodePriceTooltip, true);
+    document.addEventListener('pointerdown', event => {{
+      if (nodePriceHover && !nodePriceHover.element.contains(event.target)) hideNodePriceTooltip();
+    }});
     window.addEventListener('resize', hideNodePriceTooltip);
     document.getElementById('showRegionCurves').addEventListener('click', hideNodePriceTooltip);
     document.addEventListener('keydown', event => {{ if (event.key === 'Escape') hideNodePriceTooltip(); }});
@@ -2201,8 +2299,8 @@ def _render_html(data: dict[str, object]) -> str:
       refreshDetailTimePrice();
       syncTimeAxisLabels(slider, document.getElementById('topologyTimeLabel'), topologyTimeSlot);
       if (nodePriceHover) {{
-        const {{node, element, clientX, clientY}} = nodePriceHover;
-        showNodePriceTooltip(node, element, clientX, clientY);
+        const {{node, edge, element, clientX, clientY}} = nodePriceHover;
+        showNodePriceTooltip(node, element, clientX, clientY, edge);
       }}
       if (reveal) {{
         flowVisible = true;
@@ -2713,6 +2811,7 @@ def _render_html(data: dict[str, object]) -> str:
 
     clearSelection();
   </script>
+  <script>{maintenance_js}</script>
   {VIEW_HTML}
   <script>{curve_js}</script>
 </body>

@@ -1,7 +1,7 @@
 ﻿param([Parameter(Mandatory=$true)][string]$PythonRoot, [string]$ForecastWorkbook, [switch]$FullOnly,
       [switch]$PruneArchive, [switch]$DryRun, [switch]$KeepGuard, [string]$ArchiveRoot,
-      [switch]$DevelopmentBuild, [string]$BaselineInstaller,
-      [switch]$Gpui, [string]$Makensis = $env:TOOLBOX_MAKENSIS,
+      [switch]$DevelopmentBuild, [string]$BaselineInstaller, [switch]$DeferRestoreCheck,
+      [string]$UnpackedDir, [switch]$Gpui, [string]$Makensis = $env:TOOLBOX_MAKENSIS,
       [string]$SignCommandJson = $env:TOOLBOX_SIGN_COMMAND_JSON,
       [string]$CertificateThumbprint = $env:TOOLBOX_SIGN_CERT_THUMBPRINT)
 $ErrorActionPreference = 'Stop'
@@ -147,6 +147,8 @@ if ($DevelopmentBuild) {
 $deltaArguments = @('packaging/windows/build_updates.py', '--installer', (Join-Path $output $downloadName), '--output', $output)
 if ($FullOnly) { $deltaArguments += '--full-only' }
 elseif ($BaselineInstaller) { $deltaArguments += @('--base-installer', $BaselineInstaller) }
+if ($DeferRestoreCheck) { $deltaArguments += '--defer-restore-check' }
+if ($UnpackedDir) { $deltaArguments += @('--keep-unpacked', $UnpackedDir) }
 Run-Native "$root/.venv/Scripts/python.exe" $deltaArguments
 
 # A release without this index silently disables the delta channel for every client.
