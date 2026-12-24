@@ -206,12 +206,17 @@ class MaintenanceTests(unittest.TestCase):
             topology.write_text("## 2. 接线\n### 粤东\n胪岗站-盘龙站\n", encoding="utf-8")
             capture = Path(d) / "maintenance.json"
             capture.write_text(json.dumps(snapshot([record()])), encoding="utf-8")
-            outputs = run_many(
-                [Path(os.path.relpath(raw))],
-                Path(d) / "out",
-                topology_path=topology,
-                maintenance_json=capture,
-            )
+            previous_cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                outputs = run_many(
+                    [Path(raw.name)],
+                    Path(d) / "out",
+                    topology_path=topology,
+                    maintenance_json=capture,
+                )
+            finally:
+                os.chdir(previous_cwd)
             self.assertIn('"matched_records": 1', outputs[0].read_text(encoding="utf-8"))
 
     def test_toolbox_section_command_enables_maintenance_by_default(self):
