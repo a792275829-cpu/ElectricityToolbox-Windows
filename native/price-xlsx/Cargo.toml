@@ -1,6 +1,6 @@
 [package]
 name = "toolbox-price-xlsx"
-version = "0.1.53"
+version = "0.1.54"
 edition = "2021"
 
 [[bin]]
@@ -32,6 +32,5 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = true

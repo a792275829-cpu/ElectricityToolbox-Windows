@@ -36,11 +36,19 @@ def generate_blockage_map(
     output_dir: Path,
     threshold: float = 80.0,
     html_name: str | None = None,
-    *, keep_processed: bool = False,
+    *,
+    keep_processed: bool = False,
+    maintenance_data: dict | None = None,
 ) -> BlockageMapResult:
     topology_path = Path(topology_path)
     raw_price_path = Path(raw_price_path)
     output_dir = Path(output_dir)
+    if maintenance_data is not None:
+        repo_root = Path(__file__).resolve().parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from toolbox_section_maintenance import normalize_snapshot, workbook_trade_date
+        maintenance_data = normalize_snapshot(maintenance_data, workbook_trade_date(raw_price_path))
     output_dir.mkdir(parents=True, exist_ok=True)
 
     html_path = output_dir / (html_name or default_html_name(raw_price_path))
@@ -51,10 +59,25 @@ def generate_blockage_map(
     with excel_session():
         if topology_path.suffix.lower() == '.json':
             with tempfile.TemporaryDirectory(prefix="500kv_blockage_") as temporary:
-                return _run_editor_pipeline(topology_path, raw_price_path, Path(temporary), threshold, html_path,
-                                            processed if keep_processed else None)
-        return _run_pipeline(topology_path, raw_price_path, output_dir, threshold, html_path, processed,
-                             keep_processed=keep_processed)
+                return _run_editor_pipeline(
+                    topology_path,
+                    raw_price_path,
+                    Path(temporary),
+                    threshold,
+                    html_path,
+                    processed if keep_processed else None,
+                    maintenance_data=maintenance_data,
+                )
+        return _run_pipeline(
+            topology_path,
+            raw_price_path,
+            output_dir,
+            threshold,
+            html_path,
+            processed,
+            keep_processed=keep_processed,
+            maintenance_data=maintenance_data,
+        )
 
 
 def _run_pipeline(
@@ -64,10 +87,19 @@ def _run_pipeline(
     threshold: float,
     html_path: Path,
     processed_price_path: Path,
-    *, keep_processed: bool = False,
+    *,
+    keep_processed: bool = False,
+    maintenance_data: dict | None = None,
 ) -> BlockageMapResult:
     if topology_path.suffix.lower() == '.json':
-        return _run_editor_pipeline(topology_path, raw_price_path, output_dir, threshold, html_path)
+        return _run_editor_pipeline(
+            topology_path,
+            raw_price_path,
+            output_dir,
+            threshold,
+            html_path,
+            maintenance_data=maintenance_data,
+        )
     with topology_cache_scope():
         dedupe_result = process_workbook(
             raw_price_path,
@@ -95,6 +127,7 @@ def _run_pipeline(
             analysis_data=analysis_result.data,
             processed_stats={"rows": dedupe_result.kept_rows, "sheets": len(dedupe_result.cleaned.worksheets)},
             threshold=threshold,
+            maintenance_data=maintenance_data,
         )
 
     return BlockageMapResult(
@@ -107,7 +140,16 @@ def _run_pipeline(
     )
 
 
-def _run_editor_pipeline(topology_path, raw_price_path, work_dir, threshold, html_path, cleaned_path=None):
+def _run_editor_pipeline(
+    topology_path,
+    raw_price_path,
+    work_dir,
+    threshold,
+    html_path,
+    cleaned_path=None,
+    *,
+    maintenance_data: dict | None = None,
+):
     repo_root = Path(__file__).resolve().parents[2]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
@@ -133,7 +175,8 @@ def _run_editor_pipeline(topology_path, raw_price_path, work_dir, threshold, htm
         _verify_cleaned_workbook(cleaned_path, analysis.data)
     build_map_html(topology, raw_price_path, processed, analysis.output_path, html_path,
                    node_positions_path=positions, analysis_data=analysis.data,
-                   processed_stats={"rows": len(rows) - 1, "sheets": 1}, threshold=threshold)
+                   processed_stats={"rows": len(rows) - 1, "sheets": 1}, threshold=threshold,
+                   maintenance_data=maintenance_data)
     return BlockageMapResult(html_path, analysis.matched_nodes,
                             max(0, imported['rows']-analysis.matched_nodes),
                             analysis.flagged_edges, analysis.flagged_intervals, cleaned_path)
@@ -152,7 +195,23 @@ def main() -> None:
     parser.add_argument("--threshold", default=80.0, type=float, help="价差阈值，默认 80 元/MWh")
     parser.add_argument("--html-name", help="输出 HTML 文件名；默认使用原数据文件名加_500kV分析")
     parser.add_argument("--keep-processed", action="store_true", help="交付清洗后的节点电价工作簿")
+    maintenance = parser.add_mutually_exclusive_group()
+    maintenance.add_argument("--fetch-maintenance", action="store_true", help="按 Excel 标题 D / D−1 在线读取检修")
+    maintenance.add_argument("--maintenance-json", type=Path, help="读取同日期检修接口快照（离线核对）")
     args = parser.parse_args()
+
+    maintenance_data = None
+    if args.fetch_maintenance or args.maintenance_json:
+        repo_root = Path(__file__).resolve().parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from toolbox_section_maintenance import collect_snapshots, read_snapshot, workbook_trade_date
+        day = workbook_trade_date(args.raw_prices)
+        maintenance_data = (
+            read_snapshot(args.maintenance_json, day)
+            if args.maintenance_json
+            else collect_snapshots([day])[day]
+        )
 
     result = generate_blockage_map(
         topology_path=args.topology,
@@ -161,6 +220,7 @@ def main() -> None:
         threshold=args.threshold,
         html_name=args.html_name,
         keep_processed=args.keep_processed,
+        maintenance_data=maintenance_data,
     )
 
     print(f"阻塞地图HTML: {result.html_path}")

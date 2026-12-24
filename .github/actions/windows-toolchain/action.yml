@@ -2,11 +2,22 @@ name: Windows toolchain and tests
 description: Install pinned Windows x64 Python and optionally run the common test suite
 inputs:
   full:
-    description: Install Node and Rust and run the complete test suite
+    description: Install Node and Rust and optionally run the complete test suite
     default: 'false'
+  run_tests:
+    description: Run the full Rust/Python/Node test suite (skip on formal tag releases already verified on main CI)
+    default: 'true'
 runs:
   using: composite
   steps:
+    - name: Exclude CI build and temp directories from Windows Defender real-time scanning
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: |
+        $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA\uv") | Where-Object { $_ }
+        foreach ($path in $paths) {
+          try { Add-MpPreference -ExclusionPath $path -ErrorAction Stop } catch { Write-Warning "Skipping Defender exclusion for ${path}: $_" }
+        }
     - name: Install pinned standalone Python
       shell: pwsh
       run: |
@@ -19,7 +30,7 @@ runs:
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         "$env:GITHUB_WORKSPACE/.venv/Scripts" >> $env:GITHUB_PATH
     - name: Check Markdown relative links
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
       run: python -X utf8 tools/check_doc_links.py
     - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -44,6 +55,8 @@ runs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       if: inputs.full == 'true'
       with:
+        shared-key: windows-x64-rust
+        save-if: ${{ github.ref == 'refs/heads/main' }}
         workspaces: |
           native/price-xlsx -> target
           desktop/gpui -> target
@@ -52,34 +65,34 @@ runs:
       run: >-
         python -m pip install --only-binary :all: --require-hashes -r packaging/windows/build-requirements.txt
     - shell: pwsh
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       run: >-
         python -m pip install --only-binary :all: --require-hashes
         -r packaging/windows/runtime-win-x64.lock.txt
     - name: Install Chromium for browser lifecycle regressions
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
       run: python -m playwright install chromium
     - name: Source launcher dependency and version smoke
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
       run: ./start_source_test.ps1 -Smoke -Python (Get-Command python).Source
     - name: Run GPUI desktop tests
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       working-directory: desktop/gpui
       shell: pwsh
       run: cargo test --locked
     - run: python native/price-xlsx/build.py
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
     - run: cargo test --manifest-path native/price-xlsx/Cargo.toml --locked
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
     - run: python packaging/tauri/version.py check --require-notes
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
     - name: Install optional uploader dependencies
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       working-directory: 电力工具脚本/private-data-uploader-tool
       shell: pwsh
       run: npm ci --ignore-scripts --no-audit --no-fund
@@ -97,7 +110,7 @@ runs:
         if (-not (Test-Path -LiteralPath $nsis -PathType Leaf)) { throw 'Pinned NSIS archive is incomplete.' }
         "TOOLBOX_MAKENSIS=$nsis" >> $env:GITHUB_ENV
     - name: All registered Python and Node regressions
-      if: inputs.full == 'true'
+      if: inputs.full == 'true' && inputs.run_tests == 'true'
       env:
         TOOLBOX_XLSX_BACKEND: rust
         TOOLBOX_COMPUTE_BACKEND: rust

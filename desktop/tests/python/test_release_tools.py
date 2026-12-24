@@ -285,6 +285,31 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0][-2:], ["--patch", updates / PATCH])
                 self.assertTrue((args.output / PATCH).is_file())
 
+    def test_collect_forwards_pre_unpacked_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            new_root, old_root = root / "unpacked-new", root / "unpacked-old"
+            new_root.mkdir()
+            old_root.mkdir()
+            args = SimpleNamespace(old=root / publisher.installer_name("v0.1.48"), dist=root / "dist",
+                                   output=root / "assets", full_only=False, repair_old=None,
+                                   new_root=new_root, old_root=old_root)
+            updates = args.dist / f"updates-{TAG[1:]}"
+            updates.mkdir(parents=True)
+            (updates / publisher.INDEX).write_text(
+                json.dumps(dict(patches=[dict(base="0.1.48", target=TAG[1:], name=PATCH)])), encoding="utf-8")
+            (updates / PATCH).write_bytes(b"delta")
+            for name in (publisher.installer_name(TAG), publisher.installer_name(TAG) + ".sha256",
+                         f"source-{TAG[1:]}.json"):
+                (args.dist / name).write_bytes(b"fixture")
+            with patch.object(release_ci.subprocess, "run") as run:
+                release_ci.collect(TAG, args)
+            cmd = run.call_args.args[0]
+            self.assertIn("--new-root", cmd)
+            self.assertIn(new_root, cmd)
+            self.assertIn("--old-root", cmd)
+            self.assertIn(old_root, cmd)
+
 
 class GitHubTransportTests(unittest.TestCase):
     def test_annotated_tag_must_match_requested_tag_and_direct_commit(self):

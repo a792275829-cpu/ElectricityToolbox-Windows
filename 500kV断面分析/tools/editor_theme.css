@@ -1,30 +1,43 @@
-/* Shared controls and status colors for the 500/220kV editors. */
+/* Shared controls and status colors synced with the Windows GPUI toolbox light palette. */
 :root {
   color-scheme: light;
-  accent-color: var(--focus);
-  font: 14px/1.5 "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-  --bg: #fffcf7;
-  --hover: #f0e8dd;
-  --control-line: #b5a799;
-  --input-line: #9a8b7d;
-  --radius-control: 6px;
-  --font-size-title: 1.375rem;
-  --disabled-bg: #f1ece4;
-  --disabled-ink: #746a60;
-  --panel: #f0ebe2;
-  --line: #dcd2c6;
-  --ink: #2d2823;
-  --muted: #665c52;
-  --focus: #955438;
-  --terracotta: #d77757;
-  --decision-line: #b1b9f9;
-  --selected: #f1e0d4;
-  --pressed: #e9d9cb;
-  --warning: #805522;
-  --success: #43634b;
-  --success-bg: #edf1e8;
-  --error: #923e33;
-  --error-bg: #f6e9e3;
+  accent-color: var(--accent);
+  font: 13px/1.5 "Microsoft YaHei UI", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-ui: "Microsoft YaHei UI", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --sidebar: #f1f4f8;
+  --panel: #f3f6f9;
+  --subtle: #f3f6f9;
+  --hover: #eaedf2;
+  --line: #e1e7ee;
+  --border-subtle: #edf1f6;
+  --control-line: #c4cfdb;
+  --input-line: #c4cfdb;
+  --radius-control: 8px;
+  --radius-lg: 11px;
+  --font-size-title: 1.125rem;
+  --disabled-bg: #f3f6f9;
+  --disabled-ink: #6c7c8c;
+  --ink: #16202a;
+  --secondary: #485868;
+  --muted: #6c7c8c;
+  --accent: #1d567e;
+  --accent-hover: #164465;
+  --on-accent: #ffffff;
+  --focus: #1d567e;
+  --terracotta: #1d567e;
+  --decision-line: #1d567e;
+  --selected: #e4eff8;
+  --pressed: #d4e5f3;
+  --warning: #92400e;
+  --warning-bg: #fffbeb;
+  --success: #166534;
+  --success-bg: #ecfdf5;
+  --error: #b42318;
+  --error-bg: #fef2f2;
+  --shade: rgb(15 23 42 / 20%);
 }
 :where(button, input, select, textarea, summary, dialog) { font: inherit; }
 html body :is(button, input, select, textarea):disabled {
@@ -59,46 +72,63 @@ html body :is(button, input, select, textarea):disabled {
 #editorConfirm {
   width: min(450px, calc(100vw - 32px));
   padding: 20px;
-  border: 1px solid var(--line);
-  border-block-start: 2px solid var(--decision-line);
-  border-radius: 4px;
+  border: 1px solid var(--control-line);
+  border-block-start: 3px solid var(--accent);
+  border-radius: var(--radius-lg);
   color: var(--ink);
   background: var(--bg);
 }
-#editorConfirm::backdrop { background: rgb(45 40 35 / 25%); }
-#editorConfirm h2 { margin: 0; font-size: 18px; }
-#editorConfirm p { margin: 10px 0 0; overflow-wrap: anywhere; }
+#editorConfirm::backdrop { background: var(--shade); }
+#editorConfirm h2 { margin: 0; font-size: 16px; font-weight: 600; }
+#editorConfirm p { margin: 10px 0 0; overflow-wrap: anywhere; color: var(--secondary); }
 #editorConfirm .dialogActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 #editorConfirm button {
-  min-block-size: 36px;
-  padding: 6px 12px;
+  min-block-size: 32px;
+  padding: 5px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-control);
   color: var(--ink);
   background: var(--bg);
+  font-weight: 500;
   cursor: pointer;
 }
-#editorConfirm button:hover { background: var(--hover); }
-#editorConfirm .primary { border-color: var(--terracotta); background: var(--selected); }
-#editorConfirm .primary:hover { background: var(--pressed); }
+#editorConfirm button:hover:not(:disabled) { background: var(--hover); border-color: var(--control-line); }
+#editorConfirm .primary:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+#editorConfirm .primary:hover:not(:disabled) {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+}
 @media (forced-colors: active) {
   :root {
     --bg: Canvas;
+    --surface: Canvas;
+    --sidebar: Canvas;
     --panel: Canvas;
+    --subtle: Canvas;
     --line: ButtonText;
+    --border-subtle: ButtonText;
     --control-line: ButtonText;
     --input-line: ButtonText;
     --disabled-bg: ButtonFace;
     --disabled-ink: GrayText;
     --hover: ButtonFace;
     --ink: CanvasText;
+    --secondary: CanvasText;
     --muted: CanvasText;
+    --accent: Highlight;
+    --accent-hover: Highlight;
+    --on-accent: HighlightText;
     --focus: Highlight;
     --terracotta: ButtonText;
     --decision-line: Highlight;
     --selected: Canvas;
     --pressed: ButtonFace;
     --warning: CanvasText;
+    --warning-bg: Canvas;
     --success: CanvasText;
     --success-bg: Canvas;
     --error: CanvasText;

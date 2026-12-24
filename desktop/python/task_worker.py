@@ -21,6 +21,7 @@ def main():
     from toolbox.tasks.errors import error_detail
     from toolbox_cancellation import CANCEL_EXIT_CODE, TaskCancelled, checkpoint
     request = json.loads(args.request.read_text(encoding="utf-8"))
+    print("运行环境已就绪，正在执行任务…", flush=True)
     from toolbox_native_excel import excel_session
     try:
         checkpoint()

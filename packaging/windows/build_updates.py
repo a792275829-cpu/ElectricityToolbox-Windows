@@ -91,8 +91,8 @@ def install_into(installer: Path, root: Path) -> None:
 
 
 @contextmanager
-def installed(installer):
-    """Unpack genuine NSIS in isolation, restoring the user's exact registry values."""
+def _preserve_registry():
+    """Save and restore HKCU install/uninstall keys around isolated NSIS unpacking."""
     if os.name!='nt':raise UpdateError('Windows 安装包验证需要 Windows')
     import winreg
     saved=[]
@@ -107,10 +107,7 @@ def installed(installer):
             except FileNotFoundError:pass
             saved.append((view,keypath,exists,values))
     try:
-        with tempfile.TemporaryDirectory(prefix='ElectricityToolboxBaseline-') as folder:
-            root=Path(folder)/'installation'
-            install_into(Path(installer), root)
-            yield root
+        yield
     finally:
         for view,keypath,exists,values in saved:
             with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,keypath,0,winreg.KEY_ALL_ACCESS|view) as key:
@@ -118,6 +115,25 @@ def installed(installer):
                     if name not in values:winreg.DeleteValue(key,name)
                 for name,(value,kind) in values.items():winreg.SetValueEx(key,name,0,kind,value)
             if not exists:winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER,keypath,view)
+
+
+def install_isolated(installer: Path, root: Path) -> Path:
+    """Unpack genuine NSIS into a caller-managed directory while preserving HKCU registry."""
+    root=Path(root)
+    if root.exists():raise FileExistsError(f'解包目标目录已存在：{root}')
+    root.parent.mkdir(parents=True,exist_ok=True)
+    with _preserve_registry():
+        install_into(Path(installer), root)
+    return root
+
+
+@contextmanager
+def installed(installer):
+    """Unpack genuine NSIS in isolation, restoring the user's exact registry values."""
+    with _preserve_registry(), tempfile.TemporaryDirectory(prefix='ElectricityToolboxBaseline-') as folder:
+        root=Path(folder)/'installation'
+        install_into(Path(installer), root)
+        yield root
 
 def build_one(old,new,assets,full_size,restore_check=True):
     base,target=install_version(old),install_version(new)
@@ -145,7 +161,7 @@ def build_one(old,new,assets,full_size,restore_check=True):
     return edge
 
 def build(root,output,full_only=False,base_roots=(),fetch_history=True,limit=3,base_installers=(),
-          restore_check=True):
+          restore_check=True,keep_unpacked=None):
     root,output=Path(root),Path(output);target=install_version(root);inventory(root)
     full=output/INSTALLER_NAME.format(target)
     if not full.is_file():raise UpdateError('请先构建本版本完整 Windows 安装包')
@@ -202,11 +218,18 @@ def build(root,output,full_only=False,base_roots=(),fetch_history=True,limit=3,b
                 if len(candidates)>=limit:break
                 if version in seen or version in candidates or version_parts(version)[:2]!=version_parts(target)[:2]:continue
                 candidates[version]=path
+            explicit_versions={installer_version(path) for path in base_installers}
             for base,installer in candidates.items():
-                with installed(installer) as old:
+                if keep_unpacked is not None and base in explicit_versions and not (Path(keep_unpacked)/'old').exists():
+                    old=install_isolated(installer,Path(keep_unpacked)/'old')
                     if install_version(old)!=base:raise UpdateError(f'历史 Windows 安装包与版本 {base} 不一致')
                     edge=build_one(old,root,assets,full.stat().st_size,restore_check);seen.add(base)
                     if edge:index['patches'].append(edge)
+                else:
+                    with installed(installer) as old:
+                        if install_version(old)!=base:raise UpdateError(f'历史 Windows 安装包与版本 {base} 不一致')
+                        edge=build_one(old,root,assets,full.stat().st_size,restore_check);seen.add(base)
+                        if edge:index['patches'].append(edge)
     index['patches']=list({(e['base'],e['target']):e for e in index['patches']}.values())
     select_windows_route(index,'0.0.0',target,full.stat().st_size,REPOSITORY)
     raw=json.dumps(index,ensure_ascii=False,indent=2)+'\n'
@@ -230,11 +253,18 @@ if __name__=='__main__':
     parser.add_argument('--no-fetch-history',action='store_true')
     parser.add_argument('--defer-restore-check',action='store_true',
         help='只生成补丁与索引，把还原校验交给独立验收；未完成真实还原验收不得发布')
+    parser.add_argument('--keep-unpacked',type=Path,
+        help='保留解包后的新/旧安装包目录（new、old）供后续验收复用')
     args=parser.parse_args()
     options=dict(full_only=args.full_only,base_roots=args.base_root,fetch_history=not args.no_fetch_history,
-        limit=args.limit,base_installers=args.base_installer,restore_check=not args.defer_restore_check)
+        limit=args.limit,base_installers=args.base_installer,restore_check=not args.defer_restore_check,
+        keep_unpacked=args.keep_unpacked)
     if args.root:
         print(build(args.root,args.output,**options))
     elif args.installer:
-        with installed(args.installer) as root:print(build(root,args.output,**options))
+        if args.keep_unpacked is not None:
+            root=install_isolated(args.installer,args.keep_unpacked/'new')
+            print(build(root,args.output,**options))
+        else:
+            with installed(args.installer) as root:print(build(root,args.output,**options))
     else:parser.error('需要已安装 root 或 --installer')

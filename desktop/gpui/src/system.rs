@@ -1,7 +1,7 @@
 //! Bottom-left 3-tab system popover (`任务 / 清能账号 / 诊断`), task record modal,
 //! and Windows native update integration synced 1:1 with macOS `gpui-pilot/src/system.rs`.
 use super::*;
-use crate::theme::{button, column, line, overlay, quiet, Palette, MONO_FONT_FAMILY};
+use crate::theme::{button, column, line, overlay, quiet, Palette};
 use gpui_kit::component::input::Input;
 use std::{
     collections::HashSet,
@@ -42,7 +42,13 @@ pub struct SystemPanel {
     editing_account: bool,
     release: Value,
     pub version_status: String,
+    pub update_error: bool,
+    checking_updates: bool,
+    silent_update_check: bool,
     pub installing: bool,
+    install_fraction: Option<f32>,
+    cancelling_install: bool,
+    committing_install: bool,
     cancel_install: Option<Arc<AtomicBool>>,
 }
 
@@ -88,10 +94,58 @@ impl SystemPanel {
             editing_account: false,
             release: Value::Null,
             version_status: String::new(),
+            update_error: false,
+            checking_updates: false,
+            silent_update_check: false,
             installing: false,
+            install_fraction: None,
+            cancelling_install: false,
+            committing_install: false,
             cancel_install: None,
         }
     }
+}
+
+fn format_version(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.2} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn release_size_label(release: &Value, installed: bool) -> Option<String> {
+    if installed {
+        if let Some(size) = release["update_asset"]["size"].as_u64().filter(|&s| s > 0) {
+            return Some(format!("增量包 · {}", format_bytes(size)));
+        }
+        if let Some(size) = release["asset"]["size"].as_u64().filter(|&s| s > 0) {
+            return Some(format!("完整包 · {}", format_bytes(size)));
+        }
+    } else if let Some(size) = release["asset"]["size"].as_u64().filter(|&s| s > 0) {
+        return Some(format!("安装包 · {}", format_bytes(size)));
+    }
+    release["size"]
+        .as_u64()
+        .filter(|&s| s > 0)
+        .map(format_bytes)
 }
 
 fn mask_username(username: &str) -> String {
@@ -349,7 +403,18 @@ impl Pilot {
         let error = self.system.credentials["kind"] == "error";
         let manual = self.system.credentials["kind"] == "manual";
         let has_update = !self.system.release.is_null();
-        let (label, dot) = if count > 0 {
+        let (label, dot) = if self.system.installing {
+            let text = if self.system.committing_install {
+                "正在提交更新…".into()
+            } else if self.system.cancelling_install {
+                "正在取消更新…".into()
+            } else if let Some(fraction) = self.system.install_fraction {
+                format!("正在更新 {:.0}%", (fraction * 100.0).clamp(0.0, 100.0))
+            } else {
+                "正在准备更新…".into()
+            };
+            (text, p.accent)
+        } else if count > 0 {
             (format!("{count} 运行中"), p.accent)
         } else if error {
             ("账号待核对".into(), p.danger)
@@ -389,7 +454,7 @@ impl Pilot {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(p.muted))
-                            .child(format!("v{}", text(&self.boot["version"]))),
+                            .child(format_version(text(&self.boot["version"]))),
                     )
                     .on_click(cx.listener(|view, _, window, cx| {
                         if view.status {
@@ -416,9 +481,10 @@ impl Pilot {
         let mut list = column().gap_1();
         for task in tasks.iter().take(limit) {
             let id = text(&task["id"]).to_owned();
-            let time = text(&task["started_at"])
-                .get(11..19)
-                .or_else(|| text(&task["created_at"]).get(11..19))
+            let time = ["started_at", "created_at", "finished_at"]
+                .into_iter()
+                .map(|key| logs::format_time_hms(text(&task[key])))
+                .find(|value| !value.is_empty())
                 .unwrap_or_default();
             let name = text(&task["name"]);
             let state = crate::view::task_label(text(&task["state"]));
@@ -452,14 +518,12 @@ impl Pilot {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(p.muted))
-                                    .child(time.to_owned()),
+                                    .child(time),
                             )
                             .on_click(cx.listener({
                                 let id = id.clone();
-                                move |view, _, _, cx| {
-                                    view.system.record = Some(id.clone());
-                                    view.status = false;
-                                    cx.notify();
+                                move |view, _, window, cx| {
+                                    view.open_task_record(id.clone(), window, cx);
                                 }
                             })),
                     )
@@ -542,6 +606,46 @@ impl Pilot {
         );
     }
 
+    fn open_task_record(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.system.record = Some(id.clone());
+        self.status = false;
+        self.record_log_notice.clear();
+        self.record_log_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        let has_in_memory = self.logs.get(&id).is_some_and(|entries| !entries.is_empty());
+        let has_disk_log = rows(&self.tasks)
+            .iter()
+            .find(|task| task["id"].as_str() == Some(id.as_str()))
+            .is_some_and(|task| !text(&task["log_path"]).is_empty());
+        if !has_in_memory && has_disk_log {
+            self.record_log_loading = Some(id.clone());
+            let task_id = id.clone();
+            self.call(
+                "ui.logs.read",
+                json!({"task_id": id}),
+                window,
+                cx,
+                move |view, result, _, _| {
+                    if view.record_log_loading.as_deref() == Some(task_id.as_str()) {
+                        view.record_log_loading = None;
+                    }
+                    if let Ok(data) = result {
+                        let entries: Vec<logs::LogEntry> = rows(&data["lines"])
+                            .iter()
+                            .map(|line| logs::LogEntry::new("", text(line)))
+                            .collect();
+                        if !entries.is_empty() {
+                            view.logs.insert(task_id, entries);
+                        }
+                    }
+                },
+            );
+        } else {
+            self.record_log_loading = None;
+        }
+        cx.notify();
+    }
+
     pub fn task_record(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
         let task = rows(&self.tasks)
             .iter()
@@ -552,14 +656,38 @@ impl Pilot {
         let failed = task["state"] == "failed" && !owner.is_empty();
         let review_wps = failed && owner == "wps-writer" && task["action"] == "run";
         let can_retry = task["can_retry"] == true && !owner.is_empty();
-        let log = self
-            .logs
-            .get(&id)
-            .map(|lines| lines.join("\n"))
-            .unwrap_or_default();
+        let entries = self.logs.get(&id);
+        let loading = self.record_log_loading.as_deref() == Some(id.as_str());
+        let started_raw = {
+            let s = text(&task["started_at"]);
+            if s.is_empty() {
+                text(&task["created_at"])
+            } else {
+                s
+            }
+        };
+        let finished_raw = text(&task["finished_at"]);
+        let mut meta = vec![crate::view::task_label(text(&task["state"])).to_owned()];
+        let started_fmt = logs::format_timestamp(started_raw);
+        if !started_fmt.is_empty() {
+            meta.push(format!("开始：{started_fmt}"));
+        } else {
+            let finished_fmt = logs::format_timestamp(finished_raw);
+            if !finished_fmt.is_empty() {
+                meta.push(format!("完成：{finished_fmt}"));
+            }
+        }
+        if let Some(duration) = logs::format_duration(started_raw, finished_raw) {
+            meta.push(format!("耗时：{duration}"));
+        }
+        let result_msg = text(&task["result"]["message"]);
+        let show_log_panel = loading
+            || active(task)
+            || entries.is_some_and(|lines| !lines.is_empty())
+            || !text(&task["log_path"]).is_empty();
         overlay(p).child(
             column()
-                .w(px(650.))
+                .w(px(760.))
                 .gap_3()
                 .p_4()
                 .rounded(px(11.))
@@ -577,16 +705,18 @@ impl Pilot {
                             quiet("close-record", "关闭", p, false).on_click(cx.listener(
                                 |view, _, _, cx| {
                                     view.system.record = None;
+                                    view.record_log_loading = None;
                                     cx.notify();
                                 },
                             )),
                         ),
                 )
-                .child(format!(
-                    "{} · {}",
-                    crate::view::task_label(text(&task["state"])),
-                    text(&task["started_at"])
-                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(p.muted))
+                        .child(meta.join(" · ")),
+                )
                 .when(failed, |panel| {
                     panel.child(
                         div()
@@ -594,42 +724,63 @@ impl Pilot {
                             .child(text(&task["error"]).to_owned()),
                     )
                 })
-                .child(text(&task["result"]["message"]).to_owned())
-                .children(
-                    rows(&task["result"]["outputs"])
-                        .iter()
-                        .enumerate()
-                        .map(|(i, value)| {
-                            let path = text(value).to_owned();
-                            button(
-                                ("record-output", i),
-                                Path::new(&path)
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_default(),
-                                p,
-                                false,
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.open_path(&path);
-                                    cx.notify();
+                .when(!result_msg.is_empty(), |panel| {
+                    panel.child(result_msg.to_owned())
+                })
+                .when(!rows(&task["result"]["outputs"]).is_empty(), |panel| {
+                    panel.child(
+                        line().gap_2().flex_wrap().children(
+                            rows(&task["result"]["outputs"]).iter().enumerate().map(
+                                |(i, value)| {
+                                    let path = text(value).to_owned();
+                                    button(
+                                        ("record-output", i),
+                                        Path::new(&path)
+                                            .file_name()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                        p,
+                                        false,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            view.open_path(&path);
+                                            cx.notify();
+                                        },
+                                    ))
                                 },
-                            ))
-                        }),
-                )
-                .when(!log.is_empty(), |panel| {
+                            ),
+                        ),
+                    )
+                })
+                .when(show_log_panel, |panel| {
                     panel.child(
                         column()
-                            .id("record-log")
-                            .max_h(px(280.))
-                            .overflow_y_scroll()
+                            .p_2()
+                            .rounded(px(8.))
                             .bg(rgb(p.subtle))
-                            .p_3()
-                            .text_size(px(11.5))
-                            .font_family(MONO_FONT_FAMILY)
-                            .child(log),
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .child(self.render_log_panel(
+                                logs::LogPanelSpec {
+                                    id_prefix: "record",
+                                    task,
+                                    tool_id: owner.clone(),
+                                    tool_name: text(&task["name"]).to_owned(),
+                                    entries,
+                                    loading,
+                                    mode: self.record_log_mode,
+                                    search: &self.record_log_search,
+                                    scroll: &self.record_log_scroll,
+                                    notice: &self.record_log_notice,
+                                    height: px(280.),
+                                    closable: false,
+                                    is_record: true,
+                                },
+                                p,
+                                cx,
+                            )),
                     )
                 })
                 .child(
@@ -976,77 +1127,8 @@ impl Pilot {
                         .bg(rgb(p.subtle))
                         .child(self.system.file_report.clone()),
                 )
-            })
-            .child(
-                line()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(rgb(p.border_subtle))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(p.muted))
-                            .child(format!("v{}", text(&self.boot["version"]))),
-                    )
-                    .when(self.system.release.is_null() && !self.system.installing, |bar| {
-                        bar.child(
-                            quiet("updates-check", "检查更新", p, false)
-                                .h(px(26.))
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.check_updates(window, cx);
-                                })),
-                        )
-                    })
-                    .when(!self.system.release.is_null() && !self.system.installing, |bar| {
-                        bar.child(
-                            line()
-                                .gap_1()
-                                .when(!installed, |btns| {
-                                    btns.child(
-                                        button("updates-page", "打开发布页", p, true, false)
-                                            .h(px(26.))
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                if let Err(err) = updater::open_releases() {
-                                                    view.system.version_status = err;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                })
-                                .when(installed, |btns| {
-                                    btns.child(
-                                        button("updates-install", "查看新版本", p, true, false)
-                                            .h(px(26.))
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.confirm_install(window, cx)
-                                            })),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(self.system.installing, |bar| {
-                        bar.child(
-                            quiet("updates-cancel", "取消下载", p, false)
-                                .h(px(26.))
-                                .on_click(cx.listener(|view, _, _, _| {
-                                    if let Some(cancel) = &view.system.cancel_install {
-                                        cancel.store(true, Ordering::Release);
-                                    }
-                                })),
-                        )
-                    }),
-            )
-            .when(!self.system.version_status.is_empty(), |body| {
-                body.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(p.muted))
-                        .child(self.system.version_status.clone()),
-                )
             });
+        let footer = self.update_footer(p, installed, cx);
         let run_count = rows(&self.tasks).iter().filter(|task| active(task)).count();
         let mut tabs = line()
             .p_1()
@@ -1122,16 +1204,355 @@ impl Pilot {
                                 column()
                                     .id("system-content")
                                     .p_3()
-                                    .max_h(px(360.))
+                                    .max_h(px(320.))
                                     .overflow_y_scroll()
                                     .child(content),
-                            ),
+                            )
+                            .child(footer),
                     ),
             ))
     }
 
-    pub(crate) fn check_updates(&mut self, window: &Window, cx: &Context<Self>) {
-        self.system.version_status = "正在检查更新…".into();
+    fn update_footer(&self, p: Palette, installed: bool, cx: &Context<Self>) -> Div {
+        let current = format_version(text(&self.boot["version"]));
+        let checking = self.system.checking_updates;
+        let has_release = !self.system.release.is_null();
+        let target = format_version(text(&self.system.release["version"]));
+        let mut footer = column()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .gap(px(6.))
+            .bg(rgb(p.subtle))
+            .border_t_1()
+            .border_color(rgb(p.border));
+
+        if self.system.installing {
+            let fraction = self.system.install_fraction;
+            let bar_ratio = fraction.unwrap_or(0.32).clamp(0.05, 1.0);
+            let percent = fraction
+                .map(|value| format!("{:.0}%", (value * 100.0).clamp(0.0, 100.0)))
+                .unwrap_or_default();
+            let title = if target.is_empty() {
+                format!("版本 {current}")
+            } else {
+                format!("版本 {current} → {target}")
+            };
+            let phase = if self.system.version_status.is_empty() {
+                "正在准备更新…".to_owned()
+            } else {
+                self.system.version_status.clone()
+            };
+            footer = footer
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(title),
+                )
+                .child(
+                    line()
+                        .justify_between()
+                        .gap_2()
+                        .text_size(px(11.5))
+                        .text_color(rgb(p.secondary))
+                        .child(div().flex_1().truncate().child(phase))
+                        .when(!percent.is_empty(), |row| {
+                            row.child(div().text_color(rgb(p.muted)).child(percent))
+                        }),
+                )
+                .child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(rgb(p.border))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(bar_ratio))
+                                .rounded_full()
+                                .bg(rgb(p.accent)),
+                        ),
+                );
+            if self.system.committing_install {
+                footer = footer.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child("正在应用更新，请勿关闭窗口…"),
+                );
+            } else {
+                let cancelling = self.system.cancelling_install;
+                footer = footer.child(
+                    line().child(
+                        quiet(
+                            "updates-cancel",
+                            if cancelling { "正在取消…" } else { "取消下载" },
+                            p,
+                            cancelling,
+                        )
+                        .h(px(26.))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if !view.system.cancelling_install && !view.system.committing_install {
+                                view.system.cancelling_install = true;
+                                if let Some(cancel) = &view.system.cancel_install {
+                                    cancel.store(true, Ordering::Release);
+                                }
+                                cx.notify();
+                            }
+                        })),
+                    ),
+                );
+            }
+            return footer;
+        }
+
+        if has_release {
+            let size_label = release_size_label(&self.system.release, installed);
+            let raw_notes = text(&self.system.release["notes"]).trim();
+            let notes = if raw_notes.is_empty() {
+                "暂无更新说明，可前往发布页查看详情。".to_owned()
+            } else {
+                raw_notes.to_owned()
+            };
+            footer = footer
+                .child(
+                    line()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            line()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text))
+                                        .child(format!("当前 {current}")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(rgb(p.selection))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.warning))
+                                        .child(format!("发现 {target}")),
+                                ),
+                        ),
+                )
+                .child(
+                    column()
+                        .p_2()
+                        .gap_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.surface))
+                        .child(
+                            line()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text))
+                                        .child(format!("{target} 更新内容")),
+                                )
+                                .when_some(size_label, |row, size| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(p.muted))
+                                            .child(size),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("update-release-notes")
+                                .max_h(px(88.))
+                                .overflow_y_scroll()
+                                .text_size(px(11.5))
+                                .text_color(rgb(p.secondary))
+                                .child(notes),
+                        ),
+                )
+                .when(!self.system.version_status.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(if self.system.update_error {
+                                p.danger
+                            } else {
+                                p.muted
+                            }))
+                            .child(self.system.version_status.clone()),
+                    )
+                })
+                .child(
+                    line()
+                        .gap_1()
+                        .flex_wrap()
+                        .when(installed, |btns| {
+                            btns.child(
+                                button("updates-install", "立即更新", p, true, checking)
+                                    .h(px(26.))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.confirm_install(window, cx)
+                                    })),
+                            )
+                        })
+                        .when(!installed, |btns| {
+                            btns.child(
+                                button("updates-page", "打开发布页", p, true, false)
+                                    .h(px(26.))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_release_page(cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            quiet(
+                                "updates-recheck",
+                                if checking { "检查中…" } else { "重新检查" },
+                                p,
+                                checking,
+                            )
+                            .h(px(26.))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.check_updates(window, cx);
+                            })),
+                        )
+                        .when(installed && self.system.update_error, |btns| {
+                            btns.child(
+                                quiet("updates-fallback-page", "打开发布页", p, false)
+                                    .h(px(26.))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_release_page(cx);
+                                    })),
+                            )
+                        }),
+                );
+            return footer;
+        }
+
+        footer = footer
+            .child(
+                line()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child(format!("版本 {current}")),
+                    )
+                    .when(!self.system.update_error, |row| {
+                        row.child(
+                            quiet(
+                                "updates-check",
+                                if checking { "检查中…" } else { "检查更新" },
+                                p,
+                                checking,
+                            )
+                            .h(px(26.))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.check_updates(window, cx);
+                            })),
+                        )
+                    }),
+            )
+            .when(!self.system.version_status.is_empty(), |box_el| {
+                box_el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(if self.system.update_error {
+                            p.danger
+                        } else {
+                            p.muted
+                        }))
+                        .child(self.system.version_status.clone()),
+                )
+            })
+            .when(self.system.update_error, |box_el| {
+                box_el.child(
+                    line()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(
+                            quiet(
+                                "updates-retry",
+                                if checking { "检查中…" } else { "重试" },
+                                p,
+                                checking,
+                            )
+                            .h(px(26.))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.check_updates(window, cx);
+                            })),
+                        )
+                        .child(
+                            quiet("updates-fallback-page", "打开发布页", p, false)
+                                .h(px(26.))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.open_release_page(cx);
+                                })),
+                        ),
+                )
+            });
+        footer
+    }
+
+    fn open_release_page(&mut self, cx: &mut Context<Self>) {
+        let page = text(&self.system.release["page"]);
+        let result = if !page.is_empty() {
+            crate::platform::open_path_or_url(page)
+        } else {
+            updater::open_releases()
+        };
+        if let Err(err) = result {
+            self.system.update_error = true;
+            self.system.version_status = err;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn check_updates(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.start_update_check(false, window, cx);
+    }
+
+    pub(crate) fn check_updates_silent(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.start_update_check(true, window, cx);
+    }
+
+    fn start_update_check(&mut self, silent: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.system.installing {
+            return;
+        }
+        if self.system.checking_updates {
+            if !silent {
+                self.system.silent_update_check = false;
+                self.system.update_error = false;
+                self.system.version_status = "正在检查更新…".into();
+                cx.notify();
+            }
+            return;
+        }
+        self.system.checking_updates = true;
+        self.system.silent_update_check = silent;
+        if !silent {
+            self.system.update_error = false;
+            self.system.version_status = "正在检查更新…".into();
+            cx.notify();
+        }
         self.call(
             "updates.check",
             json!({}),
@@ -1139,7 +1560,14 @@ impl Pilot {
             cx,
             |view, result, window, cx| match result {
                 Ok(_) => view.poll_updates(window, cx),
-                Err(error) => view.system.version_status = error,
+                Err(error) => {
+                    view.system.checking_updates = false;
+                    if !view.system.silent_update_check {
+                        view.system.update_error = true;
+                        view.system.version_status = error;
+                    }
+                    view.system.silent_update_check = false;
+                }
             },
         );
     }
@@ -1162,47 +1590,90 @@ impl Pilot {
                     .detach();
                 }
                 Ok(state) => {
-                    view.system.release = state["release"].clone();
-                    view.system.version_status = if let Some(error) = state["error"].as_str() {
-                        error.into()
+                    let silent = view.system.silent_update_check;
+                    view.system.checking_updates = false;
+                    view.system.silent_update_check = false;
+                    if let Some(error) = state["error"].as_str() {
+                        if !silent {
+                            view.system.update_error = true;
+                            view.system.version_status = error.into();
+                        }
                     } else if state["release"].is_null() {
-                        "当前已是最新版本".into()
+                        view.system.release = Value::Null;
+                        if !silent {
+                            view.system.update_error = false;
+                            view.system.version_status = "当前已是最新版本".into();
+                        }
                     } else {
-                        format!("发现新版本 v{}", text(&state["release"]["version"]))
-                    };
+                        view.system.release = state["release"].clone();
+                        if !silent {
+                            view.system.update_error = false;
+                            view.system.version_status.clear();
+                        }
+                    }
                 }
-                Err(error) => view.system.version_status = error,
+                Err(error) => {
+                    let silent = view.system.silent_update_check;
+                    view.system.checking_updates = false;
+                    view.system.silent_update_check = false;
+                    if !silent {
+                        view.system.update_error = true;
+                        view.system.version_status = error;
+                    }
+                }
             },
         );
     }
 
-    fn update_blocked(&self, cx: &App) -> bool {
-        self.system.installing
-            || self.submitting
-            || rows(&self.tasks).iter().any(active)
-            || self.wps.saving
-            || self.wps_dirty(cx)
-            || self.editor.is_some()
-            || self.topology_open
+    fn update_blocked(&self, cx: &App) -> Option<&'static str> {
+        if self.system.installing {
+            Some("更新正在进行中。")
+        } else if self.submitting || rows(&self.tasks).iter().any(active) {
+            Some("当前有任务正在运行，请等待任务完成后再更新。")
+        } else if self.wps.saving || self.wps_dirty(cx) {
+            Some("WPS 工作簿存在未保存的更改，请先保存后再更新。")
+        } else if self.editor.is_some() {
+            Some("行情编辑器处于打开状态，请先保存并关闭后再更新。")
+        } else if self.topology_open {
+            Some("电网拓扑图编辑器处于打开状态，请先关闭后再更新。")
+        } else {
+            None
+        }
     }
 
     fn confirm_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_blocked(cx) {
-            self.system.version_status = "请先结束当前任务或关闭编辑器。".into();
+        if let Some(reason) = self.update_blocked(cx) {
+            self.system.update_error = false;
+            self.system.version_status = reason.into();
             cx.notify();
+            let notice = window.prompt(
+                PromptLevel::Warning,
+                "暂时无法更新",
+                Some(reason),
+                &["知道了"],
+                cx,
+            );
+            cx.spawn_in(window, async move |_, _| {
+                let _ = notice.await;
+            })
+            .detach();
             return;
         }
         let version = text(&self.system.release["version"]).to_owned();
         if version.is_empty() {
             return;
         }
+        let display_ver = format_version(&version);
+        let size_hint = release_size_label(&self.system.release, true)
+            .map(|size| format!("（{size}）"))
+            .unwrap_or_default();
         let ask = window.prompt(
             PromptLevel::Warning,
-            "开始更新",
+            &format!("更新到 {display_ver}"),
             Some(&format!(
-                "将下载、校验并安装 v{version}。安装时工具箱会自动退出并重启。"
+                "将下载、校验并安装 {display_ver}{size_hint}。安装时工具箱会自动退出并重启。"
             )),
-            &["开始更新", "取消"],
+            &["立即更新", "稍后再说"],
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
@@ -1210,14 +1681,30 @@ impl Pilot {
                 return;
             }
             let Some((paths, backend, cancel)) = view
-                .update_in(cx, |view, _, cx| {
-                    if view.update_blocked(cx) {
-                        view.system.version_status = "请先结束当前任务或关闭编辑器。".into();
+                .update_in(cx, |view, window, cx| {
+                    if let Some(reason) = view.update_blocked(cx) {
+                        view.system.update_error = false;
+                        view.system.version_status = reason.into();
                         cx.notify();
+                        let notice = window.prompt(
+                            PromptLevel::Warning,
+                            "暂时无法更新",
+                            Some(reason),
+                            &["知道了"],
+                            cx,
+                        );
+                        cx.spawn_in(window, async move |_, _| {
+                            let _ = notice.await;
+                        })
+                        .detach();
                         return None;
                     }
                     let cancel = Arc::new(AtomicBool::new(false));
                     view.system.installing = true;
+                    view.system.install_fraction = None;
+                    view.system.cancelling_install = false;
+                    view.system.committing_install = false;
+                    view.system.update_error = false;
                     view.system.cancel_install = Some(cancel.clone());
                     view.system.version_status = "正在准备下载…".into();
                     cx.notify();
@@ -1228,7 +1715,7 @@ impl Pilot {
             else {
                 return;
             };
-            let (progress_tx, progress_rx) = mpsc::channel::<String>();
+            let (progress_tx, progress_rx) = mpsc::channel::<updater::UpdateProgress>();
             let install_task = cx.background_spawn(async move {
                 let _ = backend.request("ui.credentials.cancel", json!({}));
                 updater::install(&paths, &version, &backend, cancel, progress_tx)
@@ -1241,20 +1728,33 @@ impl Pilot {
             })
             .detach();
             loop {
-                while let Ok(msg) = progress_rx.try_recv() {
+                while let Ok(progress) = progress_rx.try_recv() {
                     let _ = view.update_in(cx, |view, _, cx| {
-                        view.system.version_status = msg;
+                        view.system.version_status = progress.label;
+                        view.system.install_fraction = progress.fraction;
+                        if progress.committing {
+                            view.system.committing_install = true;
+                        }
                         cx.notify();
                     });
                 }
                 if let Ok(outcome) = done_rx.try_recv() {
                     let _ = view.update_in(cx, |view, window, cx| {
                         view.system.installing = false;
+                        view.system.install_fraction = None;
+                        view.system.cancelling_install = false;
+                        view.system.committing_install = false;
                         view.system.cancel_install = None;
                         match outcome {
                             Ok(true) => view.shutdown(window, cx),
-                            Ok(false) => view.system.version_status = "已取消更新。".into(),
-                            Err(error) => view.system.version_status = error,
+                            Ok(false) => {
+                                view.system.update_error = false;
+                                view.system.version_status = "已取消本次更新下载。".into();
+                            }
+                            Err(error) => {
+                                view.system.update_error = true;
+                                view.system.version_status = error;
+                            }
                         }
                         cx.notify();
                     });

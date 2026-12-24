@@ -56,14 +56,16 @@ class ToolboxService:
             for event in self.registry.events.drain(limit=500):
                 self._sequence += 1
                 self._journal.append(dict(sequence=self._sequence, task_id=event.task_id,
-                    kind=event.kind.value, message=redact(event.message)[:16000], progress=event.progress))
+                    kind=event.kind.value, message=redact(event.message)[:16000], progress=event.progress,
+                    created_at=event.created_at.isoformat(timespec="seconds")))
 
     def snapshots(self):
         return [dict(id=s.task_id, tool_id=self._tasks.get(s.task_id) or (s.replay or {}).get("tool_id", ""), name=s.name,
                      action=self._task_actions.get(s.task_id) or (s.replay or {}).get("action"),
                      state=s.state.value, cancellable=s.cancellable, message=redact(s.message),
-                     created_at=s.started_at.isoformat() if s.started_at else None,
-                     started_at=s.started_at.isoformat() if s.started_at else None,
+                     created_at=s.started_at.isoformat(timespec="seconds") if s.started_at else None,
+                     started_at=s.started_at.isoformat(timespec="seconds") if s.started_at else None,
+                     finished_at=s.finished_at.isoformat(timespec="seconds") if s.finished_at else None,
                      progress=s.progress,
                      result=s.result, outputs=s.outputs, log_path=s.log_path,
                      can_retry=self._retry_available(s),
@@ -133,6 +135,15 @@ class ToolboxService:
                             trace_size += len(first_trace[-1])
                         emit(TaskEvent("", TaskEventKind.LOG, message=safe_line[:16000]))
                 try:
+                    start_msg = f"任务已开始，正在准备「{self._tool_names[tool_id]}」运行环境…"
+                    if not log_failed:
+                        try:
+                            with log_path.open("a", encoding="utf-8") as log:
+                                log.write(start_msg + "\n")
+                        except OSError:
+                            log_failed = True
+                            emit(TaskEvent("", TaskEventKind.LOG, message="任务日志无法继续保存到磁盘。"))
+                    emit(TaskEvent("", TaskEventKind.LOG, message=start_msg))
                     ProcessRunner().run([python_executable(), "-u", "-B",
                         str(Path(__file__).resolve().parents[2] / "desktop/python/task_worker.py"), "--workspace", str(self.paths.workspace),
                         "--request", str(request_path)], cwd=self.paths.workspace,

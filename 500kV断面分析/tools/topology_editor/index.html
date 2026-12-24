@@ -1,19 +1,406 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>500 / 220kV 接线图标注</title><link rel="stylesheet" href="/editor_theme.css"><link rel="stylesheet" href="/style.css"><script src="/editor_dialog.js"></script><script src="/app.js" defer></script></head>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>500 / 220kV 接线图标注</title>
+  <link rel="stylesheet" href="/editor_theme.css">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/editor_dialog.js"></script>
+  <script src="/app.js" defer></script>
+</head>
 <body>
-<header><div><strong>500 / 220kV 接线图标注</strong></div><nav>
-<button id="importMap">导入底图</button><button id="importPrices">导入电价表</button><button id="undo" disabled>撤销</button><button id="redo" disabled>重做</button><details class="more"><summary>备份与加载</summary><div><button id="export">导出备份</button><button id="importJson">导入备份</button><button id="reload">加载已保存</button></div></details>
-</nav><div class="steps" aria-label="编辑步骤"><button id="stepMap">① 标注站点</button><button id="stepReview">② 核对连接</button><button id="stepDiagram">③ 生成简图</button><span id="progress"></span><output id="saveState" role="status">正在读取草稿状态…</output><button id="save">保存草稿</button><button id="apply" class="primary">应用到分析</button></div></header>
-<div id="notice" role="status">正在读取节点库…</div>
-<div id="errorNotice" role="alert" class="editor-error" hidden></div>
-<main><aside id="library"><h2>节点库</h2><input id="search" type="search" aria-label="搜索节点" placeholder="搜索站名…"><select id="filter" aria-label="筛选节点"><option value="unmarked">未标注</option><option value="all">全部节点</option><option value="marked">已标注</option><option value="candidate">待核对初标</option><option value="unplaced">简图未入图</option><option value="missing">本次缺失</option><option value="pending">待确认价格</option></select><div id="nodeList"></div><details id="annotationTools"><summary>自动初标设置</summary><label>中文 OCR<select id="ocrEngine"><option value="ppocrv6">PP-OCRv6_medium＋漏检补查</option></select></label><label>视觉复核<select id="visionProvider"><option value="none">未配置，仅 OCR＋圆点</option><option value="qwen">Qwen（环境变量配置）</option><option value="gemini">Gemini（环境变量配置）</option></select></label><button id="autoLabel">自动初标 · 30站小样</button><button id="nextCandidate">下一站待核对初标</button></details><label><input id="continuous" type="checkbox" checked>连续标注，完成后选择下一站</label><button id="skip">跳过，下一站</button><button id="clearMark">取消所选站点标注</button><button id="place">将所选节点放入图中</button><details><summary>节点清理</summary><button id="cleanMissing" class="danger" disabled>清理缺失节点</button></details></aside>
-<section id="drawing"><div class="tools"><button id="selectMode" aria-pressed="true">选择 / 拖动</button><button id="connectMode" aria-pressed="false">新增连接</button><button id="cancelMode" disabled>取消连线</button><button id="nextReview">下一条待核对</button><button id="resetLayout">按底图重新排版</button><span class="spacer"></span><button id="zoomOut" aria-label="缩小">−</button><output id="zoomValue">100%</output><button id="zoomIn" aria-label="放大">＋</button><button id="fit">适应底图</button><button id="locate">放大所选</button></div>
-<div class="layers"><label><input type="checkbox" id="v500" checked>500kV</label><label><input type="checkbox" id="v220" checked>220kV</label><label><input type="checkbox" id="vNone" checked>待确认</label><span>滚轮或捏合缩放 · 拖动平移 · 方向键平移</span></div>
-<div id="mapEmpty" hidden>先导入接线图 PDF 或图片，再从左侧选站名、在底图点选位置。已有布局可在“生成简图”中查看。</div>
-<svg id="canvas" tabindex="0" aria-label="可缩放的接线图"><g id="view"><image id="baseImage" preserveAspectRatio="none"></image><g id="edges"></g><g id="nodes"></g><g id="preview"></g></g></svg></section>
-<aside id="inspector"><div class="inspectorTitle"><h2>站点与连接</h2><button id="closeInspector" aria-label="收起属性">×</button></div><p id="selection">选择节点或线路</p><section id="nodeForm" hidden><section id="candidateForm" hidden><h3>待核对初标</h3><p id="candidateInfo"></p><p>可拖动圆点修正，再接受；接受前不计入已标注。</p><button id="acceptCandidate" class="primary">接受此初标</button><button id="rejectCandidate">拒绝此初标</button></section><label>显示名称<input id="name" maxlength="200"></label><label>电压<select id="voltage"><option value="500">500kV</option><option value="220">220kV</option><option value="">待确认</option></select></label><label>所属地市<input id="city" maxlength="100"></label><button id="updateNode">更新属性</button><button id="comparePrices" disabled>对比同站价格</button><button id="startConnection">从此节点连线</button><h3>相连节点 · 逐条核对</h3><div id="connections"></div><section id="variant" hidden><h3>多价格对应</h3><select id="oldNode" aria-label="对应的旧节点"></select><button id="resolveOld">对应此旧节点</button><button id="resolveNew">确认为独立新增节点</button></section></section><section id="edgeForm" hidden><p id="edgeReviewStatus"></p><label>连接类型<select id="edgeKind"><option value="line">站间线路</option><option value="transformer">站内变压器</option></select></label><button id="reviewEdge" class="primary">核对并确认此连接</button><button id="unreviewEdge">撤回确认</button><button id="updateEdge">更新线路类型</button></section><button id="delete" class="danger" disabled>删除所选节点 / 线路</button></aside></main>
-<footer id="summary"></footer>
-<dialog id="connectionDialog"><form method="dialog"><h2 id="connectionTitle">确认新增连接</h2><p id="connectionFrom"></p><p id="connectionTo"></p><label>连接类型<select id="connectionKind"><option value="line">站间线路</option><option value="transformer">站内变压器</option></select></label><p id="connectionHint">点击确认才保存连接，取消不会修改拓扑。</p><div class="dialogActions"><button value="cancel">取消</button><button id="confirmConnection" type="button" class="primary">确认连接</button></div></form></dialog>
-<dialog id="pricesDialog"><form method="dialog"><h2>同站价格对比</h2><p>底色标记价格差异，“—”表示无价格。</p><div class="tableScroll" role="region" aria-label="同站电价对比" tabindex="0"><table id="pricesTable"></table></div><div class="dialogActions"><button>关闭</button></div></form></dialog>
-<input id="mapFile" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden><input id="pricesFile" type="file" accept=".xlsx" hidden><input id="jsonFile" type="file" accept=".json" hidden>
-</body></html>
+<header>
+  <div class="brand"><strong>500 / 220kV 接线图标注</strong></div>
+  <nav aria-label="文件与历史">
+    <details class="more" id="fileMenu">
+      <summary>文件与备份</summary>
+      <div>
+        <button id="importMap" type="button">导入底图</button>
+        <button id="importPrices" type="button">导入电价表</button>
+        <hr>
+        <button id="export" type="button">导出备份</button>
+        <button id="importJson" type="button">导入备份</button>
+        <button id="reload" type="button">加载已保存</button>
+        <button id="openRecovery" type="button" hidden>恢复草稿副本</button>
+      </div>
+    </details>
+    <button id="undo" type="button" disabled title="撤销 (Ctrl+Z)">撤销</button>
+    <button id="redo" type="button" disabled title="重做 (Ctrl+Shift+Z)">重做</button>
+  </nav>
+  <div class="steps" role="group" aria-label="编辑步骤">
+    <button id="stepMap" type="button">① 标注站点</button>
+    <button id="stepReview" type="button">② 核对连接</button>
+    <button id="stepDiagram" type="button">③ 生成简图</button>
+    <span id="progress"></span>
+    <span class="saveGroup">
+      <output id="saveState" role="status">正在读取草稿状态…</output>
+      <button id="retryAutoSave" type="button" hidden>重试</button>
+    </span>
+    <button id="save" type="button" title="保存草稿 (Ctrl+S)">保存草稿</button>
+    <button id="apply" type="button" class="primary">检查并应用</button>
+  </div>
+</header>
+
+<div id="recoveryBanner" class="banner banner-warning" role="region" aria-label="草稿恢复提示" hidden>
+  <span id="recoveryText"></span>
+  <div class="bannerActions">
+    <button id="recoverDraft" type="button" class="primary">恢复草稿</button>
+    <button id="keepSaved" type="button">查看已保存版本</button>
+    <button id="discardRecovery" type="button">放弃恢复</button>
+  </div>
+</div>
+
+<div id="modeBanner" class="banner banner-mode" role="status" hidden>
+  <span id="modeBannerText"></span>
+  <button id="exitModeBanner" type="button">退出 (Esc)</button>
+</div>
+
+<div id="statusBar">
+  <div id="notice" role="status">正在读取节点库…</div>
+  <div id="errorNotice" role="alert" class="editor-error" hidden></div>
+  <button id="returnPreflight" type="button" class="primary" hidden>返回检查清单</button>
+</div>
+
+<main>
+  <aside id="library">
+    <div class="libraryHeader">
+      <h2 id="libraryTitle">节点库</h2>
+      <button id="addManualStation" type="button">＋新增站点</button>
+    </div>
+
+    <section id="nodePanel">
+      <input id="search" type="search" aria-label="搜索节点" placeholder="搜索站名或地市…">
+      <div class="filterRow">
+        <select id="filter" aria-label="按状态筛选节点">
+          <option value="unmarked">未标注</option>
+          <option value="all">全部节点</option>
+          <option value="marked">已标注</option>
+          <option value="candidate">初标待复核</option>
+          <option value="unknown_voltage">电压待确认</option>
+          <option value="pending">多价格待对应</option>
+          <option value="manual">手工中转站</option>
+          <option value="unplaced">简图未入图</option>
+          <option value="missing">本次缺失</option>
+        </select>
+        <select id="voltageFilter" aria-label="按电压筛选节点">
+          <option value="all">全部电压</option>
+          <option value="500">500kV</option>
+          <option value="220">220kV</option>
+          <option value="none">待确认</option>
+        </select>
+      </div>
+      <div id="listCounts" class="mutedSmall"></div>
+      <div id="nodeList"></div>
+
+      <div id="mapSideTools">
+        <details id="annotationTools">
+          <summary>自动初标与快审</summary>
+          <label>初标数量
+            <select id="prelabelScope">
+              <option value="30">30 站（默认）</option>
+              <option value="100">100 站</option>
+              <option value="all">全部未标注</option>
+            </select>
+          </label>
+          <label>中文 OCR
+            <select id="ocrEngine">
+              <option value="ppocrv6">PP-OCRv6_medium＋漏检补查</option>
+            </select>
+          </label>
+          <label>视觉复核
+            <select id="visionProvider">
+              <option value="none">未配置，仅 OCR＋圆点</option>
+              <option value="qwen">Qwen（环境变量配置）</option>
+              <option value="gemini">Gemini（环境变量配置）</option>
+            </select>
+          </label>
+          <p id="prelabelMeta" class="mutedSmall"></p>
+          <button id="autoLabel" type="button">开始自动初标</button>
+          <div id="prelabelProgress" class="progressCard" hidden>
+            <p id="prelabelStatusText"></p>
+            <progress id="prelabelBar" value="0" max="100"></progress>
+            <p id="prelabelGradeCounts" class="mutedSmall"></p>
+            <button id="cancelPrelabel" type="button" class="danger">取消任务</button>
+          </div>
+          <button id="nextCandidate" type="button">下一站初标快审 (N)</button>
+          <button id="batchConfirm" type="button" class="primary" hidden>批量确认高可信站点（0）</button>
+        </details>
+        <label class="inlineCheck"><input id="continuous" type="checkbox" checked>连续标注，完成后选下一站</label>
+        <div class="compactActions">
+          <button id="skip" type="button">跳过，下一站</button>
+          <button id="clearMark" type="button">取消标注</button>
+        </div>
+        <button id="place" type="button">将所选节点放入图中</button>
+        <details>
+          <summary>节点清理</summary>
+          <button id="cleanMissing" type="button" class="danger" disabled>清理缺失节点</button>
+        </details>
+      </div>
+    </section>
+
+    <section id="reviewPanel" hidden>
+      <input id="reviewSearch" type="search" aria-label="搜索线路端点" placeholder="搜索线路站名…">
+      <div class="tabRow" role="tablist" aria-label="核对队列筛选">
+        <button type="button" class="tabBtn" data-review-tab="pending" aria-pressed="true">待核对 <span id="tabCountPending">0</span></button>
+        <button type="button" class="tabBtn" data-review-tab="reviewed" aria-pressed="false">已确认 <span id="tabCountReviewed">0</span></button>
+        <button type="button" class="tabBtn" data-review-tab="abnormal" aria-pressed="false">异常 <span id="tabCountAbnormal">0</span></button>
+        <button type="button" class="tabBtn" data-review-tab="skipped" aria-pressed="false">已跳过 <span id="tabCountSkipped">0</span></button>
+      </div>
+      <div id="reviewQueueBanner" class="queueSummary" hidden>
+        <p id="reviewQueueSummaryText"></p>
+        <button id="showRemainingReview" type="button">查看剩余</button>
+      </div>
+      <div id="reviewList"></div>
+    </section>
+
+    <section id="diagramPanel" hidden>
+      <div id="diagramSummaryBox" class="summaryCard"></div>
+      <button id="generateDiagramBtn" type="button" class="primary">生成 / 更新简图</button>
+      <button id="openPreflightFromDiagram" type="button">打开完整检查清单</button>
+      <div id="diagramIssueList"></div>
+    </section>
+  </aside>
+
+  <section id="drawing">
+    <div class="tools">
+      <button id="selectMode" type="button" aria-pressed="true">选择 / 拖动</button>
+      <span id="connectGroup" class="toolGroup">
+        <button id="connectMode" type="button" aria-pressed="false" title="进入连线模式 (C)">新增连接 (C)</button>
+        <select id="connectStyle" aria-label="连线方式">
+          <option value="single">普通连线</option>
+          <option value="chain">链式连线</option>
+          <option value="hub">固定起点</option>
+        </select>
+        <button id="cancelMode" type="button" disabled>退出连线</button>
+      </span>
+      <span id="reviewTools" class="toolGroup" hidden>
+        <button id="confirmNextEdge" type="button" class="primary" title="确认当前连接并跳到下一条 (Enter)">确认并下一条</button>
+        <button id="skipEdge" type="button">跳过本条</button>
+        <select id="edgeScope" aria-label="画布线路显示范围">
+          <option value="all">全部连接</option>
+          <option value="pending">仅待核对</option>
+          <option value="related">仅当前相关</option>
+        </select>
+      </span>
+      <button id="resetLayout" type="button" hidden>按底图重新排版</button>
+      <span class="spacer"></span>
+      <button id="zoomOut" type="button" aria-label="缩小">−</button>
+      <output id="zoomValue">100%</output>
+      <button id="zoomIn" type="button" aria-label="放大">＋</button>
+      <button id="fit" type="button" title="适应画布 (F)">适应画布</button>
+      <button id="locate" type="button" title="放大所选 (L)">放大所选</button>
+    </div>
+
+    <div class="layers">
+      <label><input type="checkbox" id="v500" checked>500kV</label>
+      <label><input type="checkbox" id="v220" checked>220kV</label>
+      <label><input type="checkbox" id="vNone" checked>待确认</label>
+      <details class="legendMenu">
+        <summary>图例</summary>
+        <div class="legendPop">
+          <div><span class="dot dot-500"></span>500kV 站点</div>
+          <div><span class="dot dot-220"></span>220kV 站点</div>
+          <div><span class="dot dot-manual"></span>手工中转站（无电价时仅展示）</div>
+          <div><span class="dot dot-cand"></span>初标待复核</div>
+          <div><span class="line-swatch line-ok"></span>已确认站间线路</div>
+          <div><span class="line-swatch line-pending"></span>待核对连接</div>
+          <div><span class="line-swatch line-tx"></span>站内变压器</div>
+        </div>
+      </details>
+      <span class="hintText">滚轮缩放 · 拖动或按住 Space 平移</span>
+    </div>
+
+    <div id="mapEmpty" hidden>
+      <p>先导入接线图 PDF 或图片，再从左侧选站名、在底图点选位置。已有布局可在“③ 生成简图”中查看。</p>
+      <div class="emptyActions">
+        <button id="emptyImportMap" type="button" class="primary">导入底图</button>
+        <button id="emptyImportPrices" type="button">导入电价表</button>
+      </div>
+    </div>
+
+    <div id="hoverCard" class="hoverCard" hidden aria-hidden="true"></div>
+    <svg id="canvas" tabindex="0" aria-label="可缩放的接线图">
+      <g id="view">
+        <image id="baseImage" preserveAspectRatio="none"></image>
+        <g id="edges"></g>
+        <g id="nodes"></g>
+        <g id="preview"></g>
+      </g>
+    </svg>
+  </section>
+
+  <aside id="inspector">
+    <div class="inspectorTitle">
+      <h2>站点与连接</h2>
+      <button id="closeInspector" type="button" aria-label="收起属性">×</button>
+    </div>
+    <p id="selection">选择节点或线路</p>
+
+    <section id="nodeForm" hidden>
+      <div id="nodeMeta" class="metaChips"></div>
+      <section id="candidateForm" hidden>
+        <h3>初标待复核</h3>
+        <p id="candidateGrade" class="gradeBadge"></p>
+        <p id="candidateInfo"></p>
+        <p class="mutedSmall">可拖动圆点修正后再接受；接受前不计入已标注。</p>
+        <div class="compactActions">
+          <button id="acceptCandidate" type="button" class="primary">接受 (Enter)</button>
+          <button id="rejectCandidate" type="button">拒绝 (Del)</button>
+        </div>
+      </section>
+      <label>显示名称<input id="name" maxlength="200"></label>
+      <label>电压
+        <select id="voltage">
+          <option value="500">500kV</option>
+          <option value="220">220kV</option>
+          <option value="">待确认</option>
+        </select>
+      </label>
+      <label>所属地市<input id="city" maxlength="100"></label>
+      <button id="updateNode" type="button">更新属性</button>
+      <button id="comparePrices" type="button" disabled>对比同站价格</button>
+      <button id="startConnection" type="button">从此节点连线 (C)</button>
+      <h3>相连节点</h3>
+      <div id="connections"></div>
+      <section id="variant" hidden>
+        <h3>多价格对应</h3>
+        <select id="oldNode" aria-label="对应的旧节点或手工站"></select>
+        <button id="resolveOld" type="button">对应此节点</button>
+        <button id="resolveNew" type="button">确认为独立新增节点</button>
+      </section>
+    </section>
+
+    <section id="edgeForm" hidden>
+      <div id="edgeEndpoints" class="summaryCard"></div>
+      <p id="edgeReviewStatus"></p>
+      <p id="edgeValidationHint" class="mutedSmall"></p>
+      <label>连接类型
+        <select id="edgeKind">
+          <option value="line">站间线路</option>
+          <option value="transformer">站内变压器</option>
+        </select>
+      </label>
+      <button id="reviewEdge" type="button" class="primary">确认并下一条 (Enter)</button>
+      <button id="verifyTransformerBtn" type="button" hidden>核实同一物理站并确认变压器</button>
+      <button id="unreviewEdge" type="button">撤回确认</button>
+      <button id="updateEdge" type="button">更新线路类型</button>
+    </section>
+
+    <button id="delete" type="button" class="danger" disabled>删除所选节点 / 线路</button>
+  </aside>
+</main>
+
+<footer>
+  <span id="summary"></span>
+  <button id="openShortcuts" type="button" class="linkBtn">快捷键 (?)</button>
+</footer>
+
+<dialog id="manualStationDialog" aria-labelledby="manualStationTitle">
+  <form id="manualStationForm" method="dialog">
+    <h2 id="manualStationTitle">新增手工中转站</h2>
+    <p class="mutedSmall">用于补录接线图上真实存在但电价表暂无报价的中转站。未匹配电价时可展示，涉及该站的线路不能计算价差。</p>
+    <label>站点名称<input id="manualName" maxlength="200" required placeholder="例如：某中转站"></label>
+    <label>电压等级
+      <select id="manualVoltage">
+        <option value="500">500kV</option>
+        <option value="220">220kV</option>
+        <option value="">待确认</option>
+      </select>
+    </label>
+    <label>所属地市（可选）<input id="manualCity" maxlength="100" placeholder="例如：广州"></label>
+    <p id="manualError" class="editor-error" hidden></p>
+    <div class="dialogActions">
+      <button type="button" id="cancelManualStation">取消</button>
+      <button type="submit" id="confirmManualStation" class="primary">新增并去标点</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="connectionDialog" aria-labelledby="connectionTitle">
+  <form method="dialog">
+    <h2 id="connectionTitle">核实跨电压连接</h2>
+    <p id="connectionFrom"></p>
+    <p id="connectionTo"></p>
+    <p id="connectionHint"></p>
+    <label class="inlineCheck">
+      <input id="confirmSameStationCheck" type="checkbox">
+      我已核实两端属于同一物理变电站，确认为站内变压器
+    </label>
+    <div class="dialogActions">
+      <button value="cancel">取消</button>
+      <button id="confirmConnection" type="button" class="primary" disabled>确认站内变压器</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="preflightDialog" aria-labelledby="preflightTitle">
+  <form method="dialog">
+    <div class="dialogHeader">
+      <h2 id="preflightTitle">检查并应用到分析</h2>
+      <button type="button" id="refreshPreflight">重新检查</button>
+    </div>
+    <div id="preflightSummary" class="preflightGrid"></div>
+    <div id="preflightDiff" class="summaryCard"></div>
+    <div id="preflightBody" class="preflightScroll"></div>
+    <p id="preflightApplyHint" class="mutedSmall"></p>
+    <div class="dialogActions">
+      <button value="cancel">关闭</button>
+      <div class="dialogActionRight">
+        <button type="button" id="preflightBackupBtn" hidden>另存备份</button>
+        <button type="button" id="confirmApplyBtn" class="primary">正式应用到分析</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="batchConfirmDialog" aria-labelledby="batchConfirmTitle">
+  <form method="dialog">
+    <h2 id="batchConfirmTitle">批量确认高可信站点</h2>
+    <p id="batchConfirmSummary"></p>
+    <div id="batchConfirmDetails" class="preflightScroll"></div>
+    <div class="dialogActions">
+      <button value="cancel">取消</button>
+      <button type="button" id="confirmBatchBtn" class="primary">确认批量转正</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="shortcutsDialog" aria-labelledby="shortcutsTitle">
+  <form method="dialog">
+    <h2 id="shortcutsTitle">快捷键一览</h2>
+    <table class="shortcutTable">
+      <tbody>
+        <tr><th>Space（按住）</th><td>临时平移画布，松开还原原模式</td></tr>
+        <tr><th>Esc</th><td>关闭最上层弹窗或菜单，否则退出标点 / 连线模式</td></tr>
+        <tr><th>C</th><td>进入连线模式</td></tr>
+        <tr><th>N</th><td>跳到下一待办（下一未标注/初标或下一待核对连接）</td></tr>
+        <tr><th>Enter</th><td>初标快审时接受候选；核对连接时确认并跳到下一条</td></tr>
+        <tr><th>Delete / Backspace</th><td>初标快审时拒绝候选；其他选中项弹出影响确认后删除</td></tr>
+        <tr><th>F / L</th><td>适应画布 / 放大定位所选对象</td></tr>
+        <tr><th>Ctrl+S</th><td>保存草稿</td></tr>
+        <tr><th>Ctrl+Z / Ctrl+Shift+Z</th><td>撤销 / 重做（还原选中项、步骤与视野）</td></tr>
+      </tbody>
+    </table>
+    <div class="dialogActions">
+      <button value="cancel" class="primary">关闭</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="pricesDialog">
+  <form method="dialog">
+    <h2>同站价格对比</h2>
+    <p>底色标记价格差异，“—”表示无价格。</p>
+    <div class="tableScroll" role="region" aria-label="同站电价对比" tabindex="0">
+      <table id="pricesTable"></table>
+    </div>
+    <div class="dialogActions"><button>关闭</button></div>
+  </form>
+</dialog>
+
+<input id="mapFile" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden>
+<input id="pricesFile" type="file" accept=".xlsx" hidden>
+<input id="jsonFile" type="file" accept=".json" hidden>
+</body>
+</html>

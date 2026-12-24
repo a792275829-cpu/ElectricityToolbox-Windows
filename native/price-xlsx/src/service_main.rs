@@ -56,10 +56,61 @@ fn parse_worker_error(text: &str) -> Option<Value> {
     }
     if detail.is_empty() { None } else { Some(Value::Object(detail)) }
 }
+#[cfg(windows)]
+fn now_iso_seconds() -> String {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut st) };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        st.year, st.month, st.day, st.hour, st.minute, st.second
+    )
+}
+
+#[cfg(not(windows))]
+fn now_iso_seconds() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
 fn event_redacted(state: &mut State, id: &str, kind: &str, message: &str) {
     state.sequence += 1;
     let message: String = message.chars().take(16000).collect();
-    state.journal.push_back(json!({"sequence":state.sequence,"task_id":id,"kind":kind,"message":message,"progress":null}));
+    state.journal.push_back(json!({
+        "sequence": state.sequence,
+        "task_id": id,
+        "kind": kind,
+        "message": message,
+        "progress": null,
+        "created_at": now_iso_seconds(),
+    }));
     while state.journal.len() > 2000 { state.journal.pop_front(); }
 }
 fn event(state: &mut State, id: &str, kind: &str, message: &str) {
@@ -78,6 +129,11 @@ fn transition(shared: &Shared, id: &str, mut phase: &str, mut result: Value, mut
     if let Some(task) = state.tasks.get_mut(id) {
         completed = active(&task.value) && matches!(phase, "succeeded" | "failed" | "cancelled");
         task.value["state"] = json!(phase);
+        if phase == "running" {
+            task.value["started_at"] = json!(now_iso_seconds());
+        } else if completed {
+            task.value["finished_at"] = json!(now_iso_seconds());
+        }
         let mut outputs = Vec::new();
         if phase == "succeeded" {
             for path in result["outputs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -130,6 +186,13 @@ fn compatibility(config: &Config, method: &str, params: &Value) -> Result<Value,
 fn run_worker(config: Config, shared: Shared, id: String, prepared: Value, request: Value, cancelled: Arc<AtomicBool>) {
     if cancelled.load(Ordering::Acquire) { transition(&shared, &id, "cancelled", Value::Null, None); return; }
     transition(&shared, &id, "running", Value::Null, None);
+    let tool_name = prepared["name"].as_str().unwrap_or("");
+    let start_msg = if tool_name.is_empty() {
+        "任务已开始，正在准备运行环境…".to_string()
+    } else {
+        format!("任务已开始，正在准备「{tool_name}」运行环境…")
+    };
+    event_redacted(&mut shared.lock().unwrap(), &id, "log", &start_msg);
     let request_path = std::env::temp_dir().join(format!("toolbox-native-task-{}-{id}.json", std::process::id()));
     let cancel_path = request_path.with_extension("cancel");
     let cooperative = prepared["cooperative"] == true;
@@ -294,7 +357,8 @@ fn start(config: &Config, shared: &Shared, params: &Value, closed: &AtomicBool) 
     let cancelled = Arc::new(AtomicBool::new(false));
     {
         let mut state = shared.lock().unwrap();
-        state.tasks.insert(id.clone(), Task { value: json!({"id":id,"tool_id":tool,"name":prepared["name"],"state":"created","cancellable":prepared["cancellable"],"message":"","result":null,"error":null,"error_detail":null}), cancelled: cancelled.clone(), cooperative: prepared["cooperative"] == true });
+        let now = now_iso_seconds();
+        state.tasks.insert(id.clone(), Task { value: json!({"id":id,"tool_id":tool,"name":prepared["name"],"state":"created","cancellable":prepared["cancellable"],"created_at":now,"started_at":now,"finished_at":null,"message":"","result":null,"error":null,"error_detail":null}), cancelled: cancelled.clone(), cooperative: prepared["cooperative"] == true });
         state.order.push(id.clone());
         state.requests.insert(request_id.to_string(), (fingerprint, id.clone()));
         event(&mut state, &id, "state", "created");

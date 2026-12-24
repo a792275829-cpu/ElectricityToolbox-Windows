@@ -1,6 +1,6 @@
 [package]
 name = "electricity-toolbox-gpui"
-version = "0.1.53"
+version = "0.1.54"
 edition = "2021"
 rust-version = "1.85"
 
@@ -35,6 +35,5 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = true

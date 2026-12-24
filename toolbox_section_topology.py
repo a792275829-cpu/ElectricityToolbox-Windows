@@ -28,6 +28,140 @@ from toolbox_section_schema import (
 from toolbox_storage import WORKSPACE_ROOT, data_path
 
 MODULE = WORKSPACE_ROOT / '500kV断面分析'
+ILLEGAL_ANALYSIS_NAME_RE = re.compile(r'[-，,、：\r\n]')
+VALID_CANDIDATE_GRADES = ('high_confidence', 'review_required', 'conflict', 'unmatched')
+
+
+def is_illegal_analysis_name(value: str) -> bool:
+    return bool(ILLEGAL_ANALYSIS_NAME_RE.search(value) or value.lstrip().startswith('#'))
+
+
+def edge_key(edge: dict) -> tuple[str, str]:
+    return tuple(sorted((edge['a'], edge['b'])))
+
+
+def add_manual_station(data: dict, *, name: str, voltage: int | None, city: str = '') -> dict:
+    """Create a manual transit station (no price curve) or locate an existing same-station node."""
+    validate_catalog(data)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('站名不能为空')
+    clean_name = name.strip()
+    if len(clean_name) > 200:
+        raise ValueError('站名长度不能超过200字符')
+    if is_illegal_analysis_name(clean_name):
+        raise ValueError('站名不能包含连字符、逗号、顿号、冒号、换行或以 # 开头')
+    station = station_name(clean_name)
+    if not station:
+        raise ValueError('无法识别有效站名，请检查输入')
+    if voltage not in (None, 220, 500):
+        raise ValueError('电压仅支持 500kV、220kV 或待确认')
+    if not isinstance(city, str) or len(city.strip()) > 100:
+        raise ValueError('地市名称无效或超过100字符')
+    clean_city = city.strip()
+
+    existing = next(
+        (n for n in data['nodes'] if n['present'] and n['station'] == station and n['voltage'] == voltage),
+        None,
+    ) or next(
+        (n for n in data['nodes'] if n['station'] == station and n['voltage'] == voltage),
+        None,
+    )
+    if existing is not None:
+        return dict(
+            data=data,
+            node_id=existing['id'],
+            duplicate=True,
+            message=f'已存在同名同电压节点「{existing["name"]}」，已为您定位',
+        )
+
+    result = deepcopy(data)
+    node = dict(
+        id=uuid4().hex,
+        station=station,
+        voltage=voltage,
+        source_voltage=voltage,
+        name=clean_name,
+        curve=[],
+        keys=[],
+        anchor=None,
+        present=True,
+        pending=False,
+        manual=True,
+        city=clean_city,
+    )
+    result['nodes'].append(node)
+    if result.get('base_map'):
+        result['schematic_generated'] = False
+    validate_catalog(result)
+    return dict(data=result, node_id=node['id'], duplicate=False, message=f'已新增手工中转站「{clean_name}」')
+
+
+def validate_edge_connection(
+    data: dict,
+    a_id: str,
+    b_id: str,
+    kind: str | None = None,
+    *,
+    confirmed_same_station: bool = False,
+    ignore_edge_key: tuple[str, str] | None = None,
+) -> dict:
+    """Single source of truth for connection creation and review validation."""
+    by_id = {n['id']: n for n in data.get('nodes', [])}
+    if a_id not in by_id or b_id not in by_id:
+        return dict(ok=False, can_confirm=False, auto_confirm=False, code='missing_endpoint',
+                    reason='连接端点不存在或已失效')
+    if a_id == b_id:
+        return dict(ok=False, can_confirm=False, auto_confirm=False, code='self_loop',
+                    reason='不能将站点连接到自身')
+    pair = tuple(sorted((a_id, b_id)))
+    existing = next((e for e in data.get('edges', []) if edge_key(e) == pair and pair != ignore_edge_key), None)
+    if existing is not None:
+        return dict(ok=False, can_confirm=False, auto_confirm=False, code='duplicate',
+                    existing_edge='|'.join(pair), reason='这两个节点之间已存在连接，已定位已有连接')
+
+    a, b = by_id[a_id], by_id[b_id]
+    if a.get('voltage') is None or b.get('voltage') is None:
+        return dict(ok=False, can_confirm=False, auto_confirm=False, code='unknown_voltage',
+                    reason='存在电压待确认节点，请先修正电压后再核对或确认连接')
+
+    has_base_map = bool(data.get('base_map'))
+    missing_anchor_ids = [
+        n['id'] for n in (a, b)
+        if (n.get('map_anchor') is None if has_base_map else n.get('anchor') is None)
+    ]
+    if missing_anchor_ids:
+        return dict(ok=False, can_confirm=False, auto_confirm=False, code='missing_anchor',
+                    missing_anchor_ids=missing_anchor_ids,
+                    reason='存在未标注坐标的端点，请先补齐底图标注后再确认连接')
+
+    if a['station'] == b['station'] and a['voltage'] == b['voltage']:
+        return dict(ok=False, can_confirm=False, auto_confirm=False, code='same_station_variant',
+                    reason='同一物理站的多价格变体共享标点，不能建立站间线路')
+
+    if a['voltage'] == b['voltage']:
+        if kind == 'transformer':
+            return dict(ok=False, can_confirm=False, auto_confirm=False, code='same_voltage_transformer',
+                        reason='同电压异站连接应为站间线路，不能标记为站内变压器')
+        return dict(ok=True, can_confirm=True, auto_confirm=True, kind='line', code='ok',
+                    reason='同电压异站，自动创建并确认站间线路')
+
+    # Cross-voltage connection
+    if kind == 'line':
+        return dict(ok=False, can_confirm=False, auto_confirm=False, code='cross_voltage_line',
+                    reason='跨电压连接不能标记为站间线路，请核实站点归属或修正电压')
+
+    existing_same_edge = next((e for e in data.get('edges', []) if edge_key(e) == pair), None)
+    verified_same_station = bool(
+        confirmed_same_station
+        or (a.get('physical_station_id') and a.get('physical_station_id') == b.get('physical_station_id'))
+        or (existing_same_edge and existing_same_edge.get('station_verified'))
+    )
+    if verified_same_station:
+        return dict(ok=True, can_confirm=True, auto_confirm=True, kind='transformer', code='ok',
+                    reason='跨电压且已核实同一物理站，创建并确认站内变压器')
+    return dict(ok=True, can_confirm=False, auto_confirm=False, needs_station_verification=True,
+                kind='transformer', code='cross_voltage_unverified',
+                reason='跨电压连接尚未核实为同一物理站（仅同名或坐标重合不足以自动认定），请人工核实站点归属或修正电压')
 
 
 def catalog_path() -> Path:
@@ -154,7 +288,9 @@ def synchronize(data: dict, imported: dict) -> dict:
     new_groups = defaultdict(list)
     for n in result['nodes']:
         old_groups[n['station'], n.get('source_voltage', n['voltage'])].append(n)
-        n['present'] = False
+        # Unmatched manual transit stations stay visible and are not counted as missing price nodes.
+        if not n.get('manual'):
+            n['present'] = False
     for n in imported['entries']:
         new_groups[n['station'], n['voltage']].append(n)
     added = updated = pending = 0
@@ -165,7 +301,7 @@ def synchronize(data: dict, imported: dict) -> dict:
         # Match only mutually unique identities, then unchanged full curves.
         for predicate in (
             lambda a, b: bool(set(a['keys']) & set(b['keys'])),
-            lambda a, b: a.get('curve_headers', data['headers']) == imported['headers'] and a['curve'] == b['curve'],
+            lambda a, b: not a.get('manual') and a.get('curve_headers', data['headers']) == imported['headers'] and a['curve'] == b['curve'],
         ):
             candidates = {i: [n for n in old if n['id'] not in used and predicate(n, item)]
                           for i, item in enumerate(incoming) if i not in matches}
@@ -175,19 +311,26 @@ def synchronize(data: dict, imported: dict) -> dict:
                     matches[i] = values[0]
                     used.add(values[0]['id'])
         if len(old) == len(incoming) == 1 and not matches:
-            matches[0] = old[0]
+            # Manual stations promote only when station & explicit voltage (500/220) match unambiguously.
+            if not old[0].get('manual') or key[1] in (500, 220):
+                matches[0] = old[0]
+                used.add(old[0]['id'])
         for i, item in enumerate(incoming):
             if i in matches:
                 target = matches[i]
+                was_manual = bool(target.get('manual'))
                 target.update(deepcopy(item), present=True)
+                if was_manual:
+                    target['manual'] = False
+                    target['pending'] = False
                 if target.get('voltage_override') is not None:
                     target['voltage'] = target['voltage_override']
                 updated += 1
             else:
-                # Any unexplained old variant makes a new candidate ambiguous.
+                # Any unexplained old variant (including unpromoted manual station) makes a new candidate ambiguous.
                 ambiguous = any(n['id'] not in used for n in old)
                 target = dict(id=uuid4().hex, name=item['station'], anchor=None,
-                              city='', present=True, pending=ambiguous, **deepcopy(item))
+                              city='', present=True, pending=ambiguous, manual=False, **deepcopy(item))
                 # Share a known physical station location, never its electrical edges.
                 locations = {json.dumps(n['map_anchor'], sort_keys=True) for n in old if n.get('map_anchor') is not None}
                 if result.get('base_map') and len(locations) == 1:
@@ -210,10 +353,10 @@ def resolve_variant(data: dict, candidate_id: str, old_id: str | None) -> str:
         candidate['pending'] = False
         return candidate_id
     old = next(n for n in data['nodes'] if n['id'] == old_id)
-    if old['present'] or (old['station'], old.get('source_voltage', old['voltage'])) != (candidate['station'], candidate.get('source_voltage', candidate['voltage'])):
-        raise ValueError('只能对应同站同电压的缺失节点')
+    if (old['present'] and not old.get('manual')) or (old['station'], old.get('source_voltage', old['voltage'])) != (candidate['station'], candidate.get('source_voltage', candidate['voltage'])):
+        raise ValueError('只能对应同站同电压的缺失节点或手工中转站')
     old.update(curve=candidate['curve'], curve_headers=candidate.get('curve_headers', data['headers']),
-               keys=candidate['keys'], present=True, pending=False)
+               keys=candidate['keys'], present=True, pending=False, manual=False)
     data['nodes'].remove(candidate)
     for e in data['edges']:
         e['a'] = old_id if e['a'] == candidate_id else e['a']
@@ -292,6 +435,10 @@ def validate_catalog(data: dict) -> None:
             raise ValueError('节点身份信息无效')
         if not all(isinstance(n.get(k), bool) for k in ('present', 'pending')):
             raise ValueError('节点状态无效')
+        if 'manual' in n and not isinstance(n['manual'], bool):
+            raise ValueError('节点手工标记无效')
+        if 'physical_station_id' in n and n['physical_station_id'] is not None and not isinstance(n['physical_station_id'], str):
+            raise ValueError('节点物理站标识无效')
         curve = n.get('curve')
         if not isinstance(curve, list) or (curve and len(curve) != len(n.get('curve_headers', data['headers']))):
             raise ValueError('电价曲线长度与时点不一致')
@@ -311,6 +458,12 @@ def validate_catalog(data: dict) -> None:
                 raise ValueError('待核对初标信息无效')
             if 'warning' in candidate and (not isinstance(candidate['warning'], str) or len(candidate['warning']) > 300):
                 raise ValueError('待核对初标警示无效')
+            if 'grade' in candidate and candidate['grade'] not in VALID_CANDIDATE_GRADES:
+                raise ValueError('待核对初标分级无效')
+            if 'grade_reason' in candidate and (not isinstance(candidate['grade_reason'], str) or len(candidate['grade_reason']) > 300):
+                raise ValueError('待核对初标分级原因无效')
+            if 'rule_version' in candidate and not isinstance(candidate['rule_version'], str):
+                raise ValueError('待核对初标规则版本无效')
             point = candidate.get('point')
             if (not base or not isinstance(point, dict) or set(point) != {'x', 'y'}
                     or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
@@ -330,6 +483,8 @@ def validate_catalog(data: dict) -> None:
             raise ValueError('线路格式无效')
         if 'reviewed' in e and not isinstance(e['reviewed'], bool):
             raise ValueError('线路核对状态无效')
+        if 'station_verified' in e and not isinstance(e['station_verified'], bool):
+            raise ValueError('物理站核实状态无效')
         key = tuple(sorted((e['a'], e['b'])))
         if e['a'] not in ids or e['b'] not in ids or e['a'] == e['b'] or key in seen:
             raise ValueError('存在重复连接、自连接或不存在的端点')
@@ -366,20 +521,337 @@ def save_catalog(data: dict, path: Path | None = None, *, check_revision: bool =
     return result
 
 
+def _has_valid_adjacent_pair(curve_a: list, curve_b: list) -> bool:
+    if len(curve_a) < 2 or len(curve_a) != len(curve_b):
+        return False
+    for i in range(1, len(curve_a)):
+        if (curve_a[i] is not None and curve_b[i] is not None
+                and curve_a[i - 1] is not None and curve_b[i - 1] is not None):
+            return True
+    return False
+
+
+def _node_curve_status(node: dict, headers: list[str]) -> str:
+    """Return 'priced', 'manual_priceless', or 'invalid_curve'."""
+    curve = node.get('curve') or []
+    if node.get('manual') and not curve:
+        return 'manual_priceless'
+    if not headers or len(curve) != len(headers):
+        return 'invalid_curve'
+    if node.get('curve_headers') is not None and node['curve_headers'] != headers:
+        return 'invalid_curve'
+    return 'priced'
+
+
+def _analysis_names(nodes: list[dict]) -> dict[str, str]:
+    counts = Counter(n['name'] for n in nodes)
+    return {n['id']: n['name'] + (f"〔{n['id'][:8]}〕" if counts[n['name']] > 1 else '') for n in nodes}
+
+
+def _scope_classification(data: dict) -> dict:
+    """Classify all nodes and edges using the exact analysis_selection and gap-analyzer rules."""
+    headers = data.get('headers') or []
+    has_base_map = bool(data.get('base_map'))
+    by_id = {n['id']: n for n in data.get('nodes', [])}
+
+    eligible_nodes = {
+        n['id']: n for n in data.get('nodes', [])
+        if n['present'] and n['voltage'] == 500
+        and n['anchor'] is not None
+        and (not has_base_map or n.get('map_anchor') is not None)
+    }
+
+    topology_edges = []
+    out_of_scope_edges = []
+    seen_edges = set()
+    for e in data.get('edges', []):
+        ek = edge_key(e)
+        if ek in seen_edges:
+            continue
+        seen_edges.add(ek)
+        a, b = by_id[e['a']], by_id[e['b']]
+        item = dict(
+            edge_key='|'.join(ek),
+            a_id=e['a'],
+            b_id=e['b'],
+            a_name=a['name'],
+            b_name=b['name'],
+            kind=e['kind'],
+        )
+        if e['kind'] != 'line':
+            out_of_scope_edges.append(dict(item, reason='站内变压器不计入500kV站间价差线路'))
+            continue
+        if a['voltage'] != 500 or b['voltage'] != 500:
+            out_of_scope_edges.append(dict(item, reason='非500kV线路（220kV或待确认）不计入500kV价差分析'))
+            continue
+        if not a['present'] or not b['present']:
+            out_of_scope_edges.append(dict(item, reason='端点在当前电价表中缺失'))
+            continue
+        if has_base_map and (a.get('map_anchor') is None or b.get('map_anchor') is None):
+            out_of_scope_edges.append(dict(item, reason='端点缺少底图标注坐标'))
+            continue
+        if a.get('anchor') is None or b.get('anchor') is None:
+            out_of_scope_edges.append(dict(item, reason='端点尚未生成或放置简图坐标'))
+            continue
+        if has_base_map and not e.get('reviewed'):
+            out_of_scope_edges.append(dict(item, reason='线路尚未核对确认'))
+            continue
+        topology_edges.append(e)
+
+    connected_ids = {e[k] for e in topology_edges for k in ('a', 'b')}
+    connected_nodes = [eligible_nodes[nid] for nid in eligible_nodes if nid in connected_ids]
+
+    calculable_edges = []
+    skipped_edges = []
+    invalid_curve_nodes = []
+    for n in connected_nodes:
+        if _node_curve_status(n, headers) == 'invalid_curve':
+            invalid_curve_nodes.append(n)
+
+    for e in topology_edges:
+        a, b = by_id[e['a']], by_id[e['b']]
+        sa = _node_curve_status(a, headers)
+        sb = _node_curve_status(b, headers)
+        item = dict(
+            edge_key='|'.join(edge_key(e)),
+            a_id=e['a'],
+            b_id=e['b'],
+            a_name=a['name'],
+            b_name=b['name'],
+        )
+        if sa == 'manual_priceless' or sb == 'manual_priceless':
+            priceless = [n['name'] for n, st in ((a, sa), (b, sb)) if st == 'manual_priceless']
+            skipped_edges.append(dict(item, code='manual_priceless',
+                                      reason=f'手工中转站无电价（{"、".join(priceless)}）'))
+        elif sa == 'invalid_curve' or sb == 'invalid_curve':
+            bad = [n['name'] for n, st in ((a, sa), (b, sb)) if st == 'invalid_curve']
+            skipped_edges.append(dict(item, code='invalid_curve',
+                                      reason=f'节点缺少有效电价曲线（{"、".join(bad)}）'))
+        elif not _has_valid_adjacent_pair(a['curve'], b['curve']):
+            skipped_edges.append(dict(item, code='no_adjacent_prices',
+                                      reason='两端缺少共同有效的相邻时点电价'))
+        else:
+            calculable_edges.append(item)
+
+    return dict(
+        eligible_nodes=connected_nodes,
+        topology_edges=topology_edges,
+        calculable_edges=calculable_edges,
+        skipped_edges=skipped_edges,
+        out_of_scope_edges=out_of_scope_edges,
+        invalid_curve_nodes=invalid_curve_nodes,
+    )
+
+
+def preflight_check(data: dict, baseline: dict | None = None) -> dict:
+    """Read-only unified preflight check shared by UI preview and formal apply."""
+    blockers = []
+    warnings = []
+
+    try:
+        validate_catalog(data)
+    except ValueError as exc:
+        blockers.append(dict(code='invalid_structure', title='数据结构无效', detail=str(exc), items=[]))
+        return dict(
+            can_apply=False,
+            revision=data.get('revision', 0) if isinstance(data, dict) else 0,
+            blockers=blockers,
+            warnings=warnings,
+            info=dict(eligible_nodes=0, topology_edges=0, calculable_edges=0, skipped_edges=0,
+                      out_of_scope_edges=0, skipped_list=[], out_of_scope_list=[]),
+            diff=dict(has_baseline=False, label='暂无基线', added_edges=[], removed_edges=[],
+                      previous_calculable=None, current_calculable=0),
+        )
+
+    headers = data.get('headers') or []
+    has_base_map = bool(data.get('base_map'))
+    if not headers:
+        blockers.append(dict(code='no_prices', title='未导入节点电价表',
+                             detail='请先导入 .xlsx 节点电价表，否则无法计算价差。', items=[]))
+    if has_base_map and not data.get('schematic_generated'):
+        blockers.append(dict(code='schematic_required', title='需要生成或更新简图',
+                             detail='底图标注或连接已变更，请先进入“③ 生成简图”生成最新简图。', items=[]))
+
+    pending_500 = [n for n in data['nodes'] if n['present'] and n['pending'] and n['voltage'] == 500]
+    if pending_500:
+        blockers.append(dict(
+            code='pending_500kv',
+            title=f'500kV 同站多价格待确认（{len(pending_500)} 个）',
+            detail='请先在拓扑编辑器中确认多价格节点对应关系。',
+            items=[dict(type='node', id=n['id'], label=n['name'], detail='待确认多价格') for n in pending_500],
+        ))
+
+    scope = _scope_classification(data)
+    names = _analysis_names(scope['eligible_nodes'])
+    illegal_nodes = [n for n in scope['eligible_nodes'] if is_illegal_analysis_name(names[n['id']])]
+    if illegal_nodes:
+        blockers.append(dict(
+            code='illegal_names',
+            title=f'分析范围内存在非法节点名称（{len(illegal_nodes)} 个）',
+            detail='用于分析的节点名称不能包含连字符、逗号、顿号、冒号、换行或以 # 开头。',
+            items=[dict(type='node', id=n['id'], label=n['name'], detail='名称含非法字符') for n in illegal_nodes],
+        ))
+
+    if headers and scope['invalid_curve_nodes']:
+        blockers.append(dict(
+            code='invalid_curves',
+            title=f'常规节点或手工站电价曲线异常（{len(scope["invalid_curve_nodes"])} 个）',
+            detail='分析范围内的普通节点缺少完整电价曲线，或手工站存在残缺曲线。',
+            items=[dict(type='node', id=n['id'], label=n['name'],
+                        detail='手工站残缺曲线' if n.get('manual') else '缺少本次电价曲线')
+                   for n in scope['invalid_curve_nodes']],
+        ))
+
+    if len(scope['calculable_edges']) == 0:
+        detail = '当前没有可计算价差的 500kV 站间线路。'
+        if scope['skipped_edges']:
+            detail += f'（进入分析拓扑的 {len(scope["topology_edges"])} 条线路均因缺价或无有效相邻时点被跳过，不会自动跨越无价中转站推导线路。）'
+        blockers.append(dict(
+            code='zero_calculable_edges',
+            title='可计算线路为零',
+            detail=detail,
+            items=[dict(type='edge', id=item['edge_key'], label=f"{item['a_name']} — {item['b_name']}",
+                        detail=item['reason']) for item in scope['skipped_edges']],
+        ))
+
+    # --- Warnings ---
+    manual_skipped = [item for item in scope['skipped_edges'] if item['code'] == 'manual_priceless']
+    if manual_skipped:
+        warnings.append(dict(
+            code='manual_priceless_skipped',
+            title=f'部分线路因手工中转站无电价被跳过（{len(manual_skipped)} 条）',
+            detail='这些线路保留在拓扑展示中，但不参与价差计算，也不会补零或跨站推导。',
+            items=[dict(type='edge', id=item['edge_key'], label=f"{item['a_name']} — {item['b_name']}",
+                        detail=item['reason']) for item in manual_skipped],
+        ))
+
+    # Isolated present 500kV stations
+    edge_endpoints = {e[k] for e in data['edges'] for k in ('a', 'b')}
+    isolated = [n for n in data['nodes'] if n['present'] and n['voltage'] == 500 and n['id'] not in edge_endpoints]
+    if isolated:
+        warnings.append(dict(
+            code='isolated_stations',
+            title=f'孤立 500kV 站点（{len(isolated)} 个）',
+            detail='以下 500kV 站点尚未连接任何线路。',
+            items=[dict(type='node', id=n['id'], label=n['name'], detail='无连接线路') for n in isolated],
+        ))
+
+    # Suspected duplicate stations (same station+voltage, non-pending, multiple present nodes)
+    by_station_voltage = defaultdict(list)
+    for n in data['nodes']:
+        if n['present']:
+            by_station_voltage[(n['station'], n['voltage'])].append(n)
+    suspected_dups = [
+        n for group in by_station_voltage.values()
+        if len(group) > 1 and any(item.get('manual') for item in group)
+        for n in group
+    ]
+    if suspected_dups:
+        warnings.append(dict(
+            code='suspected_duplicates',
+            title=f'疑似重复站点（{len(suspected_dups)} 个）',
+            detail='同一站名和电压下同时存在手工站与其他节点，请核对是否需要合并。',
+            items=[dict(type='node', id=n['id'], label=n['name'],
+                        detail='手工中转站' if n.get('manual') else '电价节点') for n in suspected_dups],
+        ))
+
+    # Unmarked present stations
+    unmarked_nodes = [
+        n for n in data['nodes']
+        if n['present'] and (n.get('map_anchor') is None if has_base_map else n.get('anchor') is None)
+    ]
+    if unmarked_nodes:
+        warnings.append(dict(
+            code='unmarked_nodes',
+            title=f'待标注站点（{len(unmarked_nodes)} 个）',
+            detail='未完成坐标标注的站点不会进入分析拓扑。',
+            items=[dict(type='node', id=n['id'], label=n['name'],
+                        detail='未标注底图坐标' if has_base_map else '未入图') for n in unmarked_nodes],
+        ))
+
+    # Unreviewed edges (when base_map exists)
+    if has_base_map:
+        by_id = {n['id']: n for n in data['nodes']}
+        unreviewed_edges = [e for e in data['edges'] if not e.get('reviewed')]
+        if unreviewed_edges:
+            warnings.append(dict(
+                code='unreviewed_edges',
+                title=f'未核对连接（{len(unreviewed_edges)} 条）',
+                detail='未核对确认的连接不会进入生成简图与分析。',
+                items=[dict(type='edge', id='|'.join(edge_key(e)),
+                            label=f"{by_id[e['a']]['name']} — {by_id[e['b']]['name']}",
+                            detail='待核对') for e in unreviewed_edges],
+            ))
+
+    # Unknown voltage
+    unknown_voltage = [n for n in data['nodes'] if n['present'] and n['voltage'] is None]
+    if unknown_voltage:
+        warnings.append(dict(
+            code='unknown_voltage',
+            title=f'电压待确认站点（{len(unknown_voltage)} 个）',
+            detail='电压未定节点不能直接确认连接，也不会计入 500kV 分析。',
+            items=[dict(type='node', id=n['id'], label=n['name'], detail='电压待确认') for n in unknown_voltage],
+        ))
+
+    # --- Baseline Diff ---
+    diff = dict(has_baseline=False, label='暂无基线', added_edges=[], removed_edges=[],
+                previous_calculable=None, current_calculable=len(scope['calculable_edges']))
+    if baseline is not None:
+        try:
+            validate_catalog(baseline)
+            base_scope = _scope_classification(baseline)
+            curr_map = {item['edge_key']: item for item in scope['calculable_edges']}
+            prev_map = {item['edge_key']: item for item in base_scope['calculable_edges']}
+            added_keys = sorted(set(curr_map) - set(prev_map))
+            removed_keys = sorted(set(prev_map) - set(curr_map))
+            diff = dict(
+                has_baseline=True,
+                label=f'对比上次应用（{len(prev_map)} → {len(curr_map)} 条可计算）',
+                added_edges=[curr_map[k] for k in added_keys],
+                removed_edges=[prev_map[k] for k in removed_keys],
+                previous_calculable=len(prev_map),
+                current_calculable=len(curr_map),
+            )
+            if len(curr_map) < len(prev_map) or removed_keys:
+                warnings.append(dict(
+                    code='calculable_edges_reduced',
+                    title=f'可计算线路减少（移除 {len(removed_keys)} 条，净变化 {len(curr_map) - len(prev_map):+d} 条）',
+                    detail='请确认减少的线路是否为预期调整。',
+                    items=[dict(type='edge', id=item['edge_key'],
+                                label=f"{item['a_name']} — {item['b_name']}",
+                                detail='较上次应用减少') for item in diff['removed_edges']],
+                ))
+        except ValueError:
+            pass
+
+    return dict(
+        can_apply=len(blockers) == 0,
+        revision=data['revision'],
+        blockers=blockers,
+        warnings=warnings,
+        info=dict(
+            eligible_nodes=len(scope['eligible_nodes']),
+            topology_edges=len(scope['topology_edges']),
+            calculable_edges=len(scope['calculable_edges']),
+            skipped_edges=len(scope['skipped_edges']),
+            out_of_scope_edges=len(scope['out_of_scope_edges']),
+            skipped_list=scope['skipped_edges'],
+            out_of_scope_list=scope['out_of_scope_edges'],
+        ),
+        diff=diff,
+    )
+
+
 def analysis_selection(data: dict) -> tuple[list[dict], list[dict]]:
     validate_catalog(data)
     if data.get('base_map') and not data.get('schematic_generated'):
         raise ValueError('请先核对连接并生成简图，再应用到分析')
     if any(n['present'] and n['pending'] and n['voltage'] == 500 for n in data['nodes']):
         raise ValueError('500kV同站多价格仍有待确认节点，请先在拓扑编辑器中处理')
-    eligible = {n['id']: n for n in data['nodes'] if n['present'] and n['voltage'] == 500
-                and n['anchor'] is not None and (not data.get('base_map') or n.get('map_anchor') is not None)}
-    edges = [e for e in data['edges'] if e['kind'] == 'line' and e['a'] in eligible and e['b'] in eligible
-             and (not data.get('base_map') or e.get('reviewed'))]
-    if not edges:
+    scope = _scope_classification(data)
+    if not scope['topology_edges']:
         raise ValueError('至少需要一条两端已定位、有效的500kV站间线路')
-    connected = {e[k] for e in edges for k in ('a', 'b')}
-    return [n for n in eligible.values() if n['id'] in connected], edges
+    return scope['eligible_nodes'], scope['topology_edges']
 
 
 def materialize_analysis(data: dict, directory: Path, *, collect_prices: list | None = None,
@@ -389,10 +861,12 @@ def materialize_analysis(data: dict, directory: Path, *, collect_prices: list | 
     nodes, edges = analysis_selection(data)
     if not data['headers']:
         raise ValueError('请先导入节点电价表')
+    scope = _scope_classification(data)
+    if not scope['calculable_edges']:
+        raise ValueError('当前没有可计算价差的500kV线路，请补齐电价或至少保留一条两端均有价的500kV线路')
     directory.mkdir(parents=True, exist_ok=True)
-    counts = Counter(n['name'] for n in nodes)
-    names = {n['id']: n['name'] + (f"〔{n['id'][:8]}〕" if counts[n['name']] > 1 else '') for n in nodes}
-    if any(re.search(r'[-，,、：\r\n]', value) or value.lstrip().startswith('#') for value in names.values()):
+    names = _analysis_names(nodes)
+    if any(is_illegal_analysis_name(value) for value in names.values()):
         raise ValueError('用于分析的节点名称不能包含连字符、逗号、顿号、冒号或换行')
     topology = directory / '编辑拓扑.md'
     topology.write_text('# 编辑拓扑\n\n## 1. 节点分区\n\n### 人工编辑\n' +
@@ -400,7 +874,11 @@ def materialize_analysis(data: dict, directory: Path, *, collect_prices: list | 
                         '\n'.join(names[e['a']]+'-'+names[e['b']] for e in edges) + '\n', encoding='utf-8')
     rows = [['节点名称', '数据项', *data['headers']]]
     for n in nodes:
-        if len(n['curve']) != len(data['headers']):
+        status = _node_curve_status(n, data['headers'])
+        if status == 'manual_priceless':
+            # Unpriced manual transit stations stay in topology/positions but are skipped in price export (never zero-filled).
+            continue
+        if status != 'priced':
             raise ValueError('所选节点缺少本次电价曲线，请重新导入电价表')
         rows.append([names[n['id']], '节点电价', *n['curve']])
     prices = export_prices if export_prices is not None else directory / '编辑拓扑电价.xlsx'
