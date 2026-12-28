@@ -23,6 +23,8 @@ impl ToolPaths {
         if !root.is_absolute()
             || !root.join(".python-version").is_file()
             || !root.join("desktop/python/service_bridge.py").is_file()
+            || !root.join("desktop/python/service_compat.py").is_file()
+            || !root.join("desktop/python/task_worker.py").is_file()
             || !root.join("电力工具箱/toolbox/service.py").is_file()
         {
             return Err("源码工作区无效，请通过 start_gpui_test.ps1 启动。".into());
@@ -62,23 +64,26 @@ impl ToolPaths {
         let payload = root.join("payload");
         let runtime = payload.join("runtime");
         let python = runtime.join("python/python.exe");
-        for required in ["app", "runtime", "defaults", "bootstrap", "runtime/ms-playwright"] {
+        for required in ["app", "runtime", "defaults", "runtime/ms-playwright"] {
             if !payload.join(required).is_dir() {
                 return Err(format!("安装载荷缺少 {required}，请重新运行完整安装包。"));
             }
         }
         for required in [
             "desktop/python/service_bridge.py",
+            "desktop/python/service_compat.py",
+            "desktop/python/task_worker.py",
+            "电力工具箱/bin/toolbox-service.exe",
             "电力工具箱/toolbox/service.py",
         ] {
             if !payload.join("app").join(required).is_file() {
-                return Err(format!("安装载荷缺少 app/{required}，请重新运行完整安装包。"));
+                return Err(format!(
+                    "安装载荷缺少 app/{required}，请重新运行完整安装包。"
+                ));
             }
         }
         for required in [
             "manifest.json",
-            "bootstrap/prepare_workspace.py",
-            "bootstrap/workspace_layout.py",
             "runtime/python/python.exe",
             "runtime/node/node.exe",
         ] {
@@ -88,8 +93,8 @@ impl ToolPaths {
         }
         let manifest = std::fs::read(payload.join("manifest.json"))
             .map_err(|e| format!("无法读取安装载荷清单：{e}"))?;
-        let manifest: serde_json::Value = serde_json::from_slice(&manifest)
-            .map_err(|e| format!("安装载荷清单无法解析：{e}"))?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&manifest).map_err(|e| format!("安装载荷清单无法解析：{e}"))?;
         if manifest["layout"].as_u64() != Some(2)
             || manifest["version"].as_str() != Some(env!("CARGO_PKG_VERSION"))
             || manifest["target"].as_str() != Some("x86_64-pc-windows-msvc")
@@ -149,15 +154,15 @@ impl ToolPaths {
                 .map_err(|e| format!("无法初始化源码测试数据目录：{e}"));
         };
         let payload = install.root.join("payload");
-        let mut setup = std::process::Command::new(&self.python);
+        // Run from the immutable payload, never from the copy being synchronized.
+        let mut setup =
+            std::process::Command::new(payload.join("app/电力工具箱/bin/toolbox-service.exe"));
         crate::platform::hide_console(&mut setup);
         let output = setup
             .current_dir(&payload)
-            .args(["-I", "-B", "-X", "utf8"])
-            .arg(payload.join("bootstrap/prepare_workspace.py"))
+            .arg("--prepare-workspace")
             .arg(&payload)
             .arg(&self.app_home)
-            .arg("--managed")
             .output()
             .map_err(|e| format!("无法启动工作区初始化：{e}"))?;
         if !output.status.success() {

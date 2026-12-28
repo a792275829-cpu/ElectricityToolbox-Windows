@@ -26,6 +26,7 @@ from toolbox_section_schema import (
     _column_map, normalize_price_node_name, parse_topology_edges, price_node_voltage,
 )
 from toolbox_storage import WORKSPACE_ROOT, data_path
+from toolbox_native_domain import backend_mode, invoke
 
 MODULE = WORKSPACE_ROOT / '500kV断面分析'
 ILLEGAL_ANALYSIS_NAME_RE = re.compile(r'[-，,、：\r\n]')
@@ -548,98 +549,114 @@ def _analysis_names(nodes: list[dict]) -> dict[str, str]:
     return {n['id']: n['name'] + (f"〔{n['id'][:8]}〕" if counts[n['name']] > 1 else '') for n in nodes}
 
 
+_OUT_OF_SCOPE = {
+    'transformer': '站内变压器不计入500kV站间价差线路',
+    'voltage': '非500kV线路（220kV或待确认）不计入500kV价差分析',
+    'absent': '端点在当前电价表中缺失',
+    'unmapped': '端点缺少底图标注坐标',
+    'unplaced': '端点尚未生成或放置简图坐标',
+    'unreviewed': '线路尚未核对确认',
+}
+
+
+def _python_edge_codes(edges, by_id, status, has_base_map):
+    seen = set()
+    for index, edge in enumerate(edges):
+        key = edge_key(edge)
+        if key in seen:
+            continue
+        seen.add(key)
+        a, b = by_id[edge['a']], by_id[edge['b']]
+        pair = status[edge['a']], status[edge['b']]
+        if edge['kind'] != 'line':
+            code = 'transformer'
+        elif a['voltage'] != 500 or b['voltage'] != 500:
+            code = 'voltage'
+        elif not a['present'] or not b['present']:
+            code = 'absent'
+        elif has_base_map and (a.get('map_anchor') is None or b.get('map_anchor') is None):
+            code = 'unmapped'
+        elif a.get('anchor') is None or b.get('anchor') is None:
+            code = 'unplaced'
+        elif has_base_map and not edge.get('reviewed'):
+            code = 'unreviewed'
+        elif 'manual_priceless' in pair:
+            code = 'manual_priceless'
+        elif 'invalid_curve' in pair:
+            code = 'invalid_curve'
+        elif not _has_valid_adjacent_pair(a['curve'], b['curve']):
+            code = 'no_adjacent_prices'
+        else:
+            code = 'calculable'
+        yield index, code
+
+
+def _native_scope(nodes, edges, headers, has_base_map):
+    # The editor runs this on interactive previews. Starting a process and
+    # encoding all node masks costs more than checking them locally.
+    if backend_mode() != 'rust':
+        return None
+    return invoke('sections', 'editor_scope', {
+        'base_map': has_base_map, 'count': len(headers),
+        'nodes': [
+            dict(id=n['id'], present=n['present'], kv500=n['voltage'] == 500,
+                 anchored=n.get('anchor') is not None, mapped=n.get('map_anchor') is not None,
+                 manual=bool(n.get('manual')),
+                 matching_headers=n.get('curve_headers') is None or n['curve_headers'] == headers,
+                 points=''.join('0' if v is None else '1' for v in n.get('curve') or []))
+            for n in nodes
+        ],
+        'edges': [dict(a=e['a'], b=e['b'], line=e['kind'] == 'line',
+                       reviewed=bool(e.get('reviewed'))) for e in edges],
+    })
+
+
 def _scope_classification(data: dict) -> dict:
-    """Classify all nodes and edges using the exact analysis_selection and gap-analyzer rules."""
+    """Keep catalog order, original node/edge objects and shared UI reasons."""
+    nodes = data.get('nodes', [])
+    edges = data.get('edges', [])
     headers = data.get('headers') or []
     has_base_map = bool(data.get('base_map'))
-    by_id = {n['id']: n for n in data.get('nodes', [])}
+    by_id = {n['id']: n for n in nodes}
+    result = _native_scope(nodes, edges, headers, has_base_map)
+    if result is None:
+        status = {n['id']: _node_curve_status(n, headers) for n in nodes}
+        classified = _python_edge_codes(edges, by_id, status, has_base_map)
+    else:
+        status = dict(zip(by_id, result['status'], strict=True))
+        classified = result['edges']
 
-    eligible_nodes = {
-        n['id']: n for n in data.get('nodes', [])
-        if n['present'] and n['voltage'] == 500
-        and n['anchor'] is not None
-        and (not has_base_map or n.get('map_anchor') is not None)
-    }
-
-    topology_edges = []
-    out_of_scope_edges = []
-    seen_edges = set()
-    for e in data.get('edges', []):
-        ek = edge_key(e)
-        if ek in seen_edges:
+    topology_edges, calculable_edges, skipped_edges, out_of_scope_edges = [], [], [], []
+    connected_ids = set()
+    for index, code in classified:
+        edge = edges[index]
+        a, b = by_id[edge['a']], by_id[edge['b']]
+        item = dict(edge_key='|'.join(edge_key(edge)), a_id=edge['a'], b_id=edge['b'],
+                    a_name=a['name'], b_name=b['name'])
+        if code in _OUT_OF_SCOPE:
+            out_of_scope_edges.append(dict(item, kind=edge['kind'], reason=_OUT_OF_SCOPE[code]))
             continue
-        seen_edges.add(ek)
-        a, b = by_id[e['a']], by_id[e['b']]
-        item = dict(
-            edge_key='|'.join(ek),
-            a_id=e['a'],
-            b_id=e['b'],
-            a_name=a['name'],
-            b_name=b['name'],
-            kind=e['kind'],
-        )
-        if e['kind'] != 'line':
-            out_of_scope_edges.append(dict(item, reason='站内变压器不计入500kV站间价差线路'))
-            continue
-        if a['voltage'] != 500 or b['voltage'] != 500:
-            out_of_scope_edges.append(dict(item, reason='非500kV线路（220kV或待确认）不计入500kV价差分析'))
-            continue
-        if not a['present'] or not b['present']:
-            out_of_scope_edges.append(dict(item, reason='端点在当前电价表中缺失'))
-            continue
-        if has_base_map and (a.get('map_anchor') is None or b.get('map_anchor') is None):
-            out_of_scope_edges.append(dict(item, reason='端点缺少底图标注坐标'))
-            continue
-        if a.get('anchor') is None or b.get('anchor') is None:
-            out_of_scope_edges.append(dict(item, reason='端点尚未生成或放置简图坐标'))
-            continue
-        if has_base_map and not e.get('reviewed'):
-            out_of_scope_edges.append(dict(item, reason='线路尚未核对确认'))
-            continue
-        topology_edges.append(e)
-
-    connected_ids = {e[k] for e in topology_edges for k in ('a', 'b')}
-    connected_nodes = [eligible_nodes[nid] for nid in eligible_nodes if nid in connected_ids]
-
-    calculable_edges = []
-    skipped_edges = []
-    invalid_curve_nodes = []
-    for n in connected_nodes:
-        if _node_curve_status(n, headers) == 'invalid_curve':
-            invalid_curve_nodes.append(n)
-
-    for e in topology_edges:
-        a, b = by_id[e['a']], by_id[e['b']]
-        sa = _node_curve_status(a, headers)
-        sb = _node_curve_status(b, headers)
-        item = dict(
-            edge_key='|'.join(edge_key(e)),
-            a_id=e['a'],
-            b_id=e['b'],
-            a_name=a['name'],
-            b_name=b['name'],
-        )
-        if sa == 'manual_priceless' or sb == 'manual_priceless':
-            priceless = [n['name'] for n, st in ((a, sa), (b, sb)) if st == 'manual_priceless']
-            skipped_edges.append(dict(item, code='manual_priceless',
-                                      reason=f'手工中转站无电价（{"、".join(priceless)}）'))
-        elif sa == 'invalid_curve' or sb == 'invalid_curve':
-            bad = [n['name'] for n, st in ((a, sa), (b, sb)) if st == 'invalid_curve']
-            skipped_edges.append(dict(item, code='invalid_curve',
-                                      reason=f'节点缺少有效电价曲线（{"、".join(bad)}）'))
-        elif not _has_valid_adjacent_pair(a['curve'], b['curve']):
-            skipped_edges.append(dict(item, code='no_adjacent_prices',
-                                      reason='两端缺少共同有效的相邻时点电价'))
-        else:
+        topology_edges.append(edge)
+        connected_ids.update((edge['a'], edge['b']))
+        if code == 'calculable':
             calculable_edges.append(item)
+            continue
+        if code == 'no_adjacent_prices':
+            reason = '两端缺少共同有效的相邻时点电价'
+        else:
+            label = {'manual_priceless': '手工中转站无电价', 'invalid_curve': '节点缺少有效电价曲线'}[code]
+            names = '、'.join(n['name'] for n in (a, b) if status[n['id']] == code)
+            reason = f'{label}（{names}）'
+        skipped_edges.append(dict(item, code=code, reason=reason))
 
+    connected_nodes = [n for n in nodes if n['id'] in connected_ids]
     return dict(
         eligible_nodes=connected_nodes,
         topology_edges=topology_edges,
         calculable_edges=calculable_edges,
         skipped_edges=skipped_edges,
         out_of_scope_edges=out_of_scope_edges,
-        invalid_curve_nodes=invalid_curve_nodes,
+        invalid_curve_nodes=[n for n in connected_nodes if status[n['id']] == 'invalid_curve'],
     )
 
 

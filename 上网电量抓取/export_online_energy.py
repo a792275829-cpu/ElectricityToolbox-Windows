@@ -26,6 +26,7 @@ WORKSPACE = SCRIPT_DIR.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from toolbox_task_output import record_task_output
+from toolbox_native_domain import invoke, with_native_session
 from toolbox_credentials import mark_browser_session, prepare_browser_session, read_login_config
 from toolbox_auth_loader import wait_for_login
 from toolbox_dates import normalize_date_input
@@ -699,6 +700,17 @@ def display_company_name(value: str) -> str:
 
 
 def build_company_blocks(detail_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result = invoke("market_payload", "online_energy_blocks", {
+        "rows": detail_rows, "names": COMPANY_DISPLAY_NAME, "order": COMPANY_DISPLAY_ORDER,
+    })
+    if result is not None:
+        if result.get("error") == "plan_date":
+            raise ValueError("清远计划电量日期不一致，停止导出。")
+        for block in result["blocks"]:
+            headers = [display_unit_header(unit) for unit in block["units"]]
+            block["units"] = headers * (2 if block["plan_date"] else 1)
+        return result["blocks"]
+
     grouped: dict[str, dict[str, Any]] = {}
     for row in detail_rows:
         company = row["company"]
@@ -841,6 +853,7 @@ def range_dates(start_date: str, end_date: str) -> list[str]:
     return [(start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)]
 
 
+@with_native_session
 def export_online_energy_range(start_date: str, end_date: str, config: Config) -> list[Path]:
     """导出日期范围内每一天，逐日写一个汇总工作簿，已完成日期不受后续失败影响。"""
     dates = range_dates(start_date, end_date)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+import base64
 import io
 import json
 import tempfile
@@ -31,7 +32,18 @@ class ReportTextTests(unittest.TestCase):
         return (f'<input id="fc_24h_internal_update_time" value="{stamp}">'
                 f'<div id="7d"><ul>{rows}</ul></div>').encode()
 
-    def test_weather_timeout_uses_validated_backup(self):
+    def test_native_weather_failure_uses_validated_backup_without_duplicate_request(self):
+        result = {"content": base64.b64encode(self.weather_page()).decode()}
+        with patch.object(report, "invoke", side_effect=[{"error": "天气请求超时"}, result]) as invoke, \
+                patch.object(report.urllib.request, "urlopen", side_effect=AssertionError):
+            self.assertEqual(report.fetch_guangdong_weather_text("2026-11-17"),
+                             "未来三天多云，气温13℃-28℃，")
+        self.assertEqual(invoke.call_args_list, [
+            call("market_payload", "report_weather", {"source": source, "date": "2026-11-17"})
+            for source in ("open-meteo", "china-weather")])
+
+    @patch.object(report, "invoke", return_value=None)
+    def test_weather_timeout_uses_validated_backup(self, _native):
         with patch.object(report.urllib.request, "urlopen", side_effect=[
             TimeoutError("TLS handshake timed out"), io.BytesIO(self.weather_page())
         ]) as request:
@@ -53,7 +65,8 @@ class ReportTextTests(unittest.TestCase):
             self.weather_page("2026123108", (31, 1, 2)), "2026-12-31"),
             "未来三天多云，气温13℃-28℃，")
 
-    def test_weather_primary_requires_complete_three_days(self):
+    @patch.object(report, "invoke", return_value=None)
+    def test_weather_primary_requires_complete_three_days(self, _native):
         daily = {"time": ["2026-11-17", "2026-11-18", "2026-11-19"],
                  "weather_code": [61, 61, 61], "temperature_2m_max": [28, 24, 18],
                  "temperature_2m_min": [20, 14, 13]}
@@ -69,7 +82,8 @@ class ReportTextTests(unittest.TestCase):
                     self.assertEqual(report._fetch_open_meteo_weather("2026-11-17"),
                                      "未来三天小雨，气温13℃-28℃，")
 
-    def test_weather_all_sources_fail_preserves_first_error(self):
+    @patch.object(report, "invoke", return_value=None)
+    def test_weather_all_sources_fail_preserves_first_error(self, _native):
         with patch.object(report.urllib.request, "urlopen", side_effect=[
             TimeoutError("first TLS error"), TimeoutError("backup failed")
         ]), self.assertRaisesRegex(RuntimeError, "first TLS error.*backup failed"):

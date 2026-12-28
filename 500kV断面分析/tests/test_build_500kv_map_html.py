@@ -1,6 +1,9 @@
 import json
+import os
+import random
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -17,7 +20,29 @@ from src.build_500kv_map_html import (
 )
 
 
+TOOLBOX_TEST_TAGS = ()
+
+
 class Build500kVMapHtmlTest(unittest.TestCase):
+    def test_compact_flows_preserve_sparse_intervals_ties_and_windows(self):
+        rng = random.Random(52)
+        times = [f"{i//4:02d}:{15*(i%4):02d}" for i in range(96)]
+        nodes = [f"甲{i}站" for i in range(40)]
+        edges = [TopologyEdge("测试", a, b) for a, b in zip(nodes, nodes[1:])]
+        rows = {name: {"prices": {t: rng.choice([None, "缺", 0, 1e-9, 1e-10, -42.25, 70])
+                                  for t in times}} for name in nodes[:-1]}
+        rows[nodes[0]]["prices"] = dict.fromkeys(times, 0)
+        rows[nodes[1]]["prices"] = dict(zip(times, [1]*4 + [None] + [2]*4 + [-3]*8 + [1]))
+        with patch.dict(os.environ, TOOLBOX_DOMAIN_BACKEND="python"):
+            expected = _build_flow_directions(edges, rows, times)
+        with patch.dict(os.environ, TOOLBOX_DOMAIN_BACKEND="rust"):
+            actual = _build_flow_directions(edges, rows, times)
+        self.assertEqual(actual, expected)
+        self.assertEqual(list(actual), list(expected))
+        first = actual["甲0站-甲1站"]
+        self.assertEqual(first["directions"][0]["windows"], "00:00-00:45; 01:15-02:00")
+        self.assertEqual(len(first["by_time"]), 17)
+
     def test_edge_payload_keeps_triggered_price_gaps_by_time(self):
         edges = [TopologyEdge("测试", "甲", "乙"), TopologyEdge("测试", "乙", "丙")]
         coordinates = {"甲": {"x": 0, "y": 0}, "乙": {"x": 1, "y": 1}, "丙": {"x": 2, "y": 2}}

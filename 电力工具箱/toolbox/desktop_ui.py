@@ -15,11 +15,14 @@ import webbrowser
 from toolbox_credentials import CredentialStore, write_private_json
 from toolbox_dates import clearing_file_date, normalize_date_input, parse_date_input
 from toolbox_file_dialogs import FileDialogState
+from toolbox_platform import BrowserAppWindow
 from toolbox_qingneng_login import LoginError, verify_credentials
 from toolbox_redaction import redact
 from toolbox_storage import data_path
 from toolbox_version import application_version
-from .file_rules import default_output_for_pdf, find_workbook_for_day
+from .file_rules import (
+    default_output_for_pdf, find_workbook_for_day, read_market_report_date, read_pdf_date,
+)
 from .runtime import load_module
 
 WINDOWS_RELEASES_PREFIXES = (
@@ -145,6 +148,9 @@ class DesktopUI:
         self.verifier = AccountVerifier(self.store)
         self.dialogs = FileDialogState(self.paths.file_dialog_settings)
         self.view_settings = self.paths.file_dialog_settings.with_name("desktop_view.json")
+        self.editor_window = BrowserAppWindow(
+            self.paths.file_dialog_settings.with_name("topology-editor-profile"),
+        )
 
     def _last_tool(self):
         try:
@@ -389,18 +395,7 @@ class DesktopUI:
             return daily_clearing_context(params.get("date", ""), params.get("files", {}))
 
         if method == "ui.daily.date":
-            path = Path(params["path"]).expanduser()
-            if path.suffix.lower() != ".pdf" or not path.is_file():
-                return ""
-            parser = load_module(
-                "gd_pdf_tool.parser",
-                self.paths.daily_pdf_parser_dir / "gd_pdf_tool" / "parser.py",
-            )
-            stamp = parser.extract_report_date(path)
-            try:
-                return datetime.strptime(stamp, "%Y%m%d").date().isoformat()
-            except ValueError:
-                return ""
+            return read_pdf_date(params["path"], self.paths.daily_pdf_parser_dir)
 
         if method == "ui.daily.output":
             return str(default_output_for_pdf(params["path"]))
@@ -468,11 +463,7 @@ class DesktopUI:
 
         if method in {"ui.market.fields", "ui.market.preview", "ui.market.report_date"}:
             if method == "ui.market.report_date":
-                from .market_report_dates import report_date_from_day_report
-                path = str(params.get("path") or "").strip()
-                if not path:
-                    raise ValueError("请先选择 D 日收益表，报告日期将自动识别。")
-                return report_date_from_day_report(Path(path).expanduser()).isoformat()
+                return read_market_report_date(params.get("path"))
             from .market_manual_data import market_module
             module = market_module()
             if method == "ui.market.fields":
@@ -483,8 +474,7 @@ class DesktopUI:
             from toolbox_topology_web import BrowserEditor
             if not hasattr(self, "browser") or self.browser.closed:
                 self.browser = BrowserEditor(input_path=params.get("input_path") or None)
-            if not webbrowser.open_new_tab(self.browser.url):
-                raise ValueError("无法打开默认浏览器，请检查系统默认浏览器设置。")
+            self.editor_window.open_or_focus(self.browser.url)
             return True
 
         if method == "ui.section.status":
@@ -504,14 +494,11 @@ class DesktopUI:
             task_id = str(params.get("task_id", "")).strip()
             if not task_id:
                 return dict(lines=[])
-            snapshot = next(
-                (item for item in self.service.registry.snapshots() if item.task_id == task_id),
-                None,
-            )
-            if snapshot is None or not snapshot.log_path:
+            log_path = self.service.registry.task_log_path(task_id)
+            if not log_path:
                 return dict(lines=[])
             allowed_root = data_path(self.paths.workspace / "logs").resolve()
-            target = Path(snapshot.log_path).expanduser().resolve()
+            target = Path(log_path).expanduser().resolve()
             if not target.is_relative_to(allowed_root):
                 raise ValueError("日志文件路径不在工作区日志目录内")
             if not target.is_file():
@@ -542,5 +529,7 @@ class DesktopUI:
 
     def close(self):
         self.verifier.cancel()
+        if hasattr(self, "editor_window"):
+            self.editor_window.close()
         if hasattr(self, "browser"):
             self.browser.close()

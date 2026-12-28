@@ -515,5 +515,158 @@ class TopologyEditorEnhancementsTests(unittest.TestCase):
             editor.close()
 
 
+class BrowserAppWindowTests(unittest.TestCase):
+    def test_build_app_window_command_maximizes_only_on_first_run(self):
+        from toolbox_platform import build_app_window_command
+
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp) / 'topology-editor-profile'
+            browser = Path('C:/Program Files/Microsoft/Edge/Application/msedge.exe')
+            url = 'http://127.0.0.1:54321/#token123'
+
+            first_cmd = build_app_window_command(browser, url, profile)
+            self.assertEqual(first_cmd[0], str(browser))
+            self.assertIn(f'--app={url}', first_cmd)
+            self.assertIn(f'--user-data-dir={profile}', first_cmd)
+            self.assertIn('--no-first-run', first_cmd)
+            self.assertIn('--no-default-browser-check', first_cmd)
+            self.assertIn('--disable-extensions', first_cmd)
+            self.assertIn('--start-maximized', first_cmd)
+
+            prefs = profile / 'Default' / 'Preferences'
+            prefs.parent.mkdir(parents=True, exist_ok=True)
+            prefs.write_text('{}', encoding='utf-8')
+
+            second_cmd = build_app_window_command(browser, url, profile)
+            self.assertNotIn('--start-maximized', second_cmd)
+
+    def test_open_focus_relaunch_and_graceful_or_forced_close(self):
+        import subprocess
+        from toolbox_platform import BrowserAppWindow
+
+        class FakeProc:
+            def __init__(self, pid, *, timeout_on_wait=False):
+                self.pid = pid
+                self._alive = True
+                self.timeout_on_wait = timeout_on_wait
+                self.terminated = False
+
+            def poll(self):
+                return None if self._alive else 0
+
+            def wait(self, timeout=None):
+                if self.timeout_on_wait and self._alive:
+                    raise subprocess.TimeoutExpired(cmd='browser', timeout=timeout or 1)
+                self._alive = False
+                return 0
+
+            def terminate(self):
+                self.terminated = True
+                self._alive = False
+
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp) / 'profile'
+            spawned = []
+            focused = []
+            closed_pids = []
+            terminated_pids = []
+
+            def fake_popen(cmd, **kwargs):
+                proc = FakeProc(1000 + len(spawned) + 1, timeout_on_wait=(len(spawned) == 1))
+                spawned.append((cmd, proc))
+                return proc
+
+            win = BrowserAppWindow(
+                profile,
+                browser_finder=lambda: Path('C:/Edge/msedge.exe'),
+                popen_factory=fake_popen,
+                focus_fn=lambda pid: (focused.append(pid), True)[1],
+                close_windows_fn=lambda pid: (closed_pids.append(pid), 1)[1],
+                terminate_fn=lambda pid, force=False, timeout=3: terminated_pids.append((pid, force)),
+                is_windows=True,
+            )
+
+            # First open launches --app
+            self.assertEqual(win.open_or_focus('http://127.0.0.1:8000/#a'), 'app')
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(profile.is_dir())
+
+            # Second open focuses existing window without relaunching
+            self.assertEqual(win.open_or_focus('http://127.0.0.1:8000/#a'), 'focused')
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(focused, [1001])
+
+            # Graceful close sends WM_CLOSE and does not force-terminate
+            win.close(timeout=0.1)
+            self.assertEqual(closed_pids, [1001])
+            self.assertEqual(terminated_pids, [])
+
+            # Relaunch after close spawns a new process; timeout on close escalates to force terminate
+            self.assertEqual(win.open_or_focus('http://127.0.0.1:8000/#b'), 'app')
+            self.assertEqual(len(spawned), 2)
+            win.close(timeout=0.05)
+            self.assertEqual(closed_pids, [1001, 1002])
+            self.assertEqual(terminated_pids, [(1002, True)])
+
+    def test_fallback_to_default_browser_when_unavailable_or_spawn_fails(self):
+        from toolbox_platform import BrowserAppWindow
+
+        with TemporaryDirectory() as tmp:
+            opened = []
+            win = BrowserAppWindow(
+                Path(tmp) / 'profile',
+                browser_finder=lambda: None,
+                fallback_open=lambda url: (opened.append(url), True)[1],
+                is_windows=True,
+            )
+            self.assertEqual(win.open_or_focus('http://127.0.0.1:8123/#tok'), 'browser')
+            self.assertEqual(opened, ['http://127.0.0.1:8123/#tok'])
+
+            def broken_popen(_cmd, **_kwargs):
+                raise OSError('missing binary')
+
+            win_oserr = BrowserAppWindow(
+                Path(tmp) / 'profile2',
+                browser_finder=lambda: Path('C:/missing/chrome.exe'),
+                popen_factory=broken_popen,
+                fallback_open=lambda _url: False,
+                is_windows=True,
+            )
+            with self.assertRaisesRegex(ValueError, '无法打开默认浏览器'):
+                win_oserr.open_or_focus('http://127.0.0.1:8123/#tok')
+
+    def test_desktop_ui_section_editor_uses_app_window_and_closes_together(self):
+        from types import SimpleNamespace
+        toolbox_pkg_parent = REPO_ROOT / '电力工具箱'
+        if str(toolbox_pkg_parent) not in sys.path:
+            sys.path.insert(0, str(toolbox_pkg_parent))
+        from toolbox.desktop_ui import DesktopUI
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            service = SimpleNamespace(
+                paths=SimpleNamespace(
+                    workspace=REPO_ROOT,
+                    file_dialog_settings=tmp_path / 'file_dialog_settings.json',
+                )
+            )
+            ui = DesktopUI(service)
+            events = []
+            ui.editor_window = SimpleNamespace(
+                open_or_focus=lambda url: (events.append(('open', url)), 'app')[1],
+                close=lambda: events.append(('window_close', None)),
+            )
+            try:
+                self.assertTrue(ui.call('ui.section.editor', {}))
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0][0], 'open')
+                self.assertEqual(events[0][1], ui.browser.url)
+                self.assertFalse(ui.browser.closed)
+            finally:
+                ui.close()
+            self.assertEqual(events[-1], ('window_close', None))
+            self.assertTrue(ui.browser.closed)
+
+
 if __name__ == '__main__':
     unittest.main()

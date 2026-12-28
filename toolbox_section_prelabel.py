@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import Counter
 from functools import lru_cache
 from io import BytesIO
 import json
@@ -14,8 +15,10 @@ import tempfile
 
 from PIL import Image, ImageOps
 import toolbox_section_basemap as maps, toolbox_section_topology as model
-from toolbox_section_annotation_geometry import match_text_candidates, detect_circle_candidates, name_variants, levenshtein, rectangle_distance
+from toolbox_section_annotation_geometry import match_text_batch, detect_circle_candidates, name_variants, levenshtein, rectangle_distance
 from toolbox_storage import WORKSPACE_ROOT, data_path
+from toolbox_native_domain import backend_mode, invoke, with_native_session
+from toolbox_native_excel import native_session_ready
 
 DEFAULT_OCR_ENGINE = 'ppocrv6'
 GRADING_RULE_VERSION = 'v1-conservative'
@@ -148,30 +151,82 @@ def tiles(width, height, size=1500, overlap=300):
     return [(x, y, min(x+size, width), min(y+size, height)) for y in starts(height) for x in starts(width)]
 
 
-def deduplicate(records):
-    result = []
+def _bounds(record):
+    return [record['box'][k] for k in ('x', 'y', 'width', 'height')]
+
+
+def _detections(records):
+    return [dict(text=r['text'], bounds=_bounds(r)) for r in records]
+
+
+def _dedup_owners(records):
+    mode = backend_mode()
+    threshold = 200_000 if native_session_ready() else 1_000_000
+    if mode == 'rust' or (mode == 'auto' and len(records) >= 400 and
+            sum(n*n for n in Counter(r['text'] for r in records).values()) >= threshold):
+        native = invoke('sections', 'ocr_deduplicate', dict(records=_detections(records)))
+        if native is not None and not native.get('boundary'):
+            yield from native['owners']
+            return
     by_text = {}
-    for r in sorted(records, key=lambda r: (not r.get('pre_recrop', False), -r['confidence'])):
+    for i, r in enumerate(records):
         b = r['box']; x, y = b['x']+b['width']/2, b['y']+b['height']/2
         bucket = by_text.setdefault(r['text'], [])
-        existing = None
-        for o in bucket:
+        for j in bucket:
+            o = records[j]
             if math.hypot(x-o['box']['x']-o['box']['width']/2, y-o['box']['y']-o['box']['height']/2) < 30:
-                existing = o
+                yield j
                 break
-        if existing is not None:
+        else:
+            bucket.append(i)
+            yield i
+
+
+def deduplicate(records):
+    ordered = sorted(records, key=lambda r: (not r.get('pre_recrop', False), -r['confidence']))
+    if len(ordered) < 2:
+        return ordered
+    result = []
+    for i, owner in enumerate(_dedup_owners(ordered)):
+        r = ordered[i]
+        if owner != i:
+            existing = ordered[owner]
             existing.setdefault('views', []).extend(v for v in r.get('views', []) if v not in existing.get('views', []))
             existing.setdefault('view_disagreements', []).extend(d for d in r.get('view_disagreements', []) if d not in existing.get('view_disagreements', []))
             existing['ocr_conflict'] = existing.get('ocr_conflict', False) or r.get('ocr_conflict', False)
             continue
         result.append(r)
-        bucket.append(r)
     return result
 
 
 OCR_RECIPE = 'native1500-edge-budget-v8'
 UPGRADABLE_OCR_RECIPES = {'native1500-retry2x-spatial-labels-v7', 'native1500-baseline', 'native1500-retry2x-v2', 'native1500-retry2x-native-proposals-v3', 'native1500-retry2x-native-token-proposals-v4', 'native1500-retry2x-native-label-proposals-v5', 'native1500-retry2x-native-label-boundaries-v6'}
 ALGORITHM_VERSION = 'station-ownership-edge-evidence-v13-location-groups'
+
+
+def _disagreement_pairs(records, start):
+    """Compare recrops with all views, retaining both directions for two recrops."""
+    count = (len(records) - start) * len(records)
+    mode = backend_mode()
+    pairs = None
+    if count and (mode == 'rust' or (mode == 'auto' and count >= 200_000)):
+        pairs = invoke('sections', 'ocr_disagreements', dict(
+            start=start,
+            records=_detections(records),
+        ))
+    if pairs is not None:
+        candidates = ((records[i], (records[j] for j in indices)) for i, indices in pairs)
+    else:
+        candidates = ((a, records) for a in records[start:])
+    for a, nearby in candidates:
+        b = a['box']
+        cx, cy = b['x'] + b['width']/2, b['y'] + b['height']/2
+        for other in nearby:
+            if other['text'] == a['text']:
+                continue
+            c = other['box']
+            if math.hypot(cx - c['x'] - c['width']/2, cy - c['y'] - c['height']/2) < 30:
+                yield a, other
 
 
 def edge_supplement(image, records, read_detection, *, margin=100, budget=12, size=1500, station_names=()):
@@ -237,23 +292,17 @@ def edge_supplement(image, records, read_detection, *, margin=100, budget=12, si
     additions=[r for values in used.values() for r in values]
     # Preserve different strings at the same pixels, and make the ambiguity explicit.
     combined=records+additions
-    for a in additions:
-        b=a['box'];cx=b['x']+b['width']/2;cy=b['y']+b['height']/2
-        for other in combined:
-            if other is a or other['text']==a['text']:
-                continue
-            c=other['box']
-            if math.hypot(cx-c['x']-c['width']/2,cy-c['y']-c['height']/2)<30:
-                # Fragments/substrings remain evidence, not rival facility names.
-                disagreement = dict(text=a['text'], other_text=other['text'],
-                                    box=deepcopy(b), other_box=deepcopy(c))
-                for target in (a,other):
-                    if disagreement not in target.setdefault('view_disagreements',[]):
-                        target['view_disagreements'].append(disagreement)
-                own_hits=vocabulary_hits(a['text'],station_names)
-                other_hits=vocabulary_hits(other['text'],station_names)
-                if own_hits and other_hits and own_hits != other_hits:
-                    a['ocr_conflict']=other['ocr_conflict']=True
+    for a, other in _disagreement_pairs(combined, len(records)):
+        # Fragments/substrings remain evidence, not rival facility names.
+        disagreement = dict(text=a['text'], other_text=other['text'],
+                            box=deepcopy(a['box']), other_box=deepcopy(other['box']))
+        for target in (a, other):
+            if disagreement not in target.setdefault('view_disagreements', []):
+                target['view_disagreements'].append(disagreement)
+        own_hits = vocabulary_hits(a['text'], station_names)
+        other_hits = vocabulary_hits(other['text'], station_names)
+        if own_hits and other_hits and own_hits != other_hits:
+            a['ocr_conflict'] = other['ocr_conflict'] = True
     combined=deduplicate(combined)
     audit=dict(margin_px=margin,context_px=120,budget=budget,max_views_per_region=3,
                actual_detection_calls=calls,proposals=proposals,
@@ -265,7 +314,25 @@ def edge_supplement(image, records, read_detection, *, margin=100, budget=12, si
     return combined
 
 
-def competing_labels(chosen, record, station, labels):
+_OWNERSHIP_LIMIT = 400
+
+
+def _ownership_index(sources, labels):
+    mode = backend_mode()
+    threshold = 25_000 if native_session_ready() else 200_000
+    if not sources or not labels or mode == 'python' or (
+            mode == 'auto' and len(sources) * len(labels) < threshold):
+        return {}
+    rows = invoke('sections', 'ocr_ownership', dict(
+        sources=[_bounds(r) for r in sources], labels=[_bounds(r) for _, r in labels],
+        limit=_OWNERSHIP_LIMIT + 1,
+    ))
+    if rows is None:
+        return {}
+    return {id(r): [labels[i] for i in indices] for r, indices in zip(sources, rows, strict=True)}
+
+
+def competing_labels(chosen, record, station, labels, *, index=None):
     """Comparable nearby station labels make automatic circle ownership unsafe.
 
     This is an abstention signal, not a voltage or nearest-label classifier.
@@ -273,14 +340,15 @@ def competing_labels(chosen, record, station, labels):
     """
     own_distance = rectangle_distance(chosen['x'], chosen['y'], record['box'])
     tolerance = chosen.get('radius', 30) * .25
+    if index and 2 * own_distance + tolerance <= _OWNERSHIP_LIMIT:
+        labels = index.get(id(record), labels)
     competitors = []
+    variants = name_variants(station)
     for name, other in labels:
-        if name == station or name_variants(name) & name_variants(station):
-            continue
-        if other['id'] == record['id']:
+        if name == station or other['id'] == record['id']:
             continue
         distance = rectangle_distance(chosen['x'], chosen['y'], other['box'])
-        if distance <= own_distance + tolerance:
+        if distance <= own_distance + tolerance and not name_variants(name) & variants:
             competitors.append(dict(station=name, record_id=other['id'], distance=round(distance, 2)))
     return sorted(competitors, key=lambda item: (item['distance'], item['station'], item['record_id']))
 
@@ -367,18 +435,42 @@ def vocabulary_hits(text, station_names):
     return _hits_from_index(_variant_index(tuple(station_names)), text)
 
 
+def _near_matches(variants, queries):
+    if not queries or not variants:
+        return [False] * len(queries)
+    result = invoke('sections', 'ocr_near_matches', {
+        'variants': list(variants), 'queries': [list(query) for query in queries],
+    })
+    if result is not None:
+        return result
+    return [
+        any(len(v) >= 3 and len(w) >= 3 and abs(len(v) - len(w)) <= 1
+            and levenshtein(v, w) == 1 for v in query for w in variants)
+        for query in queries
+    ]
+
+
 def retry_difficult(image, records, station_names, read_crop, limit=120):
     """Retain raw OCR; alternatives are evidence, never forced vocabulary corrections."""
-    names = sorted(set(station_names))
-    variants = {v for name in names for v in name_variants(name)}
+    names = tuple(sorted(set(station_names)))
+    index = _variant_index(names)
+    # Batch distinct unmatched labels. Exact matches take precedence over edits.
+    hits_by_text = {}
+    unmatched = {}
+    for record in records:
+        text = record['text']
+        if text in hits_by_text:
+            continue
+        variants = name_variants(text, ocr=True)
+        hits_by_text[text] = set().union(*(index.get(v, set()) for v in variants))
+        if not hits_by_text[text]:
+            unmatched[text] = variants
+    near = dict(zip(unmatched, _near_matches(index, unmatched.values()), strict=True))
     retried = 0
     for record in records:
         text = record['text']
-        hits = vocabulary_hits(text, names)
-        near = not hits and any(len(v) >= 3 and len(w) >= 3 and abs(len(v)-len(w)) <= 1
-                                and levenshtein(v, w) == 1
-                                for v in name_variants(text, ocr=True) for w in variants)
-        if not (near or hits and record['confidence'] < .92) or retried >= limit:
+        hits = hits_by_text[text]
+        if not (near.get(text) or hits and record['confidence'] < .92) or retried >= limit:
             continue
         b = record['box']
         bounds = (max(0, int(b['x'])-6), max(0, int(b['y'])-6),
@@ -540,18 +632,28 @@ def recover_merged_labels(image, records, station_names, read_crop):
                                   limit=120, proposal_engine='ppocr-label-token')
 
 
-def joined_label_proposals(records, station_names):
-    """Adjacent fragments or a facility suffix propose pixels, never corrected text."""
-    index = _variant_index(tuple(station_names))
-    def hits(text):
-        return _hits_from_index(index, text)
-    eligible = [r for r in records if r.get('confidence', 0) >= .3
-                and r.get('status') not in ('ignored', 'omission') and not r.get('ocr_conflict')
-                and re.fullmatch(r'[\u4e00-\u9fff]{1,8}[ABY]?', r['text'])]
+def _joined_neighbors(eligible):
+    mode = backend_mode()
     bins = {}
     for r in eligible:
-        b = r['box']; bins.setdefault((int(b['x']//128), int(b['y']//128)), []).append(r)
-    proposals = []; seen = set()
+        b = r['box']
+        bins.setdefault((int(b['x']//128), int(b['y']//128)), []).append(r)
+    # Same-bin pair count estimates density without enumerating neighboring pairs.
+    if eligible and (mode == 'rust' or (mode == 'auto' and sum(len(v)**2 for v in bins.values()) >= 10000)):
+        labels = []
+        for r in eligible:
+            b, text = r['box'], r['text']
+            labels.append(dict(x=b['x'], y=b['y'], width=b['width'], height=b['height'],
+                               first=len(text) <= 2, second=len(text) <= 3,
+                               facility=bool(re.fullmatch(r'[\u4e00-\u9fff]{2,8}', text)),
+                               suffix=text in ('储能站', '光伏电站')))
+        pairs = invoke('sections', 'ocr_neighbors', {'labels': labels})
+        if pairs is not None:
+            for i, j, horizontal, stacked in pairs:
+                if eligible[i] is not eligible[j]:
+                    yield eligible[i], eligible[j], horizontal, stacked
+            return
+
     for a in eligible:
         first = a['box']; bx, by = int(first['x']//128), int(first['y']//128)
         nearby = [r for x in range(bx-1,bx+2) for y in range(by-1,by+2) for r in bins.get((x,y), [])]
@@ -561,27 +663,44 @@ def joined_label_proposals(records, station_names):
             second = b['box']; height = max(first['height'], second['height'])
             if min(first['height'], second['height']) < .55*height:
                 continue
-            text = a['text']+b['text']; matched = hits(text)
             gap = second['x']-first['x']-first['width']
             aligned = abs(first['y']+first['height']/2-second['y']-second['height']/2) <= .35*height
-            horizontal = (len(a['text']) <= 2 and len(b['text']) <= 3 and len(matched) == 1
+            horizontal = (len(a['text']) <= 2 and len(b['text']) <= 3
                           and -.35*min(first['width'],second['width']) <= gap <= .4*height and aligned)
             vertical_gap = second['y']-first['y']-first['height']
             stacked = (b['text'] in ('储能站','光伏电站') and re.fullmatch(r'[\u4e00-\u9fff]{2,8}',a['text'])
                        and -.35*height <= vertical_gap <= .7*height
                        and abs(first['x']+first['width']/2-second['x']-second['width']/2)
                        <= .5*max(first['width'],second['width']))
-            if not (horizontal or stacked):
-                continue
-            x, y = min(first['x'],second['x']), min(first['y'],second['y'])
-            box = dict(x=x,y=y,width=max(first['x']+first['width'],second['x']+second['width'])-x,
-                       height=max(first['y']+first['height'],second['y']+second['height'])-y)
-            key = (text, *(round(box[k]) for k in ('x','y','width','height')))
-            if key in seen:
-                continue
-            seen.add(key)
-            proposals.append(dict(text=text, box=box, parts=[a,b], layout='horizontal' if horizontal else 'stacked-facility',
-                                  exact_name=bool(matched), confidence=min(a['confidence'],b['confidence'])))
+            if horizontal or stacked:
+                yield a, b, horizontal, bool(stacked)
+
+
+def joined_label_proposals(records, station_names):
+    """Adjacent fragments or a facility suffix propose pixels, never corrected text."""
+    index = _variant_index(tuple(station_names))
+    def hits(text):
+        return _hits_from_index(index, text)
+    eligible = [r for r in records if r.get('confidence', 0) >= .3
+                and r.get('status') not in ('ignored', 'omission') and not r.get('ocr_conflict')
+                and re.fullmatch(r'[\u4e00-\u9fff]{1,8}[ABY]?', r['text'])]
+    proposals = []; seen = set()
+    for a, b, horizontal, stacked in _joined_neighbors(eligible):
+        text = a['text'] + b['text']
+        matched = hits(text)
+        horizontal = horizontal and len(matched) == 1
+        if not (horizontal or stacked):
+            continue
+        first, second = a['box'], b['box']
+        x, y = min(first['x'],second['x']), min(first['y'],second['y'])
+        box = dict(x=x,y=y,width=max(first['x']+first['width'],second['x']+second['width'])-x,
+                   height=max(first['y']+first['height'],second['y']+second['height'])-y)
+        key = (text, *(round(box[k]) for k in ('x','y','width','height')))
+        if key in seen:
+            continue
+        seen.add(key)
+        proposals.append(dict(text=text, box=box, parts=[a,b], layout='horizontal' if horizontal else 'stacked-facility',
+                              exact_name=bool(matched), confidence=min(a['confidence'],b['confidence'])))
     return sorted(proposals, key=lambda p: (-p['exact_name'], -p['confidence']))
 
 
@@ -666,6 +785,7 @@ def supplement_detected_boxes(image, records, station_names, read_crop, read_det
     return recover_joined_labels(image, records, station_names, joins, read_crop)
 
 
+@with_native_session
 def recognize(image: Image.Image, engine=DEFAULT_OCR_ENGINE, *, station_names=(), enhanced=True, base_records=None, edge_only=False):
     """OCR original-resolution tiles with the optional PP-OCRv6 environment."""
     if engine != 'ppocrv6':
@@ -750,6 +870,7 @@ def sample_groups(groups, matches, limit):
     return result
 
 
+@with_native_session
 def prelabel(
     data,
     *,
@@ -821,12 +942,17 @@ def prelabel(
         for value in values:
             for variant in name_variants(value, ocr=True):
                 by_name.setdefault(variant, {})[r['id']] = r
+    stations = sorted({n['station'] for n in data['nodes'] if n['present']})
+    allowed = {}
+    for station in dict.fromkeys([g[0] for g in groups] + stations):
+        exact = {}
+        for variant in name_variants(station):
+            exact.update(by_name.get(variant, {}))
+        allowed[station] = list(exact.values())
+    ranked = match_text_batch(allowed, records, allowed=allowed)
     matches = {}
     for g in groups:
-        exact = {}
-        for variant in name_variants(g[0]):
-            exact.update(by_name.get(variant, {}))
-        candidates = match_text_candidates(g[0], list(exact.values()))
+        candidates = ranked[g[0]]
         # Established suffix variants at the same pixels are one location.
         # Keep every OCR record for evidence/ownership, but do not turn a new
         # full suffix into a fictitious second geographic station.
@@ -840,11 +966,8 @@ def prelabel(
 
     # Include protected and unsampled stations as competing evidence too.
     labels = []
-    for station in sorted({n['station'] for n in data['nodes'] if n['present']}):
-        exact = {}
-        for variant in name_variants(station):
-            exact.update(by_name.get(variant, {}))
-        for candidate in match_text_candidates(station, list(exact.values())):
+    for station in stations:
+        for candidate in ranked[station]:
             r = candidate.record
             if (candidate.score >= .9 and not r.get('ocr_conflict')
                     and (not r.get('ocr_retried') or r.get('retry_agreed'))
@@ -853,6 +976,9 @@ def prelabel(
     selected = list(sample) if sample is not None else sample_groups(list(groups), matches, limit)
     pixels = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
     label_records = {r['id']: r for _, r in labels}
+    ownership_index = _ownership_index(
+        [matches[g][0].record for g in selected if matches[g]], labels
+    ) if enhanced and reviewer is None else {}
     ownership_circles = {}
     result = deepcopy(data); report = []
     cancelled = False
@@ -938,7 +1064,7 @@ def prelabel(
                         row['reason'] = '邻近有高支持未拟合符号，不能强配远处圆点，需视觉或人工核对'
                         chosen = None
                 if chosen and enhanced and reviewer is None:
-                    competitors = competing_labels(chosen, text.record, group[0], labels)
+                    competitors = competing_labels(chosen, text.record, group[0], labels, index=ownership_index)
                     owners = []
                     for competitor in competitors:
                         key = (competitor['record_id'], group[1])

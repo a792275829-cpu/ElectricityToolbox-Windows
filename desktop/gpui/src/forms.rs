@@ -1,6 +1,7 @@
-//! All 16 tool forms synced 1:1 with macOS `gpui-pilot/src/forms.rs`.
+//! Tool fields and file selection for the Windows workspace.
 use super::*;
 use crate::theme::{button, column, icon, line, quiet, shift_date, Palette};
+use crate::view::section;
 use gpui_kit::component::input::Input;
 
 #[derive(Default)]
@@ -123,6 +124,40 @@ fn badge(label: impl Into<SharedString>, p: Palette) -> Div {
         .child(label.into())
 }
 
+fn checkbox(
+    id: impl Into<ElementId>,
+    title: &str,
+    selected: bool,
+    disabled: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let color = if disabled {
+        p.muted
+    } else if selected {
+        p.accent
+    } else {
+        p.secondary
+    };
+    let path = if selected {
+        "M2 2h12v12H2zM5 8l2 2 4-4"
+    } else {
+        "M2 2h12v12H2z"
+    };
+    crate::theme::control(id, title.to_owned().into(), p, false, disabled)
+        .role(Role::CheckBox)
+        .aria_selected(selected)
+        .justify_start()
+        .border_0()
+        .h(px(28.))
+        .px_1()
+        .gap_1()
+        .text_color(rgb(color))
+        .bg(rgb(if selected { p.selection } else { p.surface }))
+        .focus_visible(|style| style.border_1().border_color(rgb(p.accent)))
+        .child(icon(path, color))
+        .child(title.to_owned())
+}
+
 fn heading(label: impl Into<SharedString>, p: Palette) -> Div {
     div()
         .text_size(px(12.))
@@ -192,11 +227,16 @@ impl Pilot {
         }
     }
 
-    pub(crate) fn tool_form(&self, narrow: bool, p: Palette, cx: &Context<Self>) -> Div {
+    pub(crate) fn tool_form(&self, mut form: Div, p: Palette, cx: &Context<Self>) -> Div {
         let tool = self.current.as_str();
+        let narrow = false;
         let disabled = self.busy() || self.backend.is_disconnected();
-        let mut form = column().gap(px(10.));
         match tool {
+            "market-table" => {
+                form = form
+                    .child(self.tool_dates("日前日期", "start_date", false, narrow, p, cx))
+                    .child(self.form_field("workbook", "市场 Excel", narrow, p, cx));
+            }
             "spot-price" | "power-benefit" => {
                 let selected = ["guihu", "tuolian", "haifeng"]
                     .into_iter()
@@ -216,15 +256,17 @@ impl Pilot {
                         cx,
                     ))
                     .child(
-                        div()
-                            .h(px(18.))
-                            .border_b_1()
-                            .border_color(rgb(p.border_subtle)),
-                    )
-                    .child(
                         line()
-                            .justify_between()
-                            .child(heading(format!("场站工作簿（已选 {selected} / 3）"), p))
+                            .mt_2()
+                            .gap_2()
+                            .child(
+                                section(
+                                    &format!("场站工作簿（已选 {selected} / 3）"),
+                                    "M2 3h5l2 2h5v8H2z",
+                                    p,
+                                )
+                                .flex_1(),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -245,7 +287,7 @@ impl Pilot {
                     };
                     form = form.child(
                         column()
-                            .py(px(6.))
+                            .py(px(2.))
                             .gap_1()
                             .when(key != "haifeng", |row| {
                                 row.border_b_1().border_color(rgb(p.border_subtle))
@@ -285,11 +327,6 @@ impl Pilot {
                     );
                 }
             }
-            "market-table" => {
-                form = form
-                    .child(self.tool_dates("日前日期", "start_date", false, narrow, p, cx))
-                    .child(self.form_field("workbook", "市场 Excel", narrow, p, cx))
-            }
             "transaction-info" => {
                 form = form
                     .child(self.form_field("workbook", "目标工作簿", narrow, p, cx))
@@ -300,24 +337,17 @@ impl Pilot {
             }
             "guangdong-price" => {
                 form = form
-                    .child(heading("共享上下文", p))
                     .child(self.tool_dates("运行日 D", "run_date", false, narrow, p, cx))
                     .child(self.form_field("master_workbook", "数据总表", narrow, p, cx))
                     .when(self.forecast_predict, |form| {
-                        form.child(
-                            div()
-                                .h(px(18.))
-                                .border_b_1()
-                                .border_color(rgb(p.border_subtle)),
-                        )
-                        .child(heading("预测输出", p))
-                        .child(self.form_field(
-                            "prediction_output_dir",
-                            "输出目录",
-                            narrow,
-                            p,
-                            cx,
-                        ))
+                        form.child(section("预测输出", "M2 3h5l2 2h5v8H2z", p).mt_2())
+                            .child(self.form_field(
+                                "prediction_output_dir",
+                                "输出目录",
+                                narrow,
+                                p,
+                                cx,
+                            ))
                     });
             }
             "summary-upload" | "daily-pdf-parser" => {
@@ -343,40 +373,26 @@ impl Pilot {
             }
             "trade-analysis" | "section-analysis" => {
                 form = form
-                    .child(heading(
-                        if tool == "trade-analysis" {
-                            "待分析文件"
-                        } else {
-                            "节点电价文件"
-                        },
-                        p,
-                    ))
                     .child(self.form_field("files", "", narrow, p, cx))
                     .when(tool == "trade-analysis", |form| {
-                        form.child(
-                            div()
-                                .h(px(18.))
-                                .border_b_1()
-                                .border_color(rgb(p.border_subtle)),
-                        )
-                        .child(self.form_field(
-                            "output_dir",
-                            "输出目录",
-                            narrow,
-                            p,
-                            cx,
-                        ))
+                        form.child(section("分析输出", "M2 3h5l2 2h5v8H2z", p).mt_2())
+                            .child(self.form_field("output_dir", "输出目录", narrow, p, cx))
                     });
             }
             "report" => {
-                form = form
-                    .child(
-                        line()
-                            .justify_between()
-                            .child(heading("报告日期与来源", p))
-                            .child(self.match_button("按日期自动匹配 Excel", disabled, p, cx)),
-                    )
-                    .child(self.tool_dates("报告日期", "report_date", false, narrow, p, cx));
+                form = form.child(
+                    line()
+                        .gap_2()
+                        .child(div().flex_1().child(self.tool_dates(
+                            "报告日期",
+                            "report_date",
+                            false,
+                            narrow,
+                            p,
+                            cx,
+                        )))
+                        .child(self.match_button("按日期自动匹配 Excel", disabled, p, cx)),
+                );
                 for (key, label) in [
                     ("online_workbook", "前一日（上网电量）"),
                     ("day_ahead_workbook", "报告日（日前电量/价格）"),
@@ -385,32 +401,6 @@ impl Pilot {
                 ] {
                     form = form.child(self.form_field(key, label, narrow, p, cx));
                 }
-                form = form
-                    .child(
-                        div()
-                            .h(px(18.))
-                            .border_b_1()
-                            .border_color(rgb(p.border_subtle)),
-                    )
-                    .child(
-                        line()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(self.check_field(
-                                "fetch_data",
-                                "抓取网站数据并汇总 Excel",
-                                disabled,
-                                p,
-                                cx,
-                            ))
-                            .child(self.check_field(
-                                "generate_word",
-                                "生成 Word 报告",
-                                disabled,
-                                p,
-                                cx,
-                            )),
-                    );
             }
             "group-upload" | "private-batch-upload" => {
                 if tool == "private-batch-upload" {
@@ -424,18 +414,18 @@ impl Pilot {
                             line()
                                 .gap_2()
                                 .child(
-                                    quiet(
+                                    checkbox(
                                         "monthly-statement",
-                                        if summary == "none" {
-                                            "☐ 月度结算单"
-                                        } else {
-                                            "☑ 月度结算单"
-                                        },
-                                        p,
+                                        "月度结算单",
+                                        summary != "none",
                                         disabled,
+                                        p,
                                     )
                                     .on_click(cx.listener(
-                                        |view, _, window, cx| {
+                                        move |view, _, window, cx| {
+                                            if disabled || view.busy() {
+                                                return;
+                                            }
                                             let tool = "private-batch-upload";
                                             let next = if view.forms.value(tool, "summary_type", cx)
                                                 == "none"
@@ -458,23 +448,16 @@ impl Pilot {
                                     row.child(self.form_field("summary_type", "", narrow, p, cx))
                                 }),
                         ))
-                        .child(
-                            div()
-                                .h(px(18.))
-                                .border_b_1()
-                                .border_color(rgb(p.border_subtle)),
-                        );
+                        .child(section("待上传文件", "M2 3h5l2 2h5v8H2z", p).mt_2());
                 }
-                form = form
-                    .child(heading("待上传文件", p))
-                    .child(self.form_field("files", "", narrow, p, cx));
+                form = form.child(self.form_field("files", "", narrow, p, cx));
             }
             _ => {}
         }
         self.form_extras(form, p, cx)
     }
 
-    fn tool_dates(
+    pub(crate) fn tool_dates(
         &self,
         label: &str,
         key: &str,
@@ -533,18 +516,13 @@ impl Pilot {
         let owner = self.current.clone();
         let key = key.to_owned();
         let selected = self.forms.value(&owner, &key, cx) == true;
-        quiet(
+        checkbox(
             SharedString::from(key.clone()),
-            format!("{} {title}", if selected { "☑" } else { "☐" }),
-            p,
+            title,
+            selected,
             disabled,
+            p,
         )
-        .aria_label(title.to_owned())
-        .role(Role::CheckBox)
-        .aria_selected(selected)
-        .justify_start()
-        .h(px(28.))
-        .px_1()
         .on_click(cx.listener(move |view, _, window, cx| {
             if !disabled && view.current == owner {
                 view.forms.set(&owner, &key, json!(!selected), window, cx);
@@ -559,8 +537,9 @@ impl Pilot {
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        quiet("auto-match", title.to_owned(), p, disabled)
-            .h(px(26.))
+        button("auto-match", title.to_owned(), p, false, disabled)
+            .h(px(30.))
+            .when(!disabled, |button| button.text_color(rgb(p.accent)))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if !disabled {
                     view.auto_match(window, cx);
@@ -783,10 +762,14 @@ impl Pilot {
                             p,
                             disabled,
                         )
-                        .h(px(26.))
+                        .h(px(30.))
+                        .text_size(px(14.))
                         .rounded(px(6.))
                         .when(selected, |button| {
-                            button.bg(rgb(p.surface)).font_weight(FontWeight::SEMIBOLD)
+                            button
+                                .bg(rgb(p.selection))
+                                .text_color(rgb(p.accent))
+                                .font_weight(FontWeight::SEMIBOLD)
                         })
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
@@ -822,7 +805,7 @@ impl Pilot {
 
     fn labeled_field(&self, label: &str, narrow: bool, p: Palette, body: impl IntoElement) -> Div {
         let width = match self.current.as_str() {
-            "report" => 142.,
+            "report" => 156.,
             "daily-pdf-parser" => 104.,
             _ => 84.,
         };
@@ -859,7 +842,7 @@ impl Pilot {
                     column()
                         .id("files-choose")
                         .w_full()
-                        .min_h(px(88.))
+                        .min_h(px(116.))
                         .gap(px(5.))
                         .items_center()
                         .justify_center()
@@ -1010,48 +993,7 @@ impl Pilot {
 
     pub(crate) fn settings_capsule(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
         let tool = self.current.as_str();
-        let checked = |key| self.forms.value(tool, key, cx) == true;
-        let (title, label, fields): (_, _, &[(&str, &str)]) = match tool {
-            "market-table" | "spot-price" | "power-benefit" | "transaction-info" => (
-                "写入保护选项",
-                format!(
-                    "{}备份{} ⌄",
-                    if checked("overwrite") {
-                        "覆盖开 · "
-                    } else {
-                        ""
-                    },
-                    if checked("create_backup") {
-                        "开"
-                    } else {
-                        "关"
-                    }
-                ),
-                &[
-                    ("overwrite", "覆盖非空单元格"),
-                    ("create_backup", "写入前生成时间戳备份"),
-                ],
-            ),
-            "group-upload" => (
-                "上传选项",
-                if checked("force") {
-                    "覆盖已上传 ⌄"
-                } else {
-                    "仅传未上传 ⌄"
-                }
-                .into(),
-                &[("force", "已上传数据也覆盖")],
-            ),
-            "private-batch-upload" => (
-                "上传选项",
-                if checked("verify") {
-                    "上传后回读 ⌄"
-                } else {
-                    "跳过回读 ⌄"
-                }
-                .into(),
-                &[("verify", "上传后回读数据状态")],
-            ),
+        let (title, label) = match tool {
             "section-analysis" => (
                 "分析与拓扑设置",
                 format!(
@@ -1061,16 +1003,11 @@ impl Pilot {
                         .as_str()
                         .unwrap_or("80")
                 ),
-                &[],
             ),
-            "guangdong-price" => ("预测参数", "预测参数 ⌄".into(), &[]),
+            "guangdong-price" => ("预测参数", "预测参数 ⌄".into()),
             _ => return None,
         };
-        let mut content = column().gap_2().child(heading(title, p)).children(
-            fields
-                .iter()
-                .map(|(key, label)| self.check_field(key, label, false, p, cx)),
-        );
+        let mut content = column().gap_2().child(heading(title, p));
         if tool == "section-analysis" {
             content = content
                 .child(self.form_field("topology_path", "拓扑名单", false, p, cx))
@@ -1113,8 +1050,10 @@ impl Pilot {
                 .relative()
                 .child(
                     button("tool-settings", label, p, false, false)
-                        .h(px(28.))
-                        .rounded_full()
+                        .h(px(30.))
+                        .rounded(px(7.))
+                        .bg(rgb(p.subtle))
+                        .text_color(rgb(p.accent))
                         .aria_label(title)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.tool_settings = !view.tool_settings;
@@ -1407,6 +1346,7 @@ impl Pilot {
         let tool = self.current.as_str();
         if tool == "summary-upload" {
             if let Some(result) = self.summary_preview(&self.values(cx)) {
+                form = form.child(section("待上传文件", "M2 3h5l2 2h5v8H2z", p).mt_2());
                 let preview = &result["upload_preview"];
                 if rows(&preview["groups"]).is_empty() {
                     form = form.child("没有可上传文件。");

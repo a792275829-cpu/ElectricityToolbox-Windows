@@ -24,6 +24,7 @@ from export_online_energy import (
     validate_date,
 )
 from toolbox_task_output import record_task_output
+from toolbox_native_domain import backend_mode, invoke, with_native_session
 from toolbox_storage import save_office_atomic
 from fetch_load_compare import (
     POINT_TO_TIME_SEGMENT,
@@ -35,6 +36,7 @@ from fetch_load_compare import (
     load_subject_map,
     metric_decimals,
     number_or_none,
+    report_periods,
     round_optional,
     normalize_subject,
     select_load_type,
@@ -153,21 +155,27 @@ def build_forecast_row(item: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(values, list):
         values = []
     numbers = [number_or_none(value) for value in values]
-    valid_numbers = [value for value in numbers if value is not None]
-    complete = len(numbers) == len(valid_numbers) == 96
-    if not complete:
-        log(f"海风预测 {date_only(item.get('date'))} 收到 {len(numbers)} 点，有效 {len(valid_numbers)} 点，日合计和日均值留空")
-    hours = hourly_averages(values)
-    daily_total = round(sum(valid_numbers) / 4, 4) if complete else None
-    daily_average = round(sum(valid_numbers) / len(valid_numbers), 4) if complete else None
+    stats = invoke("market_payload", "report_forecast", {"values": numbers})
+    if stats is None:
+        valid = [value for value in numbers if value is not None]
+        complete = len(numbers) == len(valid) == 96
+        stats = {
+            "pointCount": len(valid),
+            "dailyTotal": round(sum(valid) / 4, 4) if complete else None,
+            "dailyAverage": round(sum(valid) / len(valid), 4) if complete else None,
+            "hours": hourly_averages(numbers),
+            "rawValues": numbers,
+        }
+    if stats["dailyTotal"] is None:
+        log(f"海风预测 {date_only(item.get('date'))} 收到 {len(numbers)} 点，有效 {stats['pointCount']} 点，日合计和日均值留空")
     return {
         "forecastDate": date_only(item.get("date")),
         "runDate": date_only(item.get("runDate")),
-        "pointCount": len(valid_numbers),
-        "dailyTotal": daily_total,
-        "dailyAverage": daily_average,
-        "hours": hours,
-        "rawValues": numbers,
+        "pointCount": stats["pointCount"],
+        "dailyTotal": stats["dailyTotal"],
+        "dailyAverage": stats["dailyAverage"],
+        "hours": stats["hours"],
+        "rawValues": stats["rawValues"],
     }
 
 
@@ -337,19 +345,31 @@ def fetch_load_info_summary(context, *, date_text: str, province_area_id: str) -
         },
         timeout=60000,
     )
-    by_type: dict[str, dict[str, Any]] = {}
-    for load_type, row in load_series_by_type(payload).items():
-        forecast_periods = latest_periods(row.get("forecastPeriodList") or [], date_text, date_text)
-        actual_periods = latest_periods(row.get("actualPeriodList") or [], date_text, date_text)
-        by_type[load_type] = {
-            "loadType": load_type,
-            "dayAhead": summarize_period(forecast_periods.get(date_text)),
-            "actual": summarize_period(actual_periods.get(date_text)),
-        }
+    grouped = load_series_by_type(payload)
+    summaries = None
+    if backend_mode() != "python":
+        summaries = invoke("market_payload", "report_load_info", {
+            "date": date_text,
+            "series": [
+                {"loadType": code,
+                 "forecastPeriodList": report_periods(row["forecastPeriodList"], curves=False),
+                 "actualPeriodList": report_periods(row["actualPeriodList"], curves=False)}
+                for code, row in grouped.items()
+            ],
+        })
+    if summaries is None:
+        summaries = []
+        for code, row in grouped.items():
+            forecast = latest_periods(row["forecastPeriodList"], date_text, date_text)
+            actual = latest_periods(row["actualPeriodList"], date_text, date_text)
+            summaries.append({
+                "loadType": code, "dayAhead": summarize_period(forecast.get(date_text)),
+                "actual": summarize_period(actual.get(date_text)),
+            })
     return {
         "date": date_text,
         "versionDate": payload.get("data", {}).get("versionDate"),
-        "byType": by_type,
+        "byType": {item["loadType"]: item for item in summaries},
     }
 
 
@@ -416,6 +436,7 @@ def build_market_analysis_data(
     }
 
 
+@with_native_session
 def run_daily_data(
     *,
     selected_date: str,

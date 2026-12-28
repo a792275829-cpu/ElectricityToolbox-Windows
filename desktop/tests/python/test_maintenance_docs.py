@@ -25,6 +25,12 @@ ALLOWED_INFRA_DOCS = {
     "desktop/assets/README.md",
     "packaging/tauri/release_notes.md",
 }
+ALLOWED_SKILL_DOCS = {
+    ".agents/skills/visual-verification/SKILL.md",
+    ".agents/skills/release-and-packaging/SKILL.md",
+    ".agents/skills/excel-workbook-safety/SKILL.md",
+    ".agents/skills/gpui-tool-integration/SKILL.md",
+}
 FORBIDDEN_ARCHIVE_DIRS = (
     "docs/releases",
     "docs/reviews",
@@ -127,6 +133,13 @@ class MaintenanceDocumentationTests(unittest.TestCase):
             f"Unexpected engineering docs outside docs/: {sorted(infra_docs - ALLOWED_INFRA_DOCS)}",
         )
 
+        skill_docs = {f for f in md_files if f.startswith(".agents/")}
+        self.assertEqual(
+            skill_docs,
+            ALLOWED_SKILL_DOCS,
+            f"Unexpected or missing project skills under .agents/: extra={sorted(skill_docs - ALLOWED_SKILL_DOCS)}, missing={sorted(ALLOWED_SKILL_DOCS - skill_docs)}",
+        )
+
         for forbidden in FORBIDDEN_ARCHIVE_DIRS:
             self.assertFalse(
                 (ROOT / forbidden).exists(),
@@ -174,3 +187,46 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         package = ROOT / "电力工具脚本/private-data-uploader-tool/package.json"
         playwright = json.loads(package.read_text(encoding="utf-8"))["dependencies"]["playwright"]
         self.assertEqual(playwright, locked["playwright"])
+
+    def test_root_python_modules_and_module_directories_payload_guardrail(self):
+        import subprocess
+
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-c", "--", "*.py"],
+            cwd=ROOT,
+            text=True,
+            encoding="utf-8",
+        ).splitlines()
+        bad_root_py = [name for name in tracked if "/" not in name and not name.startswith("toolbox_")]
+        self.assertEqual(
+            bad_root_py,
+            [],
+            f"根目录共享 Python 模块必须以 toolbox_ 开头，否则安装版载荷（packaging/tauri/prepare_payload.py）会漏收：{bad_root_py}",
+        )
+
+        payload_spec = importlib.util.spec_from_file_location(
+            "prepare_payload_guardrail", ROOT / "packaging/tauri/prepare_payload.py"
+        )
+        payload_mod = importlib.util.module_from_spec(payload_spec)
+        assert payload_spec.loader is not None
+        payload_spec.loader.exec_module(payload_mod)
+        module_dirs = set(payload_mod.MODULE_DIRECTORIES)
+
+        missing_dirs = sorted(d for d in module_dirs if not (ROOT / d).is_dir())
+        self.assertEqual(
+            missing_dirs,
+            [],
+            f"packaging/tauri/prepare_payload.py 的 MODULE_DIRECTORIES 包含不存在的目录：{missing_dirs}",
+        )
+
+        structure_text = (ROOT / "docs/project-structure.md").read_text(encoding="utf-8")
+        referenced_top_dirs = {
+            match.split("/", 1)[0]
+            for match in re.findall(r"\|\s*`[a-z0-9-]+`\s*\|\s*`([^`/]+/)", structure_text)
+        }
+        unregistered = sorted(referenced_top_dirs - module_dirs)
+        self.assertEqual(
+            unregistered,
+            [],
+            f"docs/project-structure.md 工具映射中的业务目录未加入 MODULE_DIRECTORIES：{unregistered}",
+        )

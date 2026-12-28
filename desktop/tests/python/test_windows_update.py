@@ -18,6 +18,8 @@ from github_update import Cancelled, UpdateError
 from windows_update import WindowsUpdater, WINDOWS_REPOSITORY, parse_windows_release, unblock_file
 import gpui_update
 
+TOOLBOX_TEST_TAGS = ()
+
 PAYLOAD=b'MZverified-windows-installer'
 def metadata(version='0.1.22'):
     name=f'ElectricityToolbox_{version}_windows_x64_setup.exe'
@@ -71,13 +73,12 @@ class WindowsChannelTests(unittest.TestCase):
 
         release = SimpleNamespace(version='v0.1.22')
         updater = Mock(update_mode='full', fallback_reason=None)
-        updater.check.return_value = release
-        updater.download.return_value = Path('verified.exe')
         updater.install_decision_path.return_value = Path('decision.json')
         ping = {'engine': 'rust', 'protocol': 3, 'pid': 22}
         controls = [{'kind': 'reserved', 'ping': ping}, {'kind': 'commit'}]
         with patch.dict(os.environ, {'TOOLBOX_INSTALLED': '1'}), patch.object(gpui_update, 'Thread'), \
                 patch.object(gpui_update, 'receive', side_effect=controls) as receive, \
+                patch.object(gpui_update, 'fetch', return_value=(release, Path('verified.exe'))), \
                 patch.object(gpui_update, 'emit') as emit:
             gpui_update.install(updater, release.version)
         self.assertEqual([call.args[2] for call in receive.call_args_list], ['reserved', 'commit'])
@@ -92,10 +93,10 @@ class WindowsChannelTests(unittest.TestCase):
 
         release = SimpleNamespace(version='v0.1.22')
         updater = Mock(update_mode='full', fallback_reason=None)
-        updater.check.return_value = release
         updater.install_decision_path.return_value = Path('decision.json')
         with patch.dict(os.environ, {'TOOLBOX_INSTALLED': '1'}), patch.object(gpui_update, 'Thread'), \
                 patch.object(gpui_update, 'receive', side_effect=[{'ping': {}}, Cancelled()]), \
+                patch.object(gpui_update, 'fetch', return_value=(release, Path('verified.exe'))), \
                 patch.object(gpui_update, 'emit'), self.assertRaises(Cancelled):
             gpui_update.install(updater, release.version)
         updater.prepare_install.assert_called_once()
@@ -152,6 +153,54 @@ class WindowsChannelTests(unittest.TestCase):
             browser_download_url=f'https://github.com/{WINDOWS_REPOSITORY}/releases/download/v0.1.22/{delta.INDEX_NAME}'))
         payloads={name:(Path(directory)/name).read_bytes(),delta.INDEX_NAME:index}
         return old,data,payloads
+
+    def test_gpui_native_patches_stage_or_retry_full_and_never_retry_cancel(self):
+        from dataclasses import asdict
+        with tempfile.TemporaryDirectory() as folder:
+            old, data, payloads = self.delta_fixture(folder)
+            release = parse_windows_release(data, '0.1.21')
+            edge = json.loads(payloads[release.update_asset['name']])['patches'][0]
+            home = Path(folder) / 'home'
+            with patch.dict(os.environ, TOOLBOX_INSTALL_ROOT=str(old), TOOLBOX_APP_HOME=str(home)):
+                for case in ('delta', 'corrupt', 'cancel'):
+                    updater = WindowsUpdater('0.1.21')
+                    attempts = []
+
+                    def download(version, directory, mode, cancel):
+                        attempts.append((mode, directory))
+                        self.assertEqual(version, release.version)
+                        if mode == 'auto':
+                            raw = payloads[edge['name']] if case != 'corrupt' else b'changed'
+                            (directory / edge['name']).write_bytes(raw)
+                            if case == 'cancel':
+                                cancel.set()
+                        else:
+                            (directory / release.asset['name']).write_bytes(PAYLOAD)
+                        return dict(release=asdict(release), patches=[edge] if mode == 'auto' else [],
+                                    fallback=None)
+
+                    with self.subTest(case=case), patch.object(gpui_update, 'native_download', download):
+                        try:
+                            if case == 'cancel':
+                                with self.assertRaises(Cancelled):
+                                    gpui_update.fetch(updater, release.version, threading.Event(), lambda _: None)
+                                self.assertEqual(len(attempts), 1)
+                            else:
+                                _, path = gpui_update.fetch(updater, release.version, threading.Event(), lambda _: None)
+                                if case == 'delta':
+                                    self.assertEqual(path.name, 'delta-plan.json')
+                                    self.assertEqual(updater.update_mode, 'delta')
+                                    self.assertEqual(json.loads(path.read_bytes())['target'], '0.1.22')
+                                    self.assertEqual(len(attempts), 1)
+                                else:
+                                    self.assertEqual([m for m, _ in attempts], ['auto', 'full'])
+                                    self.assertEqual(path.read_bytes(), PAYLOAD)
+                                    self.assertEqual(updater.downloaded[2], hashlib.sha256(PAYLOAD).hexdigest())
+                                    self.assertIn('已变化', updater.fallback_reason)
+                        finally:
+                            updater.abort_update()
+                        self.assertFalse(any(path.exists() for _, path in attempts))
+                        self.assertEqual(json.loads((old / 'payload/manifest.json').read_bytes())['version'], '0.1.21')
 
     def test_delta_download_prepares_small_update_and_preserves_live_tree(self):
         from windows_delta import cleanup_stage

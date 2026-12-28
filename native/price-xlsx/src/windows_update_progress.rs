@@ -14,9 +14,16 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::*,
+        Graphics::{
+            Dwm::{
+                DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+            },
+            Gdi::*,
+        },
         System::{
             LibraryLoader::GetModuleHandleW,
+            Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
             Threading::{
                 CreateEventW, OpenProcess, WaitForMultipleObjects, WaitForSingleObject,
                 PROCESS_SYNCHRONIZE,
@@ -111,11 +118,53 @@ struct Palette {
     track: COLORREF,
     border: COLORREF,
     accent: COLORREF,
+    high_contrast: bool,
+    dark: bool,
 }
 
-// COLORREF stores red in the low byte. Match the Tk tokens in toolbox_ui_palette.py.
+// COLORREF stores red in the low byte. Synced with `desktop/gpui/src/theme.rs`.
 const fn color(rgb: u32) -> COLORREF {
     ((rgb & 0xff0000) >> 16) | (rgb & 0x00ff00) | ((rgb & 0x0000ff) << 16)
+}
+
+unsafe fn is_dark_theme() -> bool {
+    let mut value: u32 = 1;
+    let mut size = size_of::<u32>() as u32;
+    let status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        w!("AppsUseLightTheme"),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        std::ptr::from_mut(&mut value).cast(),
+        &mut size,
+    );
+    status == 0 && value == 0
+}
+
+unsafe fn apply_window_theme(window: HWND, palette: Palette) {
+    if palette.high_contrast {
+        return;
+    }
+    let dark: i32 = i32::from(palette.dark);
+    let _ = DwmSetWindowAttribute(
+        window,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        std::ptr::from_ref(&dark).cast(),
+        size_of::<i32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        window,
+        DWMWA_CAPTION_COLOR as u32,
+        std::ptr::from_ref(&palette.background).cast(),
+        size_of::<COLORREF>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        window,
+        DWMWA_TEXT_COLOR as u32,
+        std::ptr::from_ref(&palette.text).cast(),
+        size_of::<COLORREF>() as u32,
+    );
 }
 
 struct Appearance {
@@ -151,14 +200,28 @@ impl Appearance {
                     track: GetSysColor(COLOR_WINDOW),
                     border: GetSysColor(COLOR_WINDOWTEXT),
                     accent: GetSysColor(COLOR_HIGHLIGHT),
+                    high_contrast: true,
+                    dark: false,
+                }
+            } else if is_dark_theme() {
+                Palette {
+                    background: color(0x1B222A),
+                    text: color(0xE6EEF5),
+                    track: color(0x2A3644),
+                    border: color(0x2A3644),
+                    accent: color(0x68B0E8),
+                    high_contrast: false,
+                    dark: true,
                 }
             } else {
                 Palette {
-                    background: color(0xF8F5EF),
-                    text: color(0x2D2823),
-                    track: color(0xF0EBE2),
-                    border: color(0xDCD2C6),
-                    accent: color(0x955438),
+                    background: color(0xFFFFFF),
+                    text: color(0x16202A),
+                    track: color(0xE1E7EE),
+                    border: color(0xE1E7EE),
+                    accent: color(0x1D567E),
+                    high_contrast: false,
+                    dark: false,
                 }
             };
             Self {
@@ -182,6 +245,122 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
     FillRect(dc, rect, GetStockObject(DC_BRUSH));
 }
 
+unsafe fn paint_track(dc: HDC, view: &ProgressView, palette: Palette) {
+    let width = view.track.right - view.track.left;
+    let height = view.track.bottom - view.track.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let mem_dc = CreateCompatibleDC(dc);
+    let bitmap = if mem_dc.is_null() {
+        null_mut()
+    } else {
+        CreateCompatibleBitmap(dc, width, height)
+    };
+    let (target_dc, origin_x, origin_y, old_bitmap) = if !mem_dc.is_null() && !bitmap.is_null() {
+        let prev = SelectObject(mem_dc, bitmap);
+        (mem_dc, 0, 0, prev)
+    } else {
+        (dc, view.track.left, view.track.top, null_mut())
+    };
+
+    let local = RECT {
+        left: origin_x,
+        top: origin_y,
+        right: origin_x + width,
+        bottom: origin_y + height,
+    };
+    fill(target_dc, &local, palette.background);
+
+    let prev_brush = SelectObject(target_dc, GetStockObject(DC_BRUSH));
+    let prev_pen = SelectObject(
+        target_dc,
+        GetStockObject(if palette.high_contrast { DC_PEN } else { NULL_PEN }),
+    );
+    let radius = height;
+    SetDCBrushColor(target_dc, palette.track);
+    if palette.high_contrast {
+        SetDCPenColor(target_dc, palette.border);
+    }
+    RoundRect(
+        target_dc,
+        local.left,
+        local.top,
+        local.right + i32::from(!palette.high_contrast),
+        local.bottom + i32::from(!palette.high_contrast),
+        radius,
+        radius,
+    );
+
+    let pad = i32::from(palette.high_contrast);
+    let seg_left = local.left + pad + view.offset.get();
+    let seg_right = (seg_left + view.segment_width).min(local.right - pad);
+    SelectObject(target_dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(target_dc, palette.accent);
+    RoundRect(
+        target_dc,
+        seg_left,
+        local.top + pad,
+        seg_right + 1,
+        local.bottom - pad + 1,
+        (height - 2 * pad).max(2),
+        (height - 2 * pad).max(2),
+    );
+
+    SelectObject(target_dc, prev_pen);
+    SelectObject(target_dc, prev_brush);
+
+    if !mem_dc.is_null() && !bitmap.is_null() {
+        BitBlt(
+            dc,
+            view.track.left,
+            view.track.top,
+            width,
+            height,
+            mem_dc,
+            0,
+            0,
+            SRCCOPY,
+        );
+        SelectObject(mem_dc, old_bitmap);
+    }
+    if !bitmap.is_null() {
+        DeleteObject(bitmap);
+    }
+    if !mem_dc.is_null() {
+        DeleteDC(mem_dc);
+    }
+}
+
+unsafe fn create_ui_font(dpi: i32) -> HFONT {
+    let mut lf: LOGFONTW = zeroed();
+    lf.lfHeight = -(14 * dpi + 48) / 96;
+    lf.lfWeight = FW_NORMAL as i32;
+    lf.lfQuality = CLEARTYPE_QUALITY as u8;
+    let face = wide("Microsoft YaHei UI");
+    let count = face.len().min(lf.lfFaceName.len());
+    lf.lfFaceName[..count].copy_from_slice(&face[..count]);
+    let font = CreateFontIndirectW(&lf);
+    if !font.is_null() {
+        return font;
+    }
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    if SystemParametersInfoW(
+        SPI_GETNONCLIENTMETRICS,
+        metrics.cbSize,
+        std::ptr::from_mut(&mut metrics).cast(),
+        0,
+    ) != 0
+    {
+        metrics.lfMessageFont.lfHeight = metrics.lfMessageFont.lfHeight.min(-(11 * dpi + 36) / 72);
+        return CreateFontIndirectW(&metrics.lfMessageFont);
+    }
+    null_mut()
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -203,19 +382,7 @@ unsafe extern "system" fn window_proc(
                 if EqualRect(&paint.rcPaint, &view.track) == 0 {
                     fill(dc, &paint.rcPaint, palette.background);
                 }
-                SetDCBrushColor(dc, palette.border);
-                FrameRect(dc, &view.track, GetStockObject(DC_BRUSH));
-                let interior = RECT {
-                    left: view.track.left + 1,
-                    top: view.track.top + 1,
-                    right: view.track.right - 1,
-                    bottom: view.track.bottom - 1,
-                };
-                let left = interior.left + view.offset.get();
-                let right = left + view.segment_width;
-                fill(dc, &RECT { right: left, ..interior }, palette.track);
-                fill(dc, &RECT { left, right, ..interior }, palette.accent);
-                fill(dc, &RECT { left: right, ..interior }, palette.track);
+                paint_track(dc, view, palette);
                 EndPaint(window, &paint);
                 return 0;
             }
@@ -230,6 +397,7 @@ unsafe extern "system" fn window_proc(
                 let appearance = Appearance::current();
                 view.palette.set(appearance.palette);
                 view.animate.set(appearance.animate);
+                apply_window_theme(window, appearance.palette);
                 RedrawWindow(
                     window,
                     std::ptr::null(),
@@ -270,28 +438,31 @@ fn show_progress(receiver: Receiver<&'static str>, ready: HANDLE) {
             dpi.max(96)
         };
         let px = |value| (value * dpi + 48) / 96;
-        let client_width = px(366);
+        let client_width = px(384);
         let inset = px(24);
         let appearance = Appearance::current();
         let view = ProgressView {
             track: RECT {
                 left: inset,
-                top: px(54),
+                top: px(58),
                 right: client_width - inset,
-                bottom: px(64),
+                bottom: px(66),
             },
-            segment_width: px(64),
+            segment_width: px(84),
             offset: Cell::new(0),
             palette: Cell::new(appearance.palette),
             animate: Cell::new(appearance.animate),
         };
-        let travel = view.track.right - view.track.left - 2 - view.segment_width;
+        let travel = view.track.right
+            - view.track.left
+            - 2 * i32::from(appearance.palette.high_contrast)
+            - view.segment_width;
         if !view.animate.get() {
             view.offset.set(travel / 2);
         }
 
         let style = WS_CAPTION | WS_CLIPCHILDREN;
-        let mut rect = RECT { left: 0, top: 0, right: client_width, bottom: px(88) };
+        let mut rect = RECT { left: 0, top: 0, right: client_width, bottom: px(92) };
         AdjustWindowRect(&mut rect, style, 0);
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
@@ -304,27 +475,15 @@ fn show_progress(receiver: Receiver<&'static str>, ready: HANDLE) {
         if window.is_null() {
             return;
         }
+        apply_window_theme(window, appearance.palette);
         let label = CreateWindowExW(
             0, w!("STATIC"), w!("正在等待旧版退出…"), WS_CHILD | WS_VISIBLE,
-            inset, px(20), client_width - 2 * inset, px(28),
+            inset, px(22), client_width - 2 * inset, px(24),
             window, null_mut(), instance, null_mut(),
         );
         let mut font = null_mut();
         if !label.is_null() {
-            let mut metrics = NONCLIENTMETRICSW {
-                cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
-                ..Default::default()
-            };
-            if SystemParametersInfoW(
-                SPI_GETNONCLIENTMETRICS,
-                metrics.cbSize,
-                std::ptr::from_mut(&mut metrics).cast(),
-                0,
-            ) != 0
-            {
-                metrics.lfMessageFont.lfHeight = metrics.lfMessageFont.lfHeight.min(-(11 * dpi + 36) / 72);
-                font = CreateFontIndirectW(&metrics.lfMessageFont);
-            }
+            font = create_ui_font(dpi);
             let label_font = if font.is_null() {
                 GetStockObject(DEFAULT_GUI_FONT)
             } else {

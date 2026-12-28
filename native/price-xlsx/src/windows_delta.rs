@@ -4,16 +4,18 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, HashSet}, fs, io::Read, os::windows::fs::MetadataExt, path::{Path, PathBuf}};
 
-#[derive(Deserialize, PartialEq, Debug)]
+mod stage;
+pub(crate) use stage::{prepare, Stage};
+#[derive(Deserialize, serde::Serialize, PartialEq, Debug, Clone)]
 #[serde(tag="type", rename_all="lowercase", deny_unknown_fields)]
 enum Entry { Dir, File { size: u64, sha256: String } }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Prepared { format: u32, platform: String, base: String, target: String,
     before: BTreeMap<String,Entry>, after: BTreeMap<String,Entry> }
 #[link(name="normaliz")]
 unsafe extern "system" { fn NormalizeString(form:i32, source:*const u16, length:i32, output:*mut u16, capacity:i32)->i32; }
-fn collision_key(name:&str)->Result<String,String> {
+pub(crate) fn collision_key(name:&str)->Result<String,String> {
     let source:Vec<u16>=name.encode_utf16().collect();
     let length=unsafe{NormalizeString(1,source.as_ptr(),source.len() as i32,std::ptr::null_mut(),0)};
     if length<=0{return Err("Windows 文件名规范化失败".into());}
@@ -22,7 +24,7 @@ fn collision_key(name:&str)->Result<String,String> {
     if length<=0{return Err("Windows 文件名规范化失败".into());}
     Ok(String::from_utf16(&output[..length as usize]).map_err(|e|e.to_string())?.to_uppercase())
 }
-fn valid_name(name:&str)->bool {
+pub(crate) fn valid_name(name:&str)->bool {
     !name.is_empty() && name.encode_utf16().count()<=32760 && name.split('/').all(|part|{
         let device=part.split('.').next().unwrap_or("").trim_end_matches(' ').to_uppercase();
         let reserved=matches!(device.as_str(),"CON"|"PRN"|"AUX"|"NUL") ||
@@ -60,9 +62,12 @@ fn validate(entries:&BTreeMap<String,Entry>)->Result<(),String> {
     Ok(())
 }
 fn hash(path:&Path)->Result<String,String> {
+    hash_checked(path, &|| Ok(()))
+}
+fn hash_checked(path:&Path,check:&dyn Fn()->Result<(),String>)->Result<String,String> {
     let mut file=fs::File::open(path).map_err(|e|e.to_string())?;
     let mut digest=Sha256::new();let mut buffer=[0u8;256*1024];
-    loop{let n=file.read(&mut buffer).map_err(|e|e.to_string())?;if n==0{break;}digest.update(&buffer[..n]);}
+    loop{check()?;let n=file.read(&mut buffer).map_err(|e|e.to_string())?;if n==0{break;}digest.update(&buffer[..n]);}
     Ok(format!("{:x}",digest.finalize()))
 }
 fn walk(root:&Path,path:&Path,actual:&mut BTreeMap<String,Entry>)->Result<(),String> {
@@ -90,8 +95,12 @@ fn collect(root:&Path)->Result<Vec<(PathBuf,fs::Metadata)>,String> {
     let mut out=Vec::new();visit(root,&mut out,&mut 0)?;Ok(out)
 }
 fn entries(root:&Path,tree:&[(PathBuf,fs::Metadata)],managed_only:bool)->Result<BTreeMap<String,Entry>,String> {
+    entries_checked(root,tree,managed_only,&|| Ok(()))
+}
+fn entries_checked(root:&Path,tree:&[(PathBuf,fs::Metadata)],managed_only:bool,check:&dyn Fn()->Result<(),String>)->Result<BTreeMap<String,Entry>,String> {
     let mut result=BTreeMap::new();
     for (path,_collected) in tree {
+        check()?;
         let name=match path.strip_prefix(root){Ok(relative)=>relative.to_string_lossy().replace('\\',"/"),Err(_)=>continue};
         if name.is_empty(){continue;}
         let top=name.split('/').next().unwrap_or("");
@@ -103,7 +112,7 @@ fn entries(root:&Path,tree:&[(PathBuf,fs::Metadata)],managed_only:bool)->Result<
         // 复检，保留收集之后被替换成链接/特殊文件时的拒绝能力。
         let info=plain(path)?;
         if info.is_file()&&info.len()>2*1024u64.pow(3){return Err("Windows 程序文件过大".into());}
-        let item=if info.is_dir(){Entry::Dir}else{Entry::File{size:info.len(),sha256:hash(path)?}};
+        let item=if info.is_dir(){Entry::Dir}else{Entry::File{size:info.len(),sha256:hash_checked(path,check)?}};
         result.insert(name,item);
     }
     Ok(result)

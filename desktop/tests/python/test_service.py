@@ -2,13 +2,17 @@
 from __future__ import annotations
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
+import sqlite3
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -18,8 +22,83 @@ from toolbox.runtime import ToolPaths
 from toolbox_platform import process_is_alive
 from toolbox.workflows import validate, plan
 
+TOOLBOX_TEST_TAGS = ()
+
 
 class HeadlessProtocolTests(unittest.TestCase):
+    def test_python_bridge_answers_first_sheet_request_before_next_input(self):
+        from openpyxl import Workbook
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "工作表.xlsx"
+            book = Workbook()
+            book.active.title = "第一页"
+            book.save(path)
+            book.close()
+            self.assert_first_read_replies(path, "ui.local.sheets", ["第一页"])
+
+    def test_python_bridge_answers_first_pdf_date_request_before_next_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            parser = Path("广东运行日报PDF解析/gd_pdf_tool/parser.py")
+            (workspace / parser).parent.mkdir(parents=True)
+            shutil.copy2(ROOT / parser, workspace / parser)
+            text = b"BT /F 12 Tf 50 150 Td (2026-03-11) Tj ET"
+            objects = (
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+                b"/Resources << /Font << /F 4 0 R >> >> /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                b"<< /Length %d >>\nstream\n" % len(text) + text + b"\nendstream",
+            )
+            pdf = bytearray(b"%PDF-1.4\n")
+            offsets = []
+            for index, body in enumerate(objects, 1):
+                offsets.append(b"%010d 00000 n \n" % len(pdf))
+                pdf += b"%d 0 obj\n" % index + body + b"\nendobj\n"
+            start = len(pdf)
+            pdf += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(offsets)
+            pdf += b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % start
+            path = workspace / "input.pdf"
+            path.write_bytes(pdf)
+            self.assert_first_read_replies(path, "ui.daily.date", "2026-03-11")
+
+    def assert_first_read_replies(self, path, method, result):
+        from toolbox_platform import hidden_process_options
+        temp = str(path.parent)
+        env = dict(os.environ, TOOLBOX_CODE_ROOT=temp, TOOLBOX_DATA_ROOT=temp,
+                   PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        with subprocess.Popen([sys.executable, "-B", ROOT / "desktop/python/service_bridge.py",
+                               "--workspace", temp], cwd=temp, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, encoding="utf-8", **hidden_process_options()) as proc:
+            # Sending EOF together with the request masks the Windows import hang.
+            rows = []
+
+            def read_reply():
+                for line in proc.stdout:
+                    row = json.loads(line)
+                    if row.get("id") == 1:
+                        rows.append(row)
+                        break
+
+            reader = threading.Thread(target=read_reply, daemon=True)
+            reader.start()
+            proc.stdin.write(json.dumps(dict(id=1, method=method, params=dict(path=str(path)))) + "\n")
+            proc.stdin.flush()
+            reader.join(15)
+            timed_out = reader.is_alive()
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            reader.join(2)
+            self.assertFalse(timed_out, f"{method} 首次请求等待了下一条输入")
+            self.assertEqual(rows, [dict(id=1, result=result)])
+            self.assertEqual(proc.returncode, 0)
+
     def test_real_transport_has_no_tk_and_recovers_from_invalid_json(self):
         script = '''import sys, json
 from pathlib import Path
@@ -39,6 +118,8 @@ assert "tkinter" not in sys.modules
         rows = [json.loads(v) for v in proc.stdout.splitlines()]
         replies = {row['id']: row for row in rows if 'id' in row}
         self.assertIn('error', replies[None])
+        self.assertEqual(replies[None]['error_detail']['stage'], 'rpc')
+        self.assertEqual(replies[None]['error_detail']['code'], 'input')
         self.assertEqual(replies[1]['result']['protocol'], 3)
         self.assertEqual(len(replies[2]['result']), 16)
         self.assertEqual(rows[-1]['event']['kind'], 'service-closed')
@@ -62,6 +143,77 @@ class ServiceTaskTests(unittest.TestCase):
             self.service.collect_events(); time.sleep(.02)
         self.service.collect_events()
         return self.service.registry.snapshot(task_id)
+    def test_maintenance_retains_pending_active_and_unmanaged_files(self):
+        root = self.root
+        runs = root / "logs/runs"
+        runs.mkdir(parents=True)
+        db_path = root / ".toolbox/task_history.sqlite3"
+        now = datetime.now()
+        fixture = [
+            ("success-log", "succeeded", 0, 8, 8),
+            ("failure-log", "failed", 0, 8, 8),
+            ("old", "cancelled", 0, 41, 41),
+            ("pending", "failed", 1, 10, 50),
+            ("running", "running", 0, None, 50),
+            ("linked", "failed", 0, 50, 50),
+            ("fresh-log", "succeeded", 0, 10, 2),
+            ("shared-old", "succeeded", 0, 50, 50),
+            ("shared-live", "running", 0, None, 50),
+        ]
+        logs = {}
+        sentinel = root / "synthetic-business.xlsx"
+        sentinel.write_text("synthetic-input-value")
+        with closing(sqlite3.connect(db_path)) as db, db:
+            for index, (task_id, state, pending, age, mtime_age) in enumerate(fixture):
+                path = runs / f"20260101_120000_{index:08x}.log"
+                if task_id == "linked":
+                    os.link(sentinel, path)
+                elif task_id == "shared-live":
+                    path = logs["shared-old"]
+                else:
+                    path.write_text("synthetic-log-value")
+                logs[task_id] = path
+                changed = (now - timedelta(days=mtime_age)).timestamp()
+                os.utime(path, (changed, changed))
+                finished = (now - timedelta(days=age)).isoformat() if age is not None else None
+                meta = dict(name="synthetic-name-value", outputs=[str(sentinel)], log_path=str(path),
+                            error_detail=dict(code="network", message="synthetic-message-value"))
+                db.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,NULL,NULL)",
+                           (task_id, state, os.getpid() if age is None else None, finished,
+                            pending, json.dumps(meta)))
+        unmanaged = runs / "20200101_120000_0badcafe.log"
+        unmanaged.write_text("external log")
+        call = lambda **params: self.service.call("tasks.maintenance", params)
+        original = call()["policy"]
+        updated = {**original, "history_days": 40, "upload_days": 360}
+        with self.assertRaisesRegex(ValueError, "覆盖"):
+            call(action="save", policy={**updated, "history_days": 1})
+        self.assertEqual(call(action="save", policy=updated)["policy"], updated)
+        self.assertTrue(call(action="auto")["deferred"])
+        self.assertTrue(logs["old"].exists())
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE tasks SET owner_pid=NULL WHERE state='running'")
+        first = call(action="auto")
+        self.assertEqual(first["last_cleanup"]["history"], 1)
+        self.assertEqual(first["last_cleanup"]["logs"], 2)
+        self.assertEqual(first["last_cleanup"]["skipped"], 3)
+        self.assertFalse(call(action="auto")["cleaned"])
+        self.assertEqual({key for key, path in logs.items() if not path.exists()}, {"success-log", "old"})
+        self.assertTrue(unmanaged.exists())
+        self.assertEqual(sentinel.read_text(), "synthetic-input-value")
+        exported = call(action="export")
+        content = Path(exported["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("synthetic-", content)
+        self.assertNotIn("log_path", content)
+        report = json.loads(content)
+        self.assertEqual(report["counts"], dict(active=2, pending=1, succeeded=2, failed=1, cancelled=0))
+        self.assertEqual(report["failure_categories"], {"network": 1})
+        self.assertEqual(report["policy"], updated)
+        self.assertEqual(call(action="clean")["last_cleanup"]["logs"], 0)
+        (db_path.parent / "task-retention.json").write_text('{"upload_days":1}')
+        self.assertTrue(call(action="status")["invalid_policy"])
+        self.assertFalse(call(action="clean")["cleaned"])
+        self.assertFalse(call(action="save", policy=updated)["invalid_policy"])
     def test_real_worker_streams_logs_and_deduplicates_request(self):
         task_id = self.service.call('start', self.params)
         self.assertEqual(self.service.call('start', self.params), task_id)
@@ -72,6 +224,11 @@ class ServiceTaskTests(unittest.TestCase):
         self.assertTrue(any('sample-output' in e['message'] for e in batch['events']))
         self.assertFalse(self.service.call('events', dict(after=batch['cursor']))['events'])
         self.assertEqual(self.service.call('start', self.params), task_id)
+        self.service.registry.shutdown()
+        self.service = ToolboxService(self.root)
+        self.assertEqual(self.service.call('start', self.params), task_id)
+        self.assertEqual(len(self.service.snapshots()), 1)
+        self.assertEqual(self.service.registry.snapshot(task_id).started_at, snapshot.started_at)
         with self.assertRaisesRegex(ValueError, '不同参数'):
             self.service.call('start', {**self.params, 'values': {'start_date': '2026-10-21', 'end_date': '2026-10-21'}})
     def test_business_failure_retains_first_exception_and_exit_code(self):
@@ -178,8 +335,11 @@ class ServiceTaskTests(unittest.TestCase):
         first = self.service.start(self.params)
         self.assertEqual(self.finish(first).state.value, "failed")
         self.assertIn("isolated first failure", Path(self.service.registry.snapshot(first).log_path).read_text(encoding="utf-8"))
+        detail = self.service.snapshots()[0]["error_detail"]
+        self.assertEqual(detail["exit_code"], 1)
         self.service.registry.shutdown()
         self.service = ToolboxService(self.root)
+        self.assertEqual(self.service.snapshots()[0]["error_detail"], detail)
         script.write_text('print("retry complete")\n')
         second = self.service.call("retry", {"task_id": first})
         self.assertNotEqual(first, second)
@@ -241,6 +401,48 @@ class ServiceTaskTests(unittest.TestCase):
         self.assertTrue(prepared['cooperative'])
         self.assertFalse(ToolboxService.cancellable('private-batch-upload', 'run', prepared['values']))
         self.assertTrue(ToolboxService.cancellable('private-batch-upload', 'login', {}))
+
+    def test_batch_review_is_required_and_preserved_through_the_worker(self):
+        uploader = ToolPaths(self.root).private_uploader
+        uploader.parent.mkdir(parents=True, exist_ok=True)
+        # No browser or business endpoint. Check the actual worker argv with an isolated fixture.
+        uploader.write_text("""
+const args = process.argv.slice(2);
+const token = 'b'.repeat(64);
+if (args.includes('--no-verify') || !args.includes('--file')) process.exit(20);
+if (args.includes('--review-only')) {
+  console.log(JSON.stringify({token, count: 1, previous: [1], changed: [1], invalid: [2]}));
+} else if (args[args.indexOf('--batch-review') + 1] !== token) process.exit(21);
+""", encoding="utf-8")
+        file = self.root / 'sample,one.csv'
+        file.write_bytes(b'fixture')
+        params = dict(tool_id='private-batch-upload', action='run', field_feedback=True,
+                      values=dict(files=[str(file), str(self.root / 'invalid.csv')], verify=False))
+        with self.assertRaisesRegex(ValueError, '先核对'):
+            self.service.start(dict(params, request_id='missing-review', confirmed=True))
+        review = self.service.call('prepare_task', params)
+        self.assertIn('内容已变更', review['confirmation'])
+        self.assertIn('文件序号 2', review['confirmation'])
+        self.assertNotIn('verify', review['values'])
+        request = dict(params, values=review['values'], request_id='batch-review')
+        with self.assertRaisesRegex(ValueError, '请先确认'):
+            self.service.start(request)
+        snapshot = self.finish(self.service.start(dict(request, confirmed=True)))
+        self.assertEqual(snapshot.state.value, 'succeeded', snapshot.message)
+        self.assertFalse(snapshot.pending_verification)
+
+    def test_batch_uncertain_submission_is_protected_and_command_is_not_logged(self):
+        uploader = ToolPaths(self.root).private_uploader
+        uploader.parent.mkdir(parents=True, exist_ok=True)
+        uploader.write_text("process.exit(5);", encoding='utf-8')
+        request = dict(tool_id='private-batch-upload', action='run', request_id='unclear',
+                       confirmed=True, values=dict(files=['sensitive-filename.csv'], batch_review='a' * 64))
+        snapshot = self.finish(self.service.start(request))
+        self.assertEqual(snapshot.state.value, 'failed')
+        self.assertTrue(snapshot.pending_verification)
+        self.assertEqual(snapshot.error_detail['code'], 'verification_pending')
+        self.assertIsNone(snapshot.replay)
+        self.assertNotIn('sensitive-filename', Path(snapshot.log_path).read_text(encoding='utf-8'))
 
     def test_wps_inspection_forwards_the_original_range_requests(self):
         from toolbox.workflows import execute_wps

@@ -12,7 +12,7 @@ pub struct OwnedChild {
 impl OwnedChild {
     pub fn spawn_if_active(command: &mut Command, cancelled: &AtomicBool, allow_browser_breakaway: bool) -> io::Result<Self> {
         if cancelled.load(Ordering::Acquire) { return Err(io::Error::new(io::ErrorKind::Interrupted, "任务已取消")); }
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         Self::spawn(command, cancelled, allow_browser_breakaway)
     }
 

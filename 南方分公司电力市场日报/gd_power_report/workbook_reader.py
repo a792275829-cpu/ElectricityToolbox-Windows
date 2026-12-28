@@ -14,12 +14,19 @@ if str(ROOT) not in sys.path:
 from toolbox_native_excel import load_value_workbook as _load_value_workbook
 
 _workbooks: ContextVar[dict | None] = ContextVar("report_workbooks", default=None)
+_timelines: ContextVar[dict | None] = ContextVar("report_timelines", default=None)
+
+
+def sheet_timeline_cache():
+    """Computed per immutable worksheet, released with the outermost report scope."""
+    return _timelines.get()
 
 
 def _cache_key(path, kwargs):
     source = Path(path).expanduser().resolve()
     state = source.stat()
-    return (source, state.st_mtime_ns, state.st_size, tuple(sorted(kwargs.items())))
+    return (source, state.st_dev, state.st_ino, state.st_mtime_ns, state.st_size,
+            tuple(sorted(kwargs.items())))
 
 
 def load_workbook(path, **kwargs):
@@ -54,9 +61,11 @@ def reuse_workbook_inputs(function):
             return function(*args, **kwargs)
         cache = {}
         token = _workbooks.set(cache)
+        timelines = _timelines.set({})
         try:
             return function(*args, **kwargs)
         finally:
+            _timelines.reset(timelines)
             _workbooks.reset(token)
             for workbook in cache.values():
                 workbook.close()

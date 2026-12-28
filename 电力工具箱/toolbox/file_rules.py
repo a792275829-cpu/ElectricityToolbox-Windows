@@ -1,5 +1,5 @@
 from __future__ import annotations
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # 单一实现放在根目录，供 toolbox 包与独立的报告 GUI 共用；此处保留名字，
@@ -11,6 +11,29 @@ def default_output_for_pdf(pdf_path: str | Path) -> Path:
     source = Path(pdf_path).expanduser()
     suffix = daily_pdf_filename_stamp(source) or source.stem
     return source.parent / f"现货运行日报报价容量区间{suffix}.xlsx"
+
+
+def read_pdf_date(pdf_path, parser_dir: Path) -> str:
+    path = Path(pdf_path).expanduser()
+    if path.suffix.lower() != ".pdf" or not path.is_file():
+        return ""
+    from .runtime import load_module
+
+    parser = load_module("gd_pdf_tool.parser", parser_dir / "gd_pdf_tool/parser.py")
+    stamp = parser.extract_report_date(path)
+    try:
+        return datetime.strptime(stamp, "%Y%m%d").date().isoformat()
+    except ValueError:
+        return ""
+
+
+def read_market_report_date(value) -> str:
+    from .market_report_dates import report_date_from_day_report
+
+    path = str(value or "").strip()
+    if not path:
+        raise ValueError("请先选择 D 日收益表，报告日期将自动识别。")
+    return report_date_from_day_report(Path(path).expanduser()).isoformat()
 
 
 def scan_clearing_files(downloads_dir: Path | None = None) -> dict[date, Path]:

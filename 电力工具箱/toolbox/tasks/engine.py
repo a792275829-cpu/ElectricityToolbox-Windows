@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import logging
+import sqlite3
 import threading
 import time
-import json
-import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
@@ -11,38 +11,19 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from toolbox_credentials import write_private_json
-from toolbox_platform import directory_lock
-from toolbox_redaction import redact
 from toolbox_task_output import TaskOutput
 from ..page_contracts import is_external_submission
 
 from .events import EventBuffer
-from .models import CancellationToken, TaskCancelled, TaskEvent, TaskEventKind, TaskSnapshot, TaskState
+from .errors import error_detail
+from .history import HISTORY_LIMIT, TaskHistory, safe_replay
+from .models import ACTIVE_STATES, CancellationToken, TaskCancelled, TaskEvent, TaskEventKind, TaskSnapshot, TaskState
 from .process import ProcessRunner
+from .scheduler import AGE_SECONDS, Queue, Resources, Ticket, priority
 
 Worker = Callable[[CancellationToken, Callable[[TaskEvent], None]], Any]
 DoneCallback = Callable[[TaskSnapshot], None]
-ACTIVE_STATES = frozenset({TaskState.CREATED, TaskState.RUNNING, TaskState.CANCELLING})
-HISTORY_LIMIT = 50
 _logger = logging.getLogger(__name__)
-
-
-def safe_replay(tool_id, action, values):
-    if action in {"login", "status", "inspect"} or tool_id == "wps-writer":
-        return None
-
-    def sensitive(value):
-        if isinstance(value, Mapping):
-            return any(redact(f'{key}="value"') != f'{key}="value"' or sensitive(item)
-                       for key, item in value.items())
-        if isinstance(value, (list, tuple)):
-            return any(map(sensitive, value))
-        return isinstance(value, str) and value != redact(value)
-
-    if sensitive(values):
-        return None
-    return dict(tool_id=tool_id, action=action, values=json.loads(json.dumps(values, ensure_ascii=False)))
 
 
 def result_paths(result):
@@ -67,23 +48,12 @@ def result_warnings(result):
     return ()
 
 
-def needs_verification(replay, error):
-    if not replay or not is_external_submission(replay["tool_id"], replay["action"], replay["values"]):
+def needs_verification(external_submission, error):
+    if not external_submission:
         return False
     detail = getattr(error, "error_detail", {})
     return not (detail.get("stage") in {"login", "validation"} or getattr(error, "login_kind", None)
                 or detail.get("code") in {"input", "dependency"} or isinstance(error, (ValueError, FileNotFoundError)))
-
-
-def _history_records(path):
-    try:
-        records = json.loads(path.read_text(encoding="utf-8"))
-        return records if isinstance(records, list) else []
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as error:
-        _logger.warning("无法读取任务历史：%s", type(error).__name__)
-        return []
 
 
 class _SnapshotStore(dict):
@@ -136,29 +106,65 @@ class TaskEngine:
         self._tokens: dict[str, CancellationToken] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
-        self._history_path: Path | None = None
+        self._history: TaskHistory | None = None
         self._subscribers = set()
+        self._queue = Queue()
 
-    def configure_history(self, path: Path) -> None:
+    def configure_history(self, path: Path, *, retention_days: int | None = 180) -> None:
+        if retention_days is not None and (type(retention_days) is not int or not 1 <= retention_days <= 36500):
+            raise ValueError("任务历史保留天数无效")
         with self._lock:
-            self._history_path = path
-            for record in _history_records(path)[-HISTORY_LIMIT:]:
-                try:
-                    state = TaskState(record["state"])
-                    if state in ACTIVE_STATES:
-                        continue
-                    snapshot = TaskSnapshot(
-                        task_id=record["task_id"], name=record["name"], state=state,
-                        message=record.get("message", ""), cancellable=False,
-                        source_page=record.get("source_page"), outputs=tuple(record.get("outputs", ())),
-                        log_path=record.get("log_path"), replay=record.get("replay"),
-                        finished_at=datetime.fromisoformat(record["finished_at"]),
-                        pending_verification=bool(record.get("pending_verification")),
-                        warnings=tuple(record.get("warnings") or ()),
-                    )
-                except (KeyError, ValueError, TypeError):
-                    continue
-                self._snapshots.setdefault(snapshot.task_id, snapshot)
+            self._history = TaskHistory(path)
+            try:
+                for snapshot in self._history.load(retention_days):
+                    self._snapshots.setdefault(snapshot.task_id, snapshot)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                _logger.warning("无法读取任务历史：%s", type(exc).__name__)
+
+    def history_page(self, category, before):
+        if self._history is None:
+            raise RuntimeError("任务历史未启用")
+        try:
+            return self._history.page(category, before)
+        except sqlite3.Error as exc:
+            raise RuntimeError("无法读取任务历史，请检查磁盘和目录权限。") from exc
+
+    def forget_archived(self, task_ids):
+        with self._lock:
+            for task_id in task_ids:
+                if task_id in self._snapshots and self._snapshots[task_id].finished_at is not None:
+                    self._snapshots.pop(task_id)
+
+    def task_log_path(self, task_id):
+        with self._lock:
+            if task_id in self._snapshots:
+                return self._snapshots[task_id].log_path
+        return self._history.log_path(task_id) if self._history else None
+
+    def previous_request(self, key, fingerprint):
+        if self._history is None:
+            return None
+        try:
+            previous = self._history.lookup(key)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError("无法核对任务历史，请检查磁盘和目录权限后重试。") from exc
+        if previous is None:
+            return None
+        digest, archived = previous
+        if digest == fingerprint:
+            # A caller receiving an old ID must still be able to poll it via tasks.
+            with self._lock:
+                if archived.task_id not in self._snapshots:
+                    self._snapshots[archived.task_id] = archived
+                    self._trim_completed(keep=archived.task_id)
+        return digest, archived.task_id
+
+    def _trim_completed(self, *, keep):
+        completed = sorted((item for item in self._snapshots.values()
+                            if item.finished_at is not None and item.task_id != keep),
+                           key=lambda item: item.finished_at)
+        for old in completed[:-(HISTORY_LIMIT - 1)]:
+            self._snapshots.pop(old.task_id, None)
 
     def subscribe(self, callback):
         with self._lock:
@@ -179,36 +185,17 @@ class TaskEngine:
             except Exception:
                 _logger.exception("任务状态订阅回调失败")
 
-    def _save_record(self, snapshot):
-        if self._history_path is None or snapshot.finished_at is None:
+    def _save_record(self, snapshot, request=None):
+        if self._history is None:
             return
-        record = dict(task_id=snapshot.task_id, name=redact(snapshot.name), state=snapshot.state.value,
-                      message=redact(snapshot.message)[:4000], source_page=snapshot.source_page,
-                      outputs=list(snapshot.outputs), log_path=snapshot.log_path, replay=snapshot.replay,
-                      finished_at=snapshot.finished_at.isoformat())
-        if snapshot.pending_verification:
-            record["pending_verification"] = True
-        if snapshot.warnings:
-            record["warnings"] = [redact(value) for value in snapshot.warnings]
-        path = self._history_path
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            deadline = time.monotonic() + 2
-            while True:
-                try:
-                    with directory_lock(path.parent):
-                        records = {item["task_id"]: item for item in _history_records(path)
-                                   if isinstance(item, dict) and isinstance(item.get("task_id"), str)}
-                        records[snapshot.task_id] = record
-                        ordered = sorted(records.values(), key=lambda item: item.get("finished_at", ""))
-                        write_private_json(path, ordered[-HISTORY_LIMIT:])
-                    return
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.025)
-        except OSError as error:
-            _logger.warning("无法保存任务历史：%s", type(error).__name__)
+            self._history.save(snapshot, request)
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            if snapshot.state in {TaskState.CREATED, TaskState.RUNNING}:
+                raise RuntimeError("任务记录未能保存，已停止启动。请检查磁盘和目录权限。") from exc
+            _logger.warning("无法保存任务历史：%s", type(exc).__name__)
+            self._events.publish(TaskEvent(snapshot.task_id, TaskEventKind.LOG,
+                                           message="无法保存任务状态，重启后请先核对执行结果。"))
 
     def record_outputs(self, task_id, outputs):
         with self._lock:
@@ -224,13 +211,50 @@ class TaskEngine:
     def events(self) -> EventBuffer:
         return self._events
 
-    def start_callable(self, name: str, worker: Worker, *, on_done: DoneCallback | None = None, cancellable: bool = True, source_page: str | None = None, log_path: Path | None = None, replay: dict | None = None, _task_id: str | None = None) -> str:
+    def queue_info(self, task_id):
+        with self._lock:
+            ticket = self._queue.jobs.get(task_id)
+            return ticket.info() if ticket else {}
+
+    def reprioritize(self, task_id, level):
+        rank = priority(level)
+        with self._lock:
+            if not self._queue.waiting(task_id):
+                raise ValueError("只能调整排队中任务的优先级")
+            self._queue.jobs[task_id].priority = rank
+            self._queue.dispatch()
+        self._notify()
+        return True
+
+    def start_callable(self, name: str, worker: Worker, *, on_done: DoneCallback | None = None,
+                       cancellable: bool = True, source_page: str | None = None, log_path: Path | None = None,
+                       replay: dict | None = None, _task_id: str | None = None, tool_id="", action="",
+                       resources=None, level="normal", cooperative=False,
+                       request: tuple[str, str] | None = None, external_submission: bool | None = None) -> str:
         task_id = _task_id or uuid4().hex
         token = CancellationToken()
-        external_submission = bool(replay and is_external_submission(
-            replay.get("tool_id"), replay.get("action"), replay.get("values") or {},
-        ))
+        tool_id = tool_id or (replay or {}).get("tool_id", "")
+        action = action or (replay or {}).get("action", "")
+        if external_submission is None:
+            external_submission = is_external_submission(tool_id, action, (replay or {}).get("values") or {})
+        ticket = Ticket(resources or Resources(submission=external_submission), priority(level),
+                        cooperative and cancellable and not external_submission)
+
+        def pause_check(observed):
+            with self._lock:
+                changed = observed and ticket.yielding
+                if changed:
+                    ticket.yielding, ticket.paused = False, True
+                    self._queue.dispatch(acknowledged=True)
+                requested = ticket.yielding or ticket.paused
+            if changed:
+                self._notify()
+            return requested
+
+        if ticket.can_pause:
+            token.pause_check = pause_check
         created = TaskSnapshot(task_id=task_id, name=name, cancellable=cancellable, source_page=source_page,
+                               tool_id=tool_id, action=action,
                                log_path=str(log_path) if log_path is not None else None, replay=replay)
 
         def emit(event: TaskEvent) -> None:
@@ -248,20 +272,22 @@ class TaskEngine:
                         state = TaskState.CANCELLED
                         changes = {"message": "任务已取消", "error": TaskCancelled("任务已取消")}
                 if state not in ACTIVE_STATES:
+                    if changes.get("error") is not None:
+                        changes["error_detail"] = error_detail(changes["error"], tool_id=tool_id,
+                                                               action=action, stage="worker")
                     changes["finished_at"] = datetime.now()
                     changes["outputs"] = result_paths(changes.get("result"))
                     changes["warnings"] = result_warnings(changes.get("result"))
                 elif state is TaskState.RUNNING:
                     changes["started_at"] = datetime.now()
                 updated = current.transition(state, **changes)
+                self._save_record(updated)
                 self._snapshots[task_id] = updated
                 if updated.finished_at is not None:
-                    self._save_record(updated)
                     self._tokens.pop(task_id, None)
-                    completed = sorted((item for item in self._snapshots.values() if item.finished_at is not None),
-                                       key=lambda item: item.finished_at)
-                    for old in completed[:-HISTORY_LIMIT]:
-                        self._snapshots.pop(old.task_id, None)
+                    self._queue.jobs.pop(task_id, None)
+                    self._queue.dispatch()
+                    self._trim_completed(keep=task_id)
             emit(TaskEvent(task_id, TaskEventKind.STATE, message=state.value))
             self._notify()
             return updated
@@ -269,6 +295,13 @@ class TaskEngine:
         def target() -> None:
             started = False
             try:
+                for _ in range(2):
+                    if ticket.gate.wait(AGE_SECONDS):
+                        break
+                    with self._lock:
+                        self._queue.dispatch()
+                    self._notify()
+                ticket.gate.wait()
                 token.raise_if_cancelled()
                 transition(TaskState.RUNNING)
                 token.raise_if_cancelled()
@@ -282,7 +315,7 @@ class TaskEngine:
             except BaseException as exc:
                 emit(TaskEvent(task_id, TaskEventKind.ERROR, message=str(exc), payload=exc))
                 final = transition(TaskState.FAILED, message=str(exc), error=exc,
-                                   pending_verification=needs_verification(replay, exc))
+                                   pending_verification=started and needs_verification(external_submission, exc))
             else:
                 final = transition(TaskState.SUCCEEDED, result=result)
                 if final.state is TaskState.SUCCEEDED:
@@ -295,12 +328,21 @@ class TaskEngine:
 
         thread = threading.Thread(target=target, name=f"toolbox-task-{task_id[:8]}", daemon=True)
         with self._lock:
+            self._save_record(created, request)
             self._snapshots[task_id] = created
             self._tokens[task_id] = token
             self._threads[task_id] = thread
+            self._queue.jobs[task_id] = ticket
+            self._queue.dispatch()
         emit(TaskEvent(task_id, TaskEventKind.STATE, message=TaskState.CREATED.value))
         self._notify()
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            with self._lock:
+                self._threads.pop(task_id, None)
+            transition(TaskState.FAILED, message="任务线程启动失败", error=exc)
+            raise
         return task_id
 
     def start_process(self, name: str, command: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None, on_done: DoneCallback | None = None, on_output: Callable[[str], None] | None = None, cancellable: bool = True, cooperative: bool = False, source_page: str | None = None, log_path: Path | None = None, replay: dict | None = None) -> str:
@@ -320,13 +362,16 @@ class TaskEngine:
     def cancel(self, task_id: str) -> bool:
         with self._lock:
             snapshot = self._snapshots.get(task_id)
-            if snapshot is None or snapshot.state not in {TaskState.CREATED, TaskState.RUNNING} or not snapshot.cancellable:
+            if (snapshot is None or snapshot.state not in {TaskState.CREATED, TaskState.RUNNING}
+                    or not (snapshot.cancellable or self._queue.waiting(task_id))):
                 return False
             self._snapshots[task_id] = snapshot.transition(TaskState.CANCELLING)
             token = self._tokens[task_id]
             # Publish the state and signal together: a worker must not observe
             # accepted cancellation while still seeing an uncancelled token.
             token.cancel()
+            self._queue.withdraw(task_id)
+            self._save_record(self._snapshots[task_id])
         self._events.publish(TaskEvent(task_id, TaskEventKind.STATE, message=TaskState.CANCELLING.value))
         self._notify()
         return True
@@ -353,7 +398,15 @@ class TaskEngine:
     def has_running_tasks(self) -> bool:
         return bool(self.active_snapshots())
 
+    def cancel_waiting(self):
+        with self._lock:
+            ids = [key for key in self._queue.jobs if self._queue.waiting(key)]
+            for key in ids:
+                self._tokens[key].cancel()
+                self._queue.withdraw(key)
+
     def shutdown(self, timeout: float = 5.0) -> tuple[TaskSnapshot, ...]:
+        self.cancel_waiting()
         for snapshot in self.active_snapshots():
             self.cancel(snapshot.task_id)
         deadline = time.monotonic() + timeout

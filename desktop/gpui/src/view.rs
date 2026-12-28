@@ -1,5 +1,4 @@
-//! Core shell view synced 1:1 with macOS `gpui-pilot/src/view.rs`,
-//! adapted with Windows frameless fused titlebar controls and font stack.
+//! Windows application shell and tool routing.
 use super::*;
 use crate::theme::{
     button, column, control, icon, line, overlay, quiet, shift_date, shortcut, Palette,
@@ -8,10 +7,15 @@ use crate::theme::{
 use gpui_kit::component::input::Input;
 use std::path::Path;
 
+mod workspace;
+pub(crate) use workspace::{activity_message, section};
+
+const SIDEBAR_WIDTH: f32 = 232.;
+
 impl Pilot {
     pub fn open_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.notes = false;
-        self.status = false;
+        self.close_panel(window, cx);
         self.date_picker = None;
         self.commands = true;
         self.search
@@ -49,7 +53,11 @@ impl Pilot {
                     .justify_center()
                     .cursor_pointer()
                     .role(Role::Button)
-                    .aria_label(if maximized { "还原窗口" } else { "最大化" })
+                    .aria_label(if maximized {
+                        "还原窗口"
+                    } else {
+                        "最大化"
+                    })
                     .text_color(rgb(p.secondary))
                     .hover(|s| s.bg(rgb(p.hover)))
                     .child(icon(
@@ -78,7 +86,12 @@ impl Pilot {
             )
     }
 
-    fn sidebar(&self, narrow: bool, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, height: Pixels, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let compact = height < px(800.);
+        // Leave space for search, the three group headings and both footer rows.
+        let item_height = ((f32::from(height) - 216.) / TOOL_IDS.len() as f32)
+            .floor()
+            .clamp(24., 34.);
         let mut navigation = column()
             .id("tool-modules")
             .overflow_y_scroll()
@@ -98,24 +111,30 @@ impl Pilot {
                         .px_2()
                         .pt(px(if last_category.is_empty() { 2. } else { 12. }))
                         .pb_1()
+                        .when(compact, |label| {
+                            label
+                                .pt(px(if last_category.is_empty() { 2. } else { 6. }))
+                                .pb_0()
+                        })
                         .line_height(px(16.))
                         .child(category.to_owned()),
                 );
                 last_category = category;
             }
             let id = text(&tool["id"]).to_owned();
-            let selected = self.current == id;
+            let selected = self.current == id && !self.in_center();
             navigation = navigation.child(
                 line()
                     .id(SharedString::from(id.clone()))
                     .aria_label(text(&tool["name"]).to_owned())
-                    .h(px(28.))
+                    .h(px(item_height))
                     .flex_shrink_0()
-                    .my(px(0.5))
+                    .my(px(if compact { 0. } else { 0.5 }))
                     .px_2()
+                    .gap_2()
                     .rounded(px(6.))
                     .relative()
-                    .text_size(px(12.5))
+                    .text_size(px(13.))
                     .line_height(px(16.))
                     .text_color(rgb(if selected { p.accent } else { p.secondary }))
                     .when(selected, |item| {
@@ -132,21 +151,18 @@ impl Pilot {
                                     .bg(rgb(p.accent)),
                             )
                     })
+                    .child(icon(
+                        workspace::nav_icon(&id),
+                        if selected { p.accent } else { p.secondary },
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .truncate()
                             .child(text(&tool["name"]).to_owned()),
                     )
-                    .when_some(self.task_for(&id), |item, task| {
-                        item.child(div().size(px(6.5)).rounded_full().bg(rgb(
-                            match text(&task["state"]) {
-                                "failed" => p.danger,
-                                "succeeded" => 0x22c55e,
-                                _ if active(task) => p.accent,
-                                _ => p.muted,
-                            },
-                        )))
+                    .when(self.task_for(&id).is_some_and(active), |item| {
+                        item.child(div().size(px(6.5)).rounded_full().bg(rgb(p.accent)))
                     })
                     .cursor_pointer()
                     .role(Role::Button)
@@ -154,7 +170,7 @@ impl Pilot {
                     .tab_stop(true)
                     .hover(|item| item.bg(rgb(if selected { p.selection } else { p.hover })))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.current == id && !view.commands {
+                        if view.current == id && !view.commands && !view.in_center() {
                             return;
                         }
                         view.navigate(&id, window, cx);
@@ -162,7 +178,7 @@ impl Pilot {
             );
         }
         column()
-            .w(px(if narrow { 196. } else { 224. }))
+            .w(px(SIDEBAR_WIDTH))
             .flex_shrink_0()
             .h_full()
             .bg(rgb(p.sidebar))
@@ -170,7 +186,8 @@ impl Pilot {
             .border_color(rgb(p.border))
             .child(
                 line()
-                    .h(px(44.))
+                    .h(px(54.))
+                    .pl(px(10.))
                     .flex_shrink_0()
                     .pr(px(10.))
                     .child(
@@ -186,9 +203,11 @@ impl Pilot {
                             .child(icon("M11 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm-1 3 4 4", p.muted))
                             .child("搜索")
                             .child(shortcut("Ctrl+K", p.muted, 0x00000000))
-                            .h(px(24.))
                             .px_2()
-                            .text_size(px(11.5))
+                            .w_full()
+                            .justify_start()
+                            .h(px(32.))
+                            .text_size(px(13.))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if view.ready {
                                     view.open_commands(window, cx);
@@ -197,7 +216,8 @@ impl Pilot {
                     ),
             )
             .child(navigation)
-            .child(self.status_trigger(p, cx))
+            .child(self.workspace_shortcuts(p, cx))
+            .child(self.status_summary(p))
     }
 
     fn header(
@@ -220,19 +240,13 @@ impl Pilot {
             .child(
                 line()
                     .gap_2()
-                    .h(px(24.))
-                    .text_size(px(18.))
+                    .h(px(27.))
+                    .text_size(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(
-                        tool.map(|tool| {
-                            if self.current == "wps-writer" {
-                                "WPS 写入工具"
-                            } else {
-                                text(&tool["name"])
-                            }
-                        })
-                        .unwrap_or("正在启动电力工具箱…")
-                        .to_owned(),
+                        tool.map(|tool| text(&tool["name"]))
+                            .unwrap_or("正在启动电力工具箱…")
+                            .to_owned(),
                     )
                     .when(tool.is_some(), |header| {
                         header.child(
@@ -256,19 +270,16 @@ impl Pilot {
                             .window_control_area(WindowControlArea::Drag),
                     ),
             )
-            .when_some(
-                tool.filter(|_| self.current != "wps-writer"),
-                |header, tool| {
-                    header.child(
-                        div()
-                            .line_height(px(19.))
-                            .truncate()
-                            .text_color(rgb(p.muted))
-                            .window_control_area(WindowControlArea::Drag)
-                            .child(text(&tool["description"]).to_owned()),
-                    )
-                },
-            );
+            .when_some(tool, |header, tool| {
+                header.child(
+                    div()
+                        .line_height(px(19.))
+                        .truncate()
+                        .text_color(rgb(p.muted))
+                        .window_control_area(WindowControlArea::Drag)
+                        .child(text(&tool["description"]).to_owned()),
+                )
+            });
         line()
             .items_start()
             .border_b_1()
@@ -283,12 +294,11 @@ impl Pilot {
                 )
             })
             .when(self.current == "guangdong-price", |header| {
-                header.child(
-                    div()
-                        .pt(px(16.))
-                        .pr(px(12.))
-                        .child(self.forecast_switch(p, cx)),
-                )
+                header.child(div().pt(px(16.)).pr(px(12.)).child(self.forecast_switch(
+                    window.viewport_size().width < px(1024.),
+                    p,
+                    cx,
+                )))
             })
             .child(self.window_controls(p, window, cx))
     }
@@ -322,9 +332,10 @@ impl Pilot {
         }
     }
 
-    fn form(&self, narrow: bool, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+    fn form_fields(&self, form: Div, p: Palette, cx: &Context<Self>) -> Div {
+        // Even the minimum window fits a label and two date inputs.
+        let narrow = false;
         let disabled = self.busy() || self.backend.is_disconnected();
-        let form = column().max_w(px(720.)).gap(px(10.));
         if self.current == ONLINE {
             return form
                 .child(Self::label_row(
@@ -335,42 +346,35 @@ impl Pilot {
                 ))
                 .child(
                     div()
-                        .pl(px(if narrow { 0. } else { 94. }))
-                        .text_size(px(11.5))
-                        .text_color(rgb(p.muted))
+                        .pl(px(94.))
+                        .text_size(px(13.))
+                        .text_color(rgb(p.secondary))
                         .child("点击日期框弹出双月日历，或直接输入 YYYY-MM-DD。"),
                 );
         }
         if self.current != REPORT {
-            return form.child(self.tool_form(narrow, p, cx));
+            return self.tool_form(form, p, cx);
         }
-        let mut form = form
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(p.muted))
-                    .child("报告日期与来源"),
-            )
-            .child(Self::label_row(
-                "报告日期",
-                narrow,
-                p,
-                line()
-                    .w_full()
-                    .flex_1()
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .bg(rgb(p.subtle))
-                    .text_color(rgb(p.secondary))
-                    .child(if self.report_date.is_empty() {
-                        "选择 D 日收益表后自动识别".to_owned()
-                    } else {
-                        self.report_date.clone()
-                    }),
-            ));
+        let mut form = form.child(Self::label_row(
+            "报告日期",
+            narrow,
+            p,
+            line()
+                .w_full()
+                .flex_1()
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.subtle))
+                .text_color(rgb(p.secondary))
+                .child(if self.report_date.is_empty() {
+                    "选择 D 日收益表后自动识别".to_owned()
+                } else {
+                    self.report_date.clone()
+                }),
+        ));
         for (key, label, offset) in SOURCES {
             let path = text(&self.report[key]);
             let title = PathBuf::from(path)
@@ -439,7 +443,7 @@ impl Pilot {
                             .child(date),
                     )
                 })
-                .child(line().w(px(128.)).flex_shrink_0().justify_end().when(
+                .child(line().w(px(28.)).flex_shrink_0().justify_end().when(
                     !path.is_empty(),
                     |actions| {
                         actions.child(
@@ -471,7 +475,6 @@ impl Pilot {
         let task = self
             .recent()
             .filter(|task| !self.submitting || active(task));
-        let disabled = self.busy() || self.backend.is_disconnected();
         let mut dock = column()
             .border_t_1()
             .border_color(rgb(p.border))
@@ -479,11 +482,7 @@ impl Pilot {
         if let Some(task) = task {
             let id = text(&task["id"]).to_owned();
             let is_active = active(task);
-            let state = match text(&task["state"]) {
-                "succeeded" => "已完成",
-                "cancelled" => "已取消",
-                state => task_label(state),
-            };
+            let state = task_label(text(&task["state"]));
             let percent = task["progress"]
                 .as_f64()
                 .map(|value| (value.clamp(0., 1.) * 100.).round());
@@ -492,26 +491,26 @@ impl Pilot {
                 |value| format!("{state} · {value:.0}%"),
             );
             let output = self.logs.get(&id);
-            let tail = if active(task) {
-                output
-                    .and_then(|entries| logs::latest_friendly_preview(entries))
-                    .unwrap_or_default()
-            } else {
-                text(&task["result"]["message"]).to_owned()
-            };
-            let has_log = active(task) || output.is_some_and(|lines| !lines.is_empty());
+            let has_log = is_active || output.is_some_and(|lines| !lines.is_empty());
+            if !is_active && self.logs_open {
+                dock = dock.child(self.task_details(task, padding, p, cx));
+            }
             if self.logs_open && has_log {
                 dock = dock.child(self.log_drawer(task, output, padding, p, cx));
             }
-            let succeeded = task["state"] == "succeeded";
-            let failed = task["state"] == "failed";
-            let message = if failed {
-                text(&task["error"]).to_owned()
-            } else {
-                tail
-            };
             if is_active {
-                let preview = message.split_whitespace().collect::<Vec<_>>().join(" ");
+                let preview = if self.current != "wps-writer" {
+                    if self.logs_open {
+                        "收起日志"
+                    } else {
+                        "查看日志"
+                    }
+                    .to_owned()
+                } else {
+                    output
+                        .and_then(|entries| logs::latest_friendly_preview(entries))
+                        .unwrap_or_default()
+                };
                 let fill = percent
                     .map(|value| {
                         div()
@@ -621,188 +620,6 @@ impl Pilot {
                         ),
                 );
             }
-            let mut strip = line()
-                .px(padding)
-                .gap_2()
-                .min_h(px(40.))
-                .flex_wrap()
-                .map(|strip| {
-                    strip.bg(rgb(if failed {
-                        if p.surface == 0xffffff {
-                            0xfef3f2
-                        } else {
-                            0x3b1d20
-                        }
-                    } else if p.surface == 0xffffff {
-                        0xf7f9fb
-                    } else {
-                        0x1e2630
-                    }))
-                })
-                .border_b_1()
-                .border_color(rgb(p.border_subtle))
-                .text_size(px(11.5))
-                .when(!failed, |strip| {
-                    strip.child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if succeeded {
-                                p.success
-                            } else if failed {
-                                p.danger
-                            } else {
-                                p.text
-                            }))
-                            .child(state),
-                    )
-                })
-                .child(
-                    div()
-                        .when(failed, |label| label.min_w_0().flex_1())
-                        .when(!failed, |label| label.max_w(px(340.)))
-                        .truncate()
-                        .text_color(rgb(if failed { p.danger } else { p.muted }))
-                        .child(message),
-                );
-            if self.current == "wind-forecast" {
-                let thumbnail = task["result"]["artifacts"]["thumbnail"]
-                    .as_str()
-                    .or_else(|| {
-                        rows(&task["outputs"])
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .find(|path| {
-                                Path::new(path)
-                                    .extension()
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-                            })
-                    });
-                if let Some(path) = thumbnail {
-                    let path = PathBuf::from(path);
-                    strip = strip.child(
-                        line()
-                            .id("wind-thumbnail")
-                            .role(Role::Button)
-                            .focusable()
-                            .tab_stop(true)
-                            .aria_label("放大风力预测截图")
-                            .cursor_pointer()
-                            .child(
-                                img(path.clone())
-                                    .w(px(80.))
-                                    .h(px(40.))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.wind_preview = Some(path.clone());
-                                cx.notify();
-                            })),
-                    );
-                }
-            }
-            let mut seen = std::collections::HashSet::new();
-            for (index, output) in rows(&task["result"]["outputs"]).iter().enumerate() {
-                let path = text(output).to_owned();
-                if path.is_empty() || !seen.insert(path.clone()) {
-                    continue;
-                }
-                let name = PathBuf::from(&path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                strip = strip.child(
-                    control(("output", index), name.clone().into(), p, false, false)
-                        .gap_2()
-                        .child(icon("M4 2h5l3 3v9H4Zm5 0v4h3", p.success))
-                        .child(div().truncate().child(name))
-                        .h(px(26.))
-                        .rounded(px(6.))
-                        .text_size(px(11.5))
-                        .text_color(rgb(p.success))
-                        .bg(rgb(if p.surface == 0xffffff {
-                            0xecfdf3
-                        } else {
-                            0x153123
-                        }))
-                        .border_color(rgb(if p.surface == 0xffffff {
-                            0xbfead0
-                        } else {
-                            0x2c6344
-                        }))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.open_path(&path);
-                            cx.notify();
-                        })),
-                );
-            }
-            let missing = rows(&task["result"]["missing"]);
-            if !missing.is_empty() {
-                strip = strip.child(div().text_color(rgb(p.warning)).child(format!(
-                    "缺少场站：{}",
-                    missing.iter().map(text).collect::<Vec<_>>().join("、")
-                )));
-            }
-            let manual_login = failed
-                && task["error_detail"]["login_kind"] == "verification"
-                && rows(&self.tool()["actions"])
-                    .iter()
-                    .any(|action| action["id"] == "login");
-            dock = dock.child(
-                strip
-                    .child(div().flex_1())
-                    .when(manual_login, |bar| {
-                        bar.child(
-                            button(
-                                "manual-task-login",
-                                "打开浏览器人工登录",
-                                p,
-                                false,
-                                disabled,
-                            )
-                            .h(px(26.))
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    if !disabled {
-                                        view.start_action("login", window, cx);
-                                    }
-                                },
-                            )),
-                        )
-                    })
-                    .when(failed && has_log, |bar| {
-                        let errors = logs::extract_error_lines(output);
-                        bar.child(
-                            quiet("copy-task-error", "复制错误", p, false)
-                                .h(px(26.))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.copy_error_lines(&errors, cx)
-                                })),
-                        )
-                    })
-                    .when(has_log, |bar| {
-                        let label = if self.logs_open {
-                            "收起日志"
-                        } else if failed {
-                            "查看日志"
-                        } else {
-                            "日志"
-                        };
-                        bar.child(
-                            control("toggle-log", label.into(), p, false, false)
-                                .gap(px(5.))
-                                .aria_expanded(self.logs_open)
-                                .child(icon("m2 4 4 4-4 4m6 0h6", p.secondary))
-                                .child(label)
-                                .h(px(26.))
-                                .border_0()
-                                .bg(rgba(0x00000000))
-                                .text_size(px(11.5))
-                                .on_click(
-                                    cx.listener(|view, _, window, cx| view.toggle_log(window, cx)),
-                                ),
-                        )
-                    }),
-            );
         }
         if self.busy() {
             if task.is_none() && self.submitting {
@@ -816,12 +633,130 @@ impl Pilot {
             }
             return dock;
         }
-        let mut actions = line().min_h(px(52.)).flex_wrap().px(padding).py_2().gap_2();
-        if self.current == "wps-writer" {
-            return dock.child(actions.child(self.wps_dock(p, cx)));
+        dock.child(self.idle_actions(padding, p, cx))
+    }
+
+    fn finished_strip(&self, task: &Value, p: Palette, cx: &Context<Self>) -> Div {
+        let disabled = self.busy() || self.backend.is_disconnected();
+        let failed = task["state"] == "failed";
+        let mut strip = line().gap_2().flex_wrap().text_size(px(11.5));
+        if self.current == "wind-forecast" {
+            let thumbnail = task["result"]["artifacts"]["thumbnail"]
+                .as_str()
+                .or_else(|| {
+                    rows(&task["outputs"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .find(|path| {
+                            Path::new(path)
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                        })
+                });
+            if let Some(path) = thumbnail {
+                let path = PathBuf::from(path);
+                strip = strip.child(
+                    line()
+                        .id("wind-thumbnail")
+                        .role(Role::Button)
+                        .focusable()
+                        .tab_stop(true)
+                        .aria_label("放大风力预测截图")
+                        .cursor_pointer()
+                        .child(
+                            img(path.clone())
+                                .w(px(80.))
+                                .h(px(40.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.wind_preview = Some(path.clone());
+                            cx.notify();
+                        })),
+                );
+            }
         }
-        if let Some(capsule) = self.settings_capsule(p, cx) {
-            actions = actions.child(capsule);
+        let mut seen = std::collections::HashSet::new();
+        let mut outputs = rows(&task["result"]["outputs"]);
+        if outputs.is_empty() {
+            outputs = rows(&task["outputs"]);
+        }
+        for (index, output) in outputs.iter().enumerate() {
+            let path = text(output).to_owned();
+            if path.is_empty() || !seen.insert(path.clone()) {
+                continue;
+            }
+            let name = PathBuf::from(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            strip = strip.child(
+                control(("output", index), name.clone().into(), p, false, false)
+                    .gap_2()
+                    .child(icon("M4 2h5l3 3v9H4Zm5 0v4h3", p.success))
+                    .child(div().truncate().child(name))
+                    .h(px(26.))
+                    .rounded(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(rgb(p.success))
+                    .bg(rgb(if p.surface == 0xffffff {
+                        0xecfdf3
+                    } else {
+                        0x153123
+                    }))
+                    .border_color(rgb(if p.surface == 0xffffff {
+                        0xbfead0
+                    } else {
+                        0x2c6344
+                    }))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.open_path(&path);
+                        cx.notify();
+                    })),
+            );
+        }
+        let missing = rows(&task["result"]["missing"]);
+        if !missing.is_empty() {
+            strip = strip.child(div().text_color(rgb(p.warning)).child(format!(
+                "缺少场站：{}",
+                missing.iter().map(text).collect::<Vec<_>>().join("、")
+            )));
+        }
+        let manual_login = failed
+            && task["error_detail"]["login_kind"] == "verification"
+            && rows(&self.tool()["actions"])
+                .iter()
+                .any(|action| action["id"] == "login");
+        strip.child(div().flex_1()).when(manual_login, |bar| {
+            bar.child(
+                button(
+                    "manual-task-login",
+                    "打开浏览器人工登录",
+                    p,
+                    false,
+                    disabled,
+                )
+                .h(px(26.))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !disabled {
+                        view.start_action("login", window, cx);
+                    }
+                })),
+            )
+        })
+    }
+
+    fn idle_actions(&self, padding: Pixels, p: Palette, cx: &Context<Self>) -> Div {
+        let disabled = self.busy() || self.backend.is_disconnected();
+        let mut actions = line()
+            .min_h(px(62.))
+            .flex_wrap()
+            .px(padding)
+            .py_2()
+            .gap_2()
+            .child(self.workspace_status(p, cx));
+        if self.current == "wps-writer" {
+            return self.wps_dock(actions, workspace::button_palette(p), cx);
         }
         if self.current == REPORT {
             actions = actions.child(
@@ -836,26 +771,13 @@ impl Pilot {
                     false,
                     disabled,
                 )
+                .h(px(34.))
+                .text_size(px(14.))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !disabled {
                         view.open_editor(window, cx);
                     }
                 })),
-            );
-        }
-        if !matches!(
-            self.current.as_str(),
-            "wps-writer" | "group-upload" | "private-batch-upload"
-        ) && self.current != "market-table"
-        {
-            actions = actions.child(
-                control("open-output", self.output_label().into(), p, false, false)
-                    .border_0()
-                    .bg(rgba(0x00000000))
-                    .gap(px(5.))
-                    .child(icon("M8 3h5v5m0-5L7 9m5 1v3H3V4h3", p.secondary))
-                    .child(self.output_label())
-                    .on_click(cx.listener(|view, _, window, cx| view.output_dir(window, cx))),
             );
         }
         let primary = self.main_action();
@@ -864,7 +786,7 @@ impl Pilot {
             .filter(|action| action["id"] != primary)
         {
             let id = text(&action["id"]).to_owned();
-            if (id == "login" && self.current != "wps-writer")
+            if id == "login"
                 || id == "inspect"
                 || (id == "preview"
                     && self.current == "summary-upload"
@@ -884,6 +806,9 @@ impl Pilot {
                     false,
                     disabled,
                 )
+                .h(px(34.))
+                .text_size(px(14.))
+                .px(px(15.))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !disabled {
                         view.start_action(&id, window, cx);
@@ -896,8 +821,13 @@ impl Pilot {
             .find(|action| action["id"] == primary)
         {
             let label = self.run_label(text(&action["label"]), cx);
+            let p = workspace::button_palette(p);
             actions = actions.child(
                 control("start-task", label.clone().into(), p, true, disabled)
+                    .h(px(34.))
+                    .text_size(px(14.))
+                    .px(px(15.))
+                    .focus_visible(|style| style.border_color(rgb(p.on_accent)))
                     .gap(px(5.))
                     .child(icon(
                         "m5 3 8 5-8 5Z",
@@ -909,10 +839,14 @@ impl Pilot {
                         if disabled { p.muted } else { p.on_accent },
                         0xffffff29,
                     ))
-                    .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !disabled {
+                            view.submit(window, cx);
+                        }
+                    })),
             );
         }
-        dock.child(actions)
+        actions
     }
 
     pub(crate) fn log_drawer(
@@ -949,16 +883,6 @@ impl Pilot {
                 p,
                 cx,
             ))
-    }
-
-    fn copy_error_lines(&mut self, errors: &[String], cx: &mut Context<Self>) {
-        self.log_notice = if errors.is_empty() {
-            "未发现错误行".into()
-        } else {
-            cx.write_to_clipboard(ClipboardItem::new_string(errors.join("\n")));
-            format!("已复制 {} 行", errors.len())
-        };
-        cx.notify();
     }
 
     pub(crate) fn toggle_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1001,28 +925,34 @@ impl Pilot {
         .to_owned()
     }
 
-    fn forecast_switch(&self, p: Palette, cx: &Context<Self>) -> Div {
+    fn forecast_switch(&self, compact: bool, p: Palette, cx: &Context<Self>) -> Div {
+        let steps = if compact {
+            [(false, "补齐总表"), (true, "日前预测")]
+        } else {
+            [(false, "1. 补齐数据总表"), (true, "2. 运行日前预测")]
+        };
         line()
             .p(px(2.))
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.subtle))
-            .children([(false, "1. 补齐数据总表"), (true, "2. 运行日前预测")].map(
-                |(predict, label)| {
-                    quiet(label, label, p, self.busy())
-                        .h(px(26.))
-                        .when(self.forecast_predict == predict, |button| {
-                            button.bg(rgb(p.surface)).font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if !view.busy() {
-                                view.forecast_predict = predict;
-                                cx.notify();
-                            }
-                        }))
-                },
-            ))
+            .children(steps.map(|(predict, label)| {
+                quiet(label, label, p, self.busy())
+                    .h(px(26.))
+                    .when(self.forecast_predict == predict, |button| {
+                        button
+                            .bg(rgb(p.selection))
+                            .text_color(rgb(p.accent))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.busy() {
+                            view.forecast_predict = predict;
+                            cx.notify();
+                        }
+                    }))
+            }))
     }
 
     fn command_entries(&self, cx: &App) -> Vec<(String, String)> {
@@ -1035,13 +965,18 @@ impl Pilot {
             ),
             (
                 "tasks".to_owned(),
-                "任务与状态".to_owned(),
-                "历史 日志 账号 诊断".to_owned(),
+                "任务中心".to_owned(),
+                "任务记录 历史 日志 运行中 需关注 待核实 续传".to_owned(),
             ),
             (
                 "account".to_owned(),
-                "清能网站账号".to_owned(),
-                "登录 密码 凭据".to_owned(),
+                "设置 · 清能账号".to_owned(),
+                "登录 密码 凭据 清能网站账号".to_owned(),
+            ),
+            (
+                "diagnostics".to_owned(),
+                "设置 · 诊断".to_owned(),
+                "环境 检查文件".to_owned(),
             ),
         ];
         if !text(&self.tool()["description"]).is_empty() || !text(&self.tool()["notes"]).is_empty()
@@ -1071,17 +1006,12 @@ impl Pilot {
         self.commands = false;
         match id {
             "update" => {
-                self.open_system(window, cx);
+                self.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
                 self.check_updates(window, cx);
             }
-            "tasks" | "account" => {
-                self.system.tab = if id == "tasks" {
-                    system::SystemTab::Tasks
-                } else {
-                    system::SystemTab::Account
-                };
-                self.open_system(window, cx);
-            }
+            "tasks" => self.open_panel(Panel::History, window, cx),
+            "account" => self.open_panel(Panel::Settings(SettingsTab::Account), window, cx),
+            "diagnostics" => self.open_panel(Panel::Settings(SettingsTab::Diagnostics), window, cx),
             "notes" => self.notes = true,
             tool => self.navigate(tool, window, cx),
         }
@@ -1202,8 +1132,15 @@ pub(crate) fn task_label(state: &str) -> &'static str {
 
 impl Render for Pilot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::new(window);
+        let mut p = Palette::new(window);
+        if p.surface == 0xffffff {
+            p.sidebar = 0xf3f6fa;
+            p.subtle = 0xf5f8fb;
+            p.selection = 0xe4f1fc;
+            p.text = 0x243447;
+        }
         let narrow = window.viewport_size().width <= px(960.);
+        let short = window.viewport_size().height < px(800.);
         let padding = px(if narrow { 16. } else { 28. });
         line()
             .relative()
@@ -1214,52 +1151,97 @@ impl Render for Pilot {
             .font_family(UI_FONT_FAMILY)
             .text_size(px(13.))
             .line_height(px(18.))
-            .child(self.sidebar(narrow, p, cx))
-            .child(
-                column()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(self.header(padding, p, window, cx))
-                    .when(!self.error.is_empty(), |page| {
-                        page.child(
-                            div()
-                                .mx(padding)
-                                .my_2()
-                                .p_2()
-                                .rounded(px(6.))
-                                .text_color(rgb(p.danger))
-                                .bg(rgb(p.subtle))
-                                .child(self.error.clone()),
+            .child(self.sidebar(window.viewport_size().height, p, cx))
+            .when(self.in_center(), |root| {
+                root.child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(
+                            line()
+                                .justify_between()
+                                .items_start()
+                                .border_b_1()
+                                .border_color(rgb(p.border_subtle))
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .px(padding)
+                                        .py_4()
+                                        .gap_1()
+                                        .window_control_area(WindowControlArea::Drag)
+                                        .child(
+                                            div()
+                                                .text_size(px(20.))
+                                                .line_height(px(27.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("任务中心"),
+                                        )
+                                        .child(div().text_color(rgb(p.muted)).child(
+                                            "查看所有工具的执行情况，点击记录查看详情与日志。",
+                                        )),
+                                )
+                                .child(self.window_controls(p, window, cx)),
                         )
-                    })
-                    .when(self.ready && self.current == "wps-writer", |page| {
-                        page.child(self.render_wps(
-                            window.viewport_size().width - px(if narrow { 196. } else { 224. })
-                                < px(860.),
-                            p,
-                            cx,
-                        ))
-                    })
-                    .when(self.current != "wps-writer", |page| {
-                        page.child(
-                            column()
-                                .id(SharedString::from(format!("form-{}", self.current)))
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .px(padding)
-                                .py(px(20.))
-                                .when(self.ready, |canvas| canvas.child(self.form(narrow, p, cx))),
-                        )
-                    })
-                    .when(self.ready, |page| page.child(self.dock(padding, p, cx))),
-            )
+                        .child(self.history_panel(padding, p, cx)),
+                )
+            })
+            .when(!self.in_center(), |root| {
+                root.child(
+                    column()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(self.header(padding, p, window, cx))
+                        .when(!self.error.is_empty(), |page| {
+                            page.child(
+                                div()
+                                    .mx(padding)
+                                    .my_2()
+                                    .p_2()
+                                    .rounded(px(6.))
+                                    .text_color(rgb(p.danger))
+                                    .bg(rgb(p.subtle))
+                                    .child(self.error.clone()),
+                            )
+                        })
+                        .when(self.ready && self.current == "wps-writer", |page| {
+                            page.child(self.render_wps(
+                                window.viewport_size().width - px(SIDEBAR_WIDTH) < px(860.),
+                                p,
+                                cx,
+                            ))
+                        })
+                        .when(self.current != "wps-writer", |page| {
+                            page.child(
+                                column()
+                                    .id(SharedString::from(format!("form-{}", self.current)))
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .px(padding)
+                                    .py(px(20.))
+                                    .when(short, |canvas| canvas.py(px(10.)))
+                                    .when(self.ready, |canvas| {
+                                        canvas.child(self.workspace_form(short, p, cx))
+                                    }),
+                            )
+                        })
+                        .when(self.ready, |page| page.child(self.dock(padding, p, cx))),
+                )
+            })
             .when(self.commands || self.notes, |root| {
                 root.child(self.dialog(p, cx))
             })
-            .when(self.status, |root| root.child(self.system_panel(p, cx)))
+            .when_some(self.system.panel, |root, panel| {
+                if let Panel::Settings(tab) = panel {
+                    root.child(self.sidebar_panel(tab, p, cx))
+                } else {
+                    root
+                }
+            })
             .when(self.system.record.is_some(), |root| {
                 root.child(self.task_record(p, cx))
             })

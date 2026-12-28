@@ -341,6 +341,8 @@ fn merge(payload: &Value) -> Result<Value, String> {
 
 pub fn execute(payload: &Value) -> Result<Value, String> {
     let result = match payload["action"].as_str() {
+        Some("fields") => json!({"fields":FIELDS.iter().map(|f|
+            json!({"key":f.key,"name":f.name,"unit":f.unit})).collect::<Vec<_>>() }),
         Some("normalize") => {
             let data = normalize(
                 &payload["data"],

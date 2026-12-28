@@ -1,3 +1,8 @@
+mod editor;
+mod flow;
+mod ocr;
+mod radial;
+
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -296,30 +301,48 @@ fn dedupe(p: &Value) -> Result<Value> {
     }
     Ok(json!({"sheets":sheets,"kept":kept,"removed":removed}))
 }
-fn matched(nodes: &[Value], rows: &[Value]) -> BTreeMap<String, Value> {
+fn match_indices(nodes: &[Value], rows: &[Value]) -> BTreeMap<String, usize> {
+    let voltage = regex(r"(?i)([0-9]+)[_\s]*k\s*v");
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let raw = s(&r["raw_name"]);
+            let is_500 = voltage
+                .captures_iter(&raw)
+                .last()
+                .is_some_and(|m| m[1].trim_start_matches('0') == "500");
+            (!is_500, raw)
+        })
+        .collect();
+    let mut exact = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let best = exact.entry(s(&row["normalized_name"])).or_insert(i);
+        if keys[i] < keys[*best] {
+            *best = i;
+        }
+    }
     let mut out = BTreeMap::new();
     for n in nodes {
         let n = s(n);
-        let mut candidates: Vec<_> = rows
-            .iter()
-            .filter(|r| s(&r["normalized_name"]) == n)
-            .collect();
-        if candidates.is_empty() {
-            candidates = rows
-                .iter()
-                .filter(|r| s(&r["raw_name"]).contains(&n))
-                .collect();
-        }
-        candidates.sort_by_key(|r| {
-            let raw = s(&r["raw_name"]);
-            let lower = raw.to_lowercase();
-            (!(lower.contains("500kv") && !lower.contains("220kv")), raw)
+        let index = exact.get(&n).copied().or_else(|| {
+            keys.iter()
+                .enumerate()
+                .filter(|(_, (_, raw))| raw.contains(&n))
+                .min_by_key(|(_, key)| *key)
+                .map(|(i, _)| i)
         });
-        if let Some(r) = candidates.first() {
-            out.insert(n, (*r).clone());
+        if let Some(i) = index {
+            out.insert(n, i);
         }
     }
     out
+}
+
+fn matched<'a>(nodes: &[Value], rows: &'a [Value]) -> BTreeMap<String, &'a Value> {
+    match_indices(nodes, rows)
+        .into_iter()
+        .map(|(n, i)| (n, &rows[i]))
+        .collect()
 }
 fn windows(records: &[Value], times: &[Value]) -> String {
     let index: BTreeMap<_, _> = times.iter().enumerate().map(|(i, t)| (s(t), i)).collect();
@@ -610,6 +633,15 @@ fn classify(p: &Value) -> Result<Value> {
 }
 pub fn execute(p: &Value) -> Result<Value> {
     match p["action"].as_str().unwrap_or("") {
+        "editor_scope" => editor::scope(p),
+        "map_flows" => flow::flows(p),
+        "radial_edges" => radial::radial_edges(p),
+        "ocr_near_matches" => editor::near_matches(p),
+        "ocr_candidates" => ocr::candidates(p),
+        "ocr_neighbors" => ocr::neighbors(p),
+        "ocr_disagreements" => ocr::disagreements(p),
+        "ocr_deduplicate" => ocr::deduplicate(p),
+        "ocr_ownership" => ocr::ownership(p),
         "normalize" => {
             let names = p["names"].as_array().ok_or("missing names")?;
             Ok(
@@ -620,6 +652,10 @@ pub fn execute(p: &Value) -> Result<Value> {
         "classify" => classify(p),
         "dedupe" => dedupe(p),
         "analyze" => analyze(p),
+        "match_indices" => Ok(json!(match_indices(
+            p["nodes"].as_array().ok_or("missing nodes")?,
+            p["rows"].as_array().ok_or("missing rows")?
+        ))),
         "match" => Ok(json!(matched(
             p["nodes"].as_array().ok_or("missing nodes")?,
             p["rows"].as_array().ok_or("missing rows")?

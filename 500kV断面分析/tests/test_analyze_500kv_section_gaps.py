@@ -7,7 +7,18 @@ from openpyxl import Workbook, load_workbook
 from src.analyze_500kv_section_gaps import analyze_section_gaps, match_price_rows, _price_row_priority
 
 
+TOOLBOX_TEST_TAGS = ()
+
+
 class Analyze500kVSectionGapsTest(unittest.TestCase):
+    def test_name_only_match_preserves_first_row_and_final_voltage_priority(self):
+        rows = [
+            {"raw_name": "甲A", "normalized_name": "甲", "prices": {"00:00": 1}},
+            {"raw_name": "甲站220kV-500_K V", "normalized_name": "甲", "prices": {"00:00": 2}},
+            {"raw_name": "甲站220kV-500_K V", "normalized_name": "甲", "prices": {"00:00": 3}},
+        ]
+        self.assertIs(match_price_rows(["甲"], rows)["甲"], rows[1])
+
     def test_direct_matching_never_falls_back_to_220kv(self):
         from src.analyze_500kv_section_gaps import normalize_price_node_name
         names = ["其他东莞变220_KV#1", "其他500kV东莞变220kV#2", "其他东莞变500kV#1M"]

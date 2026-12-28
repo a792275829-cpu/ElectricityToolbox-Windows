@@ -9,6 +9,8 @@ date is no longer read from a fixed row.
 from __future__ import annotations
 
 import sys
+import os
+from unittest.mock import patch
 import tempfile
 import unittest
 from datetime import date, datetime, time
@@ -25,6 +27,7 @@ import openpyxl  # noqa: E402
 from gd_power_report import realtime_unit_xlsx as MODULE  # noqa: E402
 
 TARGET = date(2026, 11, 8)
+TOOLBOX_TEST_TAGS = ()
 
 
 def unit_block(sheet, base_row: int, unit: str) -> None:
@@ -73,6 +76,83 @@ class RealtimeDateTests(unittest.TestCase):
         sheet["A74"].number_format = '"分公司实时出清复盘（"yyyy/m/d")"'
         with self.assertRaisesRegex(ValueError, "应为2026-11-08"):
             MODULE._realtime_date(sheet.parent, TARGET)
+
+
+@unittest.skipUnless(MODULE.native.native_binary(), "build native/price-xlsx first")
+class NativeBatchTests(unittest.TestCase):
+    def test_auto_reuses_styled_cells_without_transport(self):
+        from gd_power_report import workbook_reader
+
+        @MODULE.reuse_workbook_inputs
+        def parse(path):
+            workbook_reader.load_workbook(path, data_only=True, read_only=False)
+            with patch.object(MODULE.native, "call", side_effect=AssertionError("unexpected transport")), \
+                    patch.object(workbook_reader, "_load_value_workbook", side_effect=AssertionError("duplicate read")):
+                return MODULE.parse_realtime_unit_workbook(path, TARGET)
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "机组.xlsx"
+            unit_workbook().save(path)
+            with patch.dict(os.environ, TOOLBOX_XLSX_BACKEND="python"):
+                expected = MODULE.parse_realtime_unit_workbook(path, TARGET)
+            with patch.dict(os.environ, TOOLBOX_XLSX_BACKEND="auto"):
+                self.assertEqual(parse(path), expected)
+
+    def check(self, book, failure=None):
+        from gd_power_report import workbook_reader
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "机组.xlsx"
+            book.save(path)
+            original = path.read_bytes()
+
+            def read():
+                try:
+                    return MODULE.parse_realtime_unit_workbook(path, TARGET)
+                except ValueError as exc:
+                    return str(exc)
+
+            @MODULE.reuse_workbook_inputs
+            def cached():
+                workbook_reader.load_workbook(path, data_only=True, read_only=False)
+                with patch.object(MODULE, "load_workbook", side_effect=AssertionError("duplicate read")):
+                    return read()
+
+            with patch.dict(os.environ, TOOLBOX_XLSX_BACKEND="python"):
+                expected = read()
+            if failure:
+                self.assertIn(failure, expected)
+            else:
+                self.assertIsInstance(expected, dict)
+            with patch.dict(os.environ, TOOLBOX_XLSX_BACKEND="rust"):
+                self.assertEqual(read(), expected)
+                self.assertEqual(cached(), expected)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_styled_title_and_optional_units_and_reordered_metrics(self):
+        book = unit_workbook(extra_haimen_units=("5号机", "6号机"))
+        recap = book.create_sheet("新")
+        recap["A68"] = date(2026, 11, 6)
+        recap["A74"] = TARGET
+        recap["A74"].number_format = '"分公司实时出清复盘（"yyyy/m/d")"'
+        recap["Q10000"] = "无关数据"
+        sheet = book["汕头"]
+        sheet["B2"], sheet["D2"] = "实际上网 电量", "日前 出清"
+        sheet["B4"], sheet["C4"], sheet["D4"] = "#N/A", " 123.5 ", False
+        sheet["A5"] = "01:00"
+        self.check(book)
+        recap["A74"] = date(2026, 11, 7)
+        self.check(book, "检测到实时复盘日期")
+
+    def test_hours_and_blocks_validation_parity(self):
+        for coordinate, value, message in (
+            ("A5", "0:00", "重复小时"), ("A6", None, "缺少小时"),
+            ("A28", "24:00", "额外小时"), ("A1", "9号机", "缺少机组块"),
+            ("A31", "1号机", "重复机组块"), ("A1", None, "缺少机组名称"),
+        ):
+            with self.subTest(coordinate=coordinate, value=value):
+                book = unit_workbook()
+                book["汕头"][coordinate] = value
+                self.check(book, message)
 
 
 class OptionalUnitBlockTests(unittest.TestCase):

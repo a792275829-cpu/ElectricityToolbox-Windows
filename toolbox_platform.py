@@ -269,6 +269,162 @@ def open_path(path: Path):
     os.startfile(str(path.resolve()))
 
 
+def build_app_window_command(browser: Path, url: str, profile_dir: Path) -> list[str]:
+    """Build Chromium/Edge --app flags with isolated profile and first-run maximize."""
+    first_run = not (Path(profile_dir) / "Default" / "Preferences").is_file()
+    command = [
+        str(browser),
+        f"--app={url}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+    ]
+    if first_run:
+        command.append("--start-maximized")
+    return command
+
+
+def _find_windows_for_pid(pid: int) -> list[int]:
+    if os.name != "nt" or pid <= 0:
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gw_owner = 4
+    handles: list[int] = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def enum_proc(hwnd, _lparam):
+        proc_id = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+        if proc_id.value == pid and user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, gw_owner):
+            handles.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(callback_type(enum_proc), 0)
+    return handles
+
+
+def focus_windows_for_pid(pid: int) -> bool:
+    """Restore and bring the main visible window of a tracked browser PID to front."""
+    handles = _find_windows_for_pid(pid)
+    if not handles:
+        return False
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    sw_show = 5
+    sw_restore = 9
+    hwnd = handles[0]
+    user32.ShowWindow(hwnd, sw_restore if user32.IsIconic(hwnd) else sw_show)
+    user32.BringWindowToTop(hwnd)
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
+def close_windows_for_pid(pid: int) -> int:
+    """Request graceful close (WM_CLOSE) for visible top-level windows of a PID."""
+    handles = _find_windows_for_pid(pid)
+    if not handles:
+        return 0
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    wm_close = 0x0010
+    for hwnd in handles:
+        user32.PostMessageW(hwnd, wm_close, 0, 0)
+    return len(handles)
+
+
+class BrowserAppWindow:
+    """Manage a single Chromium/Edge --app window with fallback to default browser."""
+
+    def __init__(
+        self,
+        profile_dir: Path,
+        *,
+        browser_finder=None,
+        popen_factory=None,
+        focus_fn=None,
+        close_windows_fn=None,
+        terminate_fn=None,
+        fallback_open=None,
+        is_windows: bool | None = None,
+    ):
+        self.profile_dir = Path(profile_dir)
+        self._browser_finder = browser_finder or find_windows_browser
+        self._popen_factory = popen_factory or subprocess.Popen
+        self._focus_fn = focus_fn or focus_windows_for_pid
+        self._close_windows_fn = close_windows_fn or close_windows_for_pid
+        self._terminate_fn = terminate_fn or terminate_windows_process
+        self._fallback_open = fallback_open
+        self._is_windows = (os.name == "nt") if is_windows is None else bool(is_windows)
+        self.process = None
+        self.browser_path: Path | None = None
+
+    def is_running(self) -> bool:
+        return self.process is not None and self.process.poll() is None
+
+    def _open_fallback(self, url: str) -> str:
+        opener = self._fallback_open
+        if opener is None:
+            import webbrowser
+            opener = webbrowser.open_new_tab
+        if not opener(url):
+            raise ValueError("无法打开默认浏览器，请检查系统默认浏览器设置。")
+        return "browser"
+
+    def open_or_focus(self, url: str) -> str:
+        running = self.is_running()
+        if running and self._focus_fn(self.process.pid):
+            return "focused"
+
+        if self._is_windows:
+            browser = self._browser_finder()
+            if browser is not None:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                command = build_app_window_command(Path(browser), url, self.profile_dir)
+                try:
+                    proc = self._popen_factory(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    return self._open_fallback(url)
+                if not running:
+                    self.process = proc
+                self.browser_path = Path(browser)
+                return "app"
+
+        return self._open_fallback(url)
+
+    def close(self, *, timeout: float = 1.5) -> None:
+        proc = self.process
+        self.process = None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            self._close_windows_fn(proc.pid)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=timeout)
+            return
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            self._terminate_fn(proc.pid, force=True, timeout=3)
+        except Exception:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
 @contextmanager
 def directory_lock(directory: Path):
     """Nonblocking interprocess lock; kernel releases ownership on process exit."""

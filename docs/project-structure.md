@@ -8,9 +8,18 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 
 ```text
 用户双击  →  desktop/gpui（Rust/GPUI 宿主与界面，toolbox-gpui.exe）
-              ├─ 启动 Rust 任务服务  native/price-xlsx → 电力工具箱/bin/toolbox-service.exe
-              └─ 调用 Python 服务层  desktop/python/service_bridge.py → 电力工具箱/toolbox/service.py + desktop_ui.py
-                                       └─ 各工具调用对应业务目录脚本
+              └─ 默认启动 Rust 任务服务  native/price-xlsx → 电力工具箱/bin/toolbox-service.exe
+                   ├─ service_history.rs → 用户数据目录 .toolbox/task_history.sqlite3
+                   ├─ service_queue.rs → 排队、并发名额与资源互斥（Python 兼容服务对应 toolbox/tasks/scheduler.py）
+                   ├─ service_catalog.rs、service_config.rs → 桌面初始化、偏好和日志导出
+                   ├─ service_wps.rs、service_wps/legacy.rs → WPS 配置、旧映射转换与模板导入导出
+                   ├─ service_files.rs、service_validation.rs → 工作表识别、文件匹配和任务预检
+                   ├─ service_books.rs → 收益表日期、表名和只读查询缓存
+                   ├─ service_diagnostics.rs、service_diagnostics/runtime.rs → 文件权限和 Windows 运行环境诊断
+                   ├─ market.rs → 与 Excel 后端共享市场补录字段与预览计算
+                   ├─ update_client.rs、update_client/ → 版本检查、增量路线、文件下载与缓存
+                   ├─ service_adapter.rs → desktop/python/service_compat.py → toolbox/service.py + desktop_ui.py
+                   └─ desktop/python/task_worker.py → 各工具业务脚本
 ```
 
 ## 顶层目录
@@ -18,7 +27,7 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 | 目录 | 作用 | 变动约束 |
 | --- | --- | --- |
 | `desktop/` | GPUI 桌面应用（`gpui/`）、服务桥接与更新器（`python/`）、桌面测试（`tests/`） | 调整须同步打包路径、CI 与更新器 |
-| `native/price-xlsx/` | Rust Excel 后端，编译为 `toolbox-price-xlsx.exe` 与 `toolbox-service.exe` | 调整须同步消费者与打包规则 |
+| `native/price-xlsx/` | Rust Excel 和业务后端、常驻任务服务、工作区初始化和更新助手。两个程序共享 `src/http_client.rs`，分别编译为 `toolbox-price-xlsx.exe` 与 `toolbox-service.exe` | 调整须同步消费者与打包规则 |
 | `电力工具箱/` | 后端服务、目录元数据、工作流与任务引擎（`toolbox/`）及业务回归（`tests/`） | 调整须同步 `service_catalog.py` 与 `desktop_ui.py` |
 | `packaging/` | `windows/` 打包与依赖锁；`tauri/` 版本号与通用构建脚本 | 调整须同步构建与验收脚本 |
 | `tools/` | 统一测试入口（`run_tests.py`）、文档链接校验（`check_doc_links.py`）与发布辅助脚本 | CI 与日常验证直接调用 |
@@ -39,7 +48,9 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 
 ## 工具页 ↔ 业务目录
 
-服务和 GPUI 界面共用 `电力工具箱/toolbox/tool_metadata.py` 的工具清单（按 `tool_id`）及 `service_catalog.py` 的表单定义，`commands.py` / `workflows.py` 调度业务脚本：
+服务和 GPUI 界面共用 `电力工具箱/toolbox/tool_metadata.py` 的工具清单（按 `tool_id`）及 `service_catalog.py` 的表单定义，`commands.py` / `workflows.py` 调度业务脚本。
+
+修改表单或工具元数据后，运行 `.venv\Scripts\python.exe native/price-xlsx/generate_catalog.py`，更新 `native/price-xlsx/src/service_catalog.json` 并重新构建 Rust 服务。该文件只包含静态定义和占位符，Rust 在每次请求时解析实际默认值。`test_desktop` 检查目录同步，`test_rust_service` 对照两种后端的表单、匹配和任务准入结果。
 
 | 页面 `tool_id` | 业务目录 | 入口脚本 |
 | --- | --- | --- |
@@ -53,14 +64,14 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 | `trade-analysis` | `电力工具脚本/电力交易分析工具/` | `generate_electricity_report.py` |
 | `section-analysis` | `500kV断面分析/` | 分析入口 + 浏览器拓扑编辑 |
 | `daily-pdf-parser` | `广东运行日报PDF解析/` | `run_daily_pdf_parser.py` |
-| `market-report` | `南方分公司电力市场日报/` | 日报生成 |
+| `market-report` | `南方分公司电力市场日报/` | 日报生成，机组明细由 `native/price-xlsx/src/realtime_units.rs` 处理，全天量价、曲线和跨日核对分别见 `market_payload/full_day.rs`、`timeline.rs`、`reconcile.rs` |
 | `report` | `每日生产经营情况汇报自动生成工具/` | `scripts/` |
 | `summary-upload` | `广东运行日报PDF解析/` + `电力工具脚本/电量汇总工具/` | 汇总表上传 |
 | `group-upload` | `集团每日上传/` | `upload_daily_report.py` |
-| `private-batch-upload` | `电力工具脚本/private-data-uploader-tool/` | `scripts/upload-private-data.mjs`（Node） |
+| `private-batch-upload` | `电力工具脚本/private-data-uploader-tool/` | `scripts/upload-private-data.mjs`（Node），`scripts/batch-recovery.mjs` 负责断点与回读 |
 | `wps-writer` | `wps自动/` | `wps_operations.py` |
 
-全部 16 个工具页面均由 `desktop/gpui/src/`（`view.rs`、`forms.rs`、`market.rs`、`wps.rs`、`system.rs`）原生渲染，并通过 JSON-lines RPC 调用 `toolbox/service.py` 与 `toolbox/desktop_ui.py`。
+全部 16 个工具页面均由 `desktop/gpui/src/`（`view.rs`、`forms.rs`、`market.rs`、`wps.rs`、`system.rs`）原生渲染。独立任务中心位于 `desktop/gpui/src/system/center.rs`，共用工具目录，通过 JSON-lines RPC 调用默认 Rust 服务或可选 Python 服务。
 
 > `500kV断面分析/500kV节点拓扑.md` 属于 `prepare_payload.py` 的 `REQUIRED_RUNTIME_ASSETS` 运行时强依赖数据文件，不可移动或改写格式。
 
@@ -73,6 +84,8 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 | WPS 写入 | [操作和覆盖行为](windows-user-guide.md#11-wps-写入工具)、[defaults.json](../wps自动/wps_excel_to_kdocs_config.defaults.json) | [test_wps_api_recovery.py](../电力工具箱/tests/test_wps_api_recovery.py)、[test_wps_batch_reads.py](../电力工具箱/tests/test_wps_batch_reads.py) |
 
 ## 本地运行目录与清理禁忌
+
+安装版由 `desktop/gpui/src/paths.rs` 调用 Rust 服务的 `src/workspace.rs` 和 `src/workspace/layout.rs`。更新交接位于 `src/update_client/install.rs`，补丁还原位于 `src/windows_delta/stage.rs`，安装和回滚位于 `src/windows_update.rs`。这些服务模块均在 `native/price-xlsx/` 下。打包端仍由 `desktop/python/windows_delta.py` 生成补丁。
 
 安装版用户目录 v2 详见 [docs/architecture.md](architecture.md#2-用户运行目录-v2-与兼容迁移)。源码开发期**切勿误删**以下未入库目录：
 

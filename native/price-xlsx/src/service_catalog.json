@@ -1,0 +1,934 @@
+[
+  {
+    "id": "online-energy",
+    "name": "导出上网电量",
+    "category": "数据采集",
+    "description": "抓取并汇总上网电量",
+    "fields": [
+      {
+        "key": "start_date",
+        "label": "开始日期",
+        "kind": "date",
+        "default": "@yesterday"
+      },
+      {
+        "key": "end_date",
+        "label": "结束日期",
+        "kind": "date",
+        "default": "@yesterday"
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始导出"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "wind-forecast",
+    "name": "风力预测截图",
+    "category": "数据采集",
+    "description": "抓取连续7个预测日期并生成网站表格样式截图",
+    "fields": [
+      {
+        "key": "run_date",
+        "label": "运行日期",
+        "kind": "date",
+        "default": "@tomorrow"
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "生成截图"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "market-table",
+    "name": "市场表更新",
+    "category": "数据采集",
+    "description": "读取市场数据并更新年度表",
+    "fields": [
+      {
+        "key": "start_date",
+        "label": "基准开始日期",
+        "kind": "date",
+        "default": "@today"
+      },
+      {
+        "key": "end_date",
+        "label": "基准结束日期",
+        "kind": "date",
+        "default": "@today"
+      },
+      {
+        "key": "workbook",
+        "label": "市场 Excel",
+        "kind": "file",
+        "default": "@annual:market_workbook",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "overwrite",
+        "label": "覆盖非空单元格",
+        "kind": "boolean",
+        "default": true
+      },
+      {
+        "key": "create_backup",
+        "label": "写入前生成时间戳备份",
+        "kind": "boolean",
+        "default": true
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始更新"
+      },
+      {
+        "id": "preview",
+        "label": "预览（不写入）"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "spot-price",
+    "name": "现货价格分析表更新",
+    "category": "数据采集",
+    "description": "可选更新归湖、鮀莲、海风日前及实时24点价格",
+    "fields": [
+      {
+        "key": "start_date",
+        "label": "开始日期",
+        "kind": "date",
+        "default": "@yesterday"
+      },
+      {
+        "key": "end_date",
+        "label": "结束日期",
+        "kind": "date",
+        "default": "@today"
+      },
+      {
+        "key": "guihu_workbook",
+        "label": "归湖工作簿",
+        "kind": "file",
+        "default": "@annual:spot_price_guihu",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "guihu_selected",
+        "label": "更新归湖",
+        "kind": "boolean",
+        "default": false
+      },
+      {
+        "key": "tuolian_workbook",
+        "label": "鮀莲工作簿",
+        "kind": "file",
+        "default": "@annual:spot_price_tuolian",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "tuolian_selected",
+        "label": "更新鮀莲",
+        "kind": "boolean",
+        "default": false
+      },
+      {
+        "key": "haifeng_workbook",
+        "label": "海风工作簿",
+        "kind": "file",
+        "default": "@annual:spot_price_haifeng",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "haifeng_selected",
+        "label": "更新海风",
+        "kind": "boolean",
+        "default": false
+      },
+      {
+        "key": "overwrite",
+        "label": "覆盖非空单元格",
+        "kind": "boolean",
+        "default": true
+      },
+      {
+        "key": "create_backup",
+        "label": "写入前生成时间戳备份",
+        "kind": "boolean",
+        "default": false
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始更新"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "transaction-info",
+    "name": "交易系统信息更新",
+    "category": "数据采集",
+    "description": "按日前 D、实际 D-3 接续更新市场负荷信息",
+    "fields": [
+      {
+        "key": "workbook",
+        "label": "目标工作簿",
+        "kind": "file",
+        "default": "@annual:transaction_info_workbook",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "start_date",
+        "label": "日前开始日期（留空补缺并接续）",
+        "kind": "date",
+        "default": ""
+      },
+      {
+        "key": "end_date",
+        "label": "日前结束日期",
+        "kind": "date",
+        "default": "@today"
+      },
+      {
+        "key": "overwrite",
+        "label": "覆盖非空单元格",
+        "kind": "boolean",
+        "default": true
+      },
+      {
+        "key": "create_backup",
+        "label": "写入前生成时间戳备份",
+        "kind": "boolean",
+        "default": false
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始更新"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": "来源口径：日前 D、实际 D-3；目标 Sheet1。优先补已有日期组空值，保留非空值与公式，再从表尾接续。"
+  },
+  {
+    "id": "power-benefit",
+    "name": "功率调整收益统计表更新",
+    "category": "数据采集",
+    "description": "归湖、鮀莲补齐六列；海风按日期覆盖五列24点数据",
+    "fields": [
+      {
+        "key": "guihu_workbook",
+        "label": "归湖工作簿",
+        "kind": "file",
+        "default": "@home/Desktop/日常工作/功率预测调整收益统计-归湖.xlsx",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "guihu_selected",
+        "label": "更新归湖",
+        "kind": "boolean",
+        "default": false
+      },
+      {
+        "key": "tuolian_workbook",
+        "label": "鮀莲工作簿",
+        "kind": "file",
+        "default": "@home/Desktop/日常工作/功率预测调整收益统计-鮀莲(2)(2).xlsx",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "tuolian_selected",
+        "label": "更新鮀莲",
+        "kind": "boolean",
+        "default": false
+      },
+      {
+        "key": "haifeng_workbook",
+        "label": "海风工作簿",
+        "kind": "file",
+        "default": "@home/Desktop/日常工作/海风博弈收益统计-新.xlsx",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "haifeng_selected",
+        "label": "更新海风（覆盖五列）",
+        "kind": "boolean",
+        "default": false
+      },
+      {
+        "key": "start_date",
+        "label": "开始日期（海风覆盖必填）",
+        "kind": "date",
+        "default": ""
+      },
+      {
+        "key": "end_date",
+        "label": "截止日期 D",
+        "kind": "date",
+        "default": "@today"
+      },
+      {
+        "key": "overwrite",
+        "label": "覆盖非空单元格",
+        "kind": "boolean",
+        "default": true
+      },
+      {
+        "key": "create_backup",
+        "label": "写入前生成时间戳备份",
+        "kind": "boolean",
+        "default": false
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "抓取并更新"
+      },
+      {
+        "id": "preview",
+        "label": "预览（不写入）"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": "归湖、鮀莲按 0–23 点更新 C 原始功率、J 申报功率、K 日前电量、L 日前电价、M 上网电量和 N 实时电价。默认覆盖已有数值并保留公式，取消覆盖后只补空白。海风在所选日期范围内覆盖 C 原始功率、R 申报功率、N 上网电量、M 日前电价和 O 实时电价中已完整发布的值及公式，开始日期必填。"
+  },
+  {
+    "id": "guangdong-price",
+    "name": "广东电价预测",
+    "category": "数据采集",
+    "description": "抓取广东现货数据并运行日前电价预测（D+1 至 D+15）",
+    "fields": [
+      {
+        "key": "run_date",
+        "label": "基准日期 D",
+        "kind": "date",
+        "default": "@today"
+      },
+      {
+        "key": "master_workbook",
+        "label": "数据总表（留空使用现有配置）",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "prediction_output_dir",
+        "label": "预测输出目录（留空使用现有配置）",
+        "kind": "directory",
+        "default": ""
+      },
+      {
+        "key": "training_months",
+        "label": "滚动训练月数（0 自动，或至少 1）",
+        "kind": "number",
+        "default": 0
+      },
+      {
+        "key": "forecast_days",
+        "label": "预测天数（1 为 D+1，最多 15 到 D+15）",
+        "kind": "number",
+        "default": 1
+      },
+      {
+        "key": "historical_only",
+        "label": "仅用历史供需",
+        "kind": "boolean",
+        "default": false
+      }
+    ],
+    "actions": [
+      {
+        "id": "update",
+        "label": "补齐数据总表"
+      },
+      {
+        "id": "predict",
+        "label": "运行日前预测"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "summary-upload",
+    "name": "出清结果汇总上传",
+    "category": "数据采集",
+    "description": "共用复盘目录，汇总电量或上传出清结果",
+    "fields": [
+      {
+        "key": "mode",
+        "label": "执行功能",
+        "kind": "select",
+        "default": "both",
+        "choices": [
+          [
+            "summary",
+            "仅汇总"
+          ],
+          [
+            "upload",
+            "仅上传"
+          ],
+          [
+            "both",
+            "汇总并上传"
+          ]
+        ]
+      },
+      {
+        "key": "input_dir",
+        "label": "复盘文件夹",
+        "kind": "directory",
+        "default": "@review"
+      }
+    ],
+    "actions": [
+      {
+        "id": "preview",
+        "label": "预览上传文件"
+      },
+      {
+        "id": "run",
+        "label": "开始执行"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "daily-pdf-parser",
+    "name": "广东运行日报解析上传",
+    "category": "数据采集",
+    "description": "解析运行日报并上传 PDF 与报价容量 Excel",
+    "fields": [
+      {
+        "key": "pdf_path",
+        "label": "运行日报 PDF",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "pdf"
+        ]
+      },
+      {
+        "key": "output_path",
+        "label": "输出 Excel（留空按源文件命名）",
+        "kind": "save",
+        "default": "",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "mode",
+        "label": "执行功能",
+        "kind": "select",
+        "default": "both",
+        "choices": [
+          [
+            "both",
+            "解析并上传"
+          ],
+          [
+            "parse",
+            "仅解析"
+          ],
+          [
+            "upload",
+            "仅上传"
+          ]
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始执行"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "trade-analysis",
+    "name": "出力受限分析",
+    "category": "分析与报告",
+    "description": "批量生成出力受限分析报告",
+    "fields": [
+      {
+        "key": "files",
+        "label": "出清 Excel（支持批量）",
+        "kind": "files",
+        "default": [],
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "output_dir",
+        "label": "输出目录",
+        "kind": "directory",
+        "default": "@home/Downloads"
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始分析"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "section-analysis",
+    "name": "500kV断面分析",
+    "category": "分析与报告",
+    "description": "清洗节点电价并生成拓扑断面分析网页",
+    "fields": [
+      {
+        "key": "files",
+        "label": "节点电价文件（支持批量）",
+        "kind": "files",
+        "default": [],
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "topology_path",
+        "label": "拓扑名单",
+        "kind": "file",
+        "default": "@topology",
+        "extensions": [
+          "md"
+        ]
+      },
+      {
+        "key": "output_root",
+        "label": "结果目录",
+        "kind": "directory",
+        "default": "@home/Downloads"
+      },
+      {
+        "key": "threshold",
+        "label": "价差阈值（元/MWh，严格大于）",
+        "kind": "number",
+        "default": 80
+      },
+      {
+        "key": "keep_processed",
+        "label": "同时交付清洗工作簿",
+        "kind": "boolean",
+        "default": false
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始分析"
+      }
+    ],
+    "notes": "相邻节点一涨一跌＋价差严格大于阈值＋全天累计至少4个时点；分析时自动按 Excel 标题日期拉取并叠加 500kV 线路检修信息。"
+  },
+  {
+    "id": "market-report",
+    "name": "南方分公司电力市场日报",
+    "category": "分析与报告",
+    "description": "生成手机预览版与打印版 PDF",
+    "fields": [
+      {
+        "key": "report_date",
+        "label": "报告日期",
+        "kind": "date",
+        "default": ""
+      },
+      {
+        "key": "day_report",
+        "label": "D 日收益表",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "previous_report",
+        "label": "D-1 日收益表",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "d2_report",
+        "label": "D-2 日收益表",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "manual_market",
+        "label": "市场补录（网站优先，手填补缺）",
+        "kind": "json",
+        "default": ""
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "生成日报"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "report",
+    "name": "早报生成",
+    "category": "分析与报告",
+    "description": "生成生产经营情况报告",
+    "fields": [
+      {
+        "key": "report_date",
+        "label": "报告日期",
+        "kind": "date",
+        "default": "@today"
+      },
+      {
+        "key": "day_ahead_workbook",
+        "label": "报告日（日前电量/价格）",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "online_workbook",
+        "label": "前一日（上网电量）",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "daily_workbook",
+        "label": "前两日（日清数据）",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "xlsx"
+        ]
+      },
+      {
+        "key": "template_report",
+        "label": "Word 模板（可选）",
+        "kind": "file",
+        "default": "",
+        "extensions": [
+          "docx"
+        ]
+      },
+      {
+        "key": "fetch_data",
+        "label": "抓取网站数据并汇总 Excel",
+        "kind": "boolean",
+        "default": true
+      },
+      {
+        "key": "generate_word",
+        "label": "生成 Word 报告",
+        "kind": "boolean",
+        "default": true
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始生成"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": "三个 Excel 来源日期依次为 D-1、D、D-2。"
+  },
+  {
+    "id": "private-batch-upload",
+    "name": "私有数据批量上传",
+    "category": "上传与写入",
+    "description": "按单元批量上传私有数据，直连网站批量上传接口",
+    "fields": [
+      {
+        "key": "unit",
+        "label": "上传单元",
+        "kind": "select",
+        "default": "海风",
+        "choices": [
+          [
+            "海风",
+            "海风"
+          ],
+          [
+            "鮀莲",
+            "鮀莲"
+          ],
+          [
+            "归湖",
+            "归湖"
+          ],
+          [
+            "东莞",
+            "东莞"
+          ],
+          [
+            "汕头",
+            "汕头"
+          ],
+          [
+            "海门",
+            "海门"
+          ]
+        ]
+      },
+      {
+        "key": "files",
+        "label": "上传文件（每批最多 12 个、合计 10MB）",
+        "kind": "files",
+        "default": [],
+        "extensions": [
+          "xlsx",
+          "xls",
+          "csv",
+          "pdf",
+          "zip"
+        ]
+      },
+      {
+        "key": "summary_type",
+        "label": "月度结算单类型",
+        "kind": "select",
+        "default": "none",
+        "choices": [
+          [
+            "none",
+            "非月度结算单"
+          ],
+          [
+            "formal",
+            "正式账单"
+          ],
+          [
+            "temporary",
+            "临时账单"
+          ]
+        ]
+      },
+      {
+        "key": "power_source",
+        "label": "原始功率预测数据来源",
+        "kind": "select",
+        "default": "不适用",
+        "choices": [
+          [
+            "不适用",
+            "不适用"
+          ],
+          [
+            "北京东润环能",
+            "北京东润环能"
+          ],
+          [
+            "国能日新",
+            "国能日新"
+          ],
+          [
+            "南瑞",
+            "南瑞"
+          ],
+          [
+            "北京华软恒信",
+            "北京华软恒信"
+          ],
+          [
+            "其他",
+            "其他"
+          ],
+          [
+            "电力交易平台",
+            "电力交易平台"
+          ],
+          [
+            "调度OPS平台",
+            "调度OPS平台"
+          ]
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始上传"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "group-upload",
+    "name": "上传集团每日数据",
+    "category": "上传与写入",
+    "description": "上传能销和省内日报",
+    "fields": [
+      {
+        "key": "files",
+        "label": "能销数据（省内数据由内置模板自动生成）",
+        "kind": "files",
+        "default": [],
+        "extensions": [
+          "xlsx",
+          "xls"
+        ]
+      },
+      {
+        "key": "force",
+        "label": "已上传数据也覆盖",
+        "kind": "boolean",
+        "default": false
+      }
+    ],
+    "actions": [
+      {
+        "id": "run",
+        "label": "开始上传"
+      },
+      {
+        "id": "login",
+        "label": "登录"
+      }
+    ],
+    "notes": ""
+  },
+  {
+    "id": "wps-writer",
+    "name": "WPS写入工具",
+    "category": "上传与写入",
+    "description": "将本地或在线表格数据写入金山文档",
+    "fields": [
+      {
+        "key": "config",
+        "label": "写入配置",
+        "kind": "json",
+        "default": ""
+      },
+      {
+        "key": "selected_indexes",
+        "label": "执行配置序号（从 1 开始，用逗号分隔）",
+        "kind": "text",
+        "default": "1"
+      },
+      {
+        "key": "operation",
+        "label": "在线文档读取参数",
+        "kind": "json",
+        "default": "{}"
+      }
+    ],
+    "actions": [
+      {
+        "id": "preview",
+        "label": "预览"
+      },
+      {
+        "id": "run",
+        "label": "写入并回读"
+      },
+      {
+        "id": "login",
+        "label": "登录 WPS"
+      },
+      {
+        "id": "status",
+        "label": "刷新登录状态"
+      },
+      {
+        "id": "inspect",
+        "label": "读取文档信息"
+      }
+    ],
+    "notes": ""
+  }
+]

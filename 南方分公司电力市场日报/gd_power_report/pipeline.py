@@ -26,6 +26,7 @@ from gd_power_report.realtime_unit_xlsx import parse_realtime_unit_workbook
 from gd_power_report.pdf_export import pdf_browser
 from gd_power_report.output_commit import publish_pdf_pair
 from gd_power_report.workbook_reader import reuse_workbook_inputs
+from toolbox_native_domain import backend_mode, invoke, with_native_session
 
 
 @dataclass(frozen=True)
@@ -174,6 +175,32 @@ def _apply_day_ahead_comparisons(
     return compared
 
 
+def _comparison_inputs(cards):
+    return [{key: card.get(key) for key in ("label", "value", "price_basis", "pending")}
+            for card in cards]
+
+
+def _compare_previous_day(report, previous):
+    cards = report["day_ahead"]["cards"]
+    market = report["market"]["day_ahead"]
+    previous_market = previous.get("market_cards") or []
+    dates = [report["report_date_label"], previous["report_date_label"]]
+    result = None
+    if backend_mode() != "python":
+        result = invoke("market_payload", "day_comparisons", dict(
+            cards=_comparison_inputs(cards), previous_cards=_comparison_inputs(previous["cards"]),
+            market=_comparison_inputs(market), previous_market=_comparison_inputs(previous_market),
+            dates=dates, table=report["operations"], previous_operations=previous["operations"],
+        ))
+    if result is None:
+        return (_apply_day_ahead_comparisons(cards, previous["cards"]),
+                _apply_day_ahead_comparisons(market, previous_market),
+                _compare_operation_tables(report["operations"], previous["operations"], *dates))
+    return ([{**card, **patch} for card, patch in zip(cards, result["cards"], strict=True)],
+            [{**card, **patch} for card, patch in zip(market, result["market"], strict=True)],
+            result["operations"])
+
+
 def _adopt_realtime_detail_source(
     report: dict[str, Any],
     detail_report: dict[str, Any],
@@ -249,6 +276,16 @@ def _adopt_realtime_detail_source(
 def _check_realtime_detail_totals(
     detail_report: dict[str, Any], unit_rows: list[dict[str, Any]],
 ) -> tuple[float, float]:
+    if backend_mode() != "python":
+        result = invoke("market_payload", "realtime_totals", {
+            "cards": _comparison_inputs(detail_report.get("realtime", {}).get("cards", [])),
+            "units": [row.get("realtime") for row in unit_rows],
+        })
+        if result is not None:
+            if result.get("missing"):
+                raise ValueError("D-2表格缺少分公司实时出清电量汇总。")
+            return _verified_totals(result["company"], result["units"], result["mismatch"])
+
     company_card = next(
         (
             card
@@ -265,7 +302,11 @@ def _check_realtime_detail_totals(
 
     unit_total = sum(float(row["realtime"]) for row in unit_rows)
     company_total = float(company_card["value"])
-    if abs(unit_total - company_total) > 1.0:
+    return _verified_totals(company_total, unit_total, abs(unit_total - company_total) > 1.0)
+
+
+def _verified_totals(company_total, unit_total, mismatch):
+    if mismatch:
         raise ValueError(
             "D-2表格内部实时出清电量核对不一致："
             f"分公司汇总{company_total:g}万千瓦时，"
@@ -310,6 +351,7 @@ def _compare_operation_tables(
     }
 
 
+@with_native_session
 @reuse_workbook_inputs
 def run_pipeline(
     config: AppConfig,
@@ -377,22 +419,10 @@ def run_pipeline(
                 f"D 日前对比表日期为 {detected_comparison_date.isoformat()}，"
                 f"应为 {comparison_date.isoformat()}。"
             )
-        report["day_ahead"]["cards"] = _apply_day_ahead_comparisons(
-            report["day_ahead"]["cards"],
-            comparison_report["cards"],
-        )
-        report["market"]["day_ahead"] = _apply_day_ahead_comparisons(
-            report["market"]["day_ahead"],
-            comparison_report.get("market_cards") or [],
-        )
+        (report["day_ahead"]["cards"], report["market"]["day_ahead"],
+         report["operations"]) = _compare_previous_day(report, comparison_report)
         report["day_ahead_comparison_source_path"] = comparison_report["source_path"]
         report["day_ahead_comparison_date"] = comparison_report["report_date"]
-        report["operations"] = _compare_operation_tables(
-            report["operations"],
-            comparison_report["operations"],
-            report["report_date_label"],
-            comparison_report["report_date_label"],
-        )
 
     realtime_market_date = analysis_date - timedelta(days=2)
     report["market"]["realtime_date"] = realtime_market_date.isoformat()

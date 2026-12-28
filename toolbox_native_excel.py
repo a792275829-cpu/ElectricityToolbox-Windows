@@ -23,6 +23,12 @@ _prefetched = ContextVar("native_excel_prefetched", default=None)
 _excel_session = ContextVar("native_excel_session", default=None)
 
 
+def native_session_ready():
+    """Tell pure compute dispatchers whether they can avoid startup cost."""
+    session = _excel_session.get()
+    return session is not None and session.process is not None and session.process.poll() is None
+
+
 def native_binary():
     override = os.environ.get("TOOLBOX_NATIVE_BINARY")
     if override:
