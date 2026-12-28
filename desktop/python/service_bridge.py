@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
 from toolbox.service import ToolboxService
 from toolbox.tasks import TaskEvent, TaskEventKind
+from toolbox.tasks.errors import error_detail
 from toolbox_redaction import redact
 
 READ_ONLY_IO = frozenset({
@@ -28,8 +29,8 @@ def default_updater(version):
 
 
 class DesktopService(ToolboxService):
-    def __init__(self, workspace, emit):
-        super().__init__(workspace)
+    def __init__(self, workspace, emit, *, registry=None):
+        super().__init__(workspace, registry=registry)
         self.emit = emit
         self.updater = default_updater(os.environ.get("TOOLBOX_APP_VERSION", "0.0.0"))
         self.release = None
@@ -163,7 +164,7 @@ def serve(workspace):
             result = service.call(request["method"], request.get("params", {}))
             send(dict(id=request.get("id"), result=result))
         except Exception as exc:
-            send(dict(id=request.get("id"), error=redact(str(exc))))
+            send(dict(id=request.get("id"), error=redact(str(exc)), error_detail=error_detail(exc, stage="rpc")))
 
     slots = threading.BoundedSemaphore(16)
 
@@ -181,13 +182,26 @@ def serve(workspace):
                 if not isinstance(request, dict) or not isinstance(request.get("method"), str):
                     raise ValueError("请求格式无效")
                 if request["method"] in READ_ONLY_IO:
+                    if request["method"] == "ui.local.sheets":
+                        # On Windows the first NumPy import can block in a worker
+                        # while the main thread waits on the next stdin read.
+                        # Load lazily here, keeping workbook I/O on the worker.
+                        __import__("openpyxl")
+                    elif request["method"] == "ui.daily.date" and "numpy" not in sys.modules:
+                        # The PDF parser imports NumPy too. Let it report missing
+                        # dependencies itself if the requested file needs parsing.
+                        try:
+                            __import__("numpy")
+                        except ImportError:
+                            pass
                     if not slots.acquire(blocking=False):
                         raise ValueError("正在读取多个文件，请稍后重试")
                     workers.submit(reply_in_worker, request)
                 else:
                     reply(request)
             except Exception as exc:
-                send(dict(id=request.get("id") if isinstance(request, dict) else None, error=redact(str(exc))))
+                send(dict(id=request.get("id") if isinstance(request, dict) else None,
+                          error=redact(str(exc)), error_detail=error_detail(exc, stage="rpc")))
             if service.closed.is_set():
                 break
     # Parent disconnect never causes a write to be killed halfway through.

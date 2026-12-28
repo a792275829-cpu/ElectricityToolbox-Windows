@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import tempfile
-import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -22,20 +21,6 @@ def new_run_log(directory: Path) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     current = directory / f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.log"
     current.touch(mode=0o600, exist_ok=False)
-    candidates = []
-    for path in directory.glob("*.log"):
-        if path != current and not path.is_symlink():
-            try:
-                candidates.append((path.stat().st_mtime, path))
-            except OSError:
-                continue
-    cutoff = time.time() - 30 * 24 * 60 * 60
-    for index, (modified, path) in enumerate(sorted(candidates, reverse=True)):
-        if index >= 199 or modified < cutoff:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                continue
     return current
 
 

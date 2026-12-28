@@ -47,6 +47,6 @@ PAGE_BINDINGS = MappingProxyType({
     'market-report': PageBinding('market-report', ('report_date', 'day_report', 'previous_report', 'd2_report', 'manual_market')),
     'report': PageBinding('report', ('report_date', 'online_workbook', 'day_ahead_workbook', 'daily_workbook', 'template_report', 'fetch_data', 'generate_word')),
     'group-upload': PageBinding('group-upload', ('force',)),
-    'private-batch-upload': PageBinding('private-batch-upload', ('unit', 'summary_type', 'verify', 'power_source')),
+    'private-batch-upload': PageBinding('private-batch-upload', ('unit', 'summary_type', 'power_source')),
     'summary-upload': PageBinding('summary-upload', ('input_dir', 'mode')),
 })

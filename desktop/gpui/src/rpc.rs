@@ -1,11 +1,10 @@
-//! Shared JSON-lines transport for a locally owned Python service.
+//! Shared JSON-lines transport for the locally owned task service.
 use crate::paths::ToolPaths;
 use crate::platform::hide_console;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
-    path::Path,
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -23,12 +22,40 @@ pub enum Notice {
 pub const DISCONNECTED_MESSAGE: &str =
     "业务后台已退出。请核对输出后重新启动；写入和上传不会自动重试。";
 
-pub fn python_command(python: &Path, root: &Path, entry: &Path, version: &str) -> Command {
-    let mut command = Command::new(python);
+pub fn service_command(paths: &ToolPaths) -> Result<Command, String> {
+    let root = &paths.code_root;
+    let python = &paths.python;
+    let mut command = match std::env::var("TOOLBOX_SERVICE_BACKEND").as_deref() {
+        Ok("python") => {
+            let mut command = Command::new(python);
+            command
+                .args(["-u", "-B"])
+                .arg(root.join("desktop/python/service_bridge.py"));
+            command
+        }
+        Ok("rust" | "") | Err(std::env::VarError::NotPresent) => {
+            let mut binary = root.join("电力工具箱/bin/toolbox-service.exe");
+            if paths.installed.is_none() {
+                if let Some(path) = std::env::var_os("TOOLBOX_SOURCE_SERVICE") {
+                    binary = path.into();
+                }
+            }
+            if !binary.is_absolute() || !binary.is_file() {
+                return Err("缺少 Rust 任务服务，请重新构建或修复安装。".into());
+            }
+            let mut command = Command::new(binary);
+            command
+                .arg("--notify")
+                .arg("--python")
+                .arg(python)
+                .arg("--code-root")
+                .arg(root);
+            command
+        }
+        _ => return Err("TOOLBOX_SERVICE_BACKEND 仅支持 rust / python".into()),
+    };
     hide_console(&mut command);
     command
-        .args(["-u", "-B"])
-        .arg(entry)
         .arg("--workspace")
         .arg(root)
         .current_dir(root)
@@ -38,26 +65,24 @@ pub fn python_command(python: &Path, root: &Path, entry: &Path, version: &str) -
         .env("TOOLBOX_PYTHON", python)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("TOOLBOX_CODE_ROOT", root)
-        .env("TOOLBOX_APP_VERSION", version)
+        .env("TOOLBOX_APP_VERSION", paths.app_version())
         .env_remove("PYTHONHOME")
-        .env_remove("PYTHONPATH");
-    command
-}
-
-pub fn python_service_command(paths: &ToolPaths) -> Command {
-    let entry = paths.code_root.join("desktop/python/service_bridge.py");
-    let version = paths.app_version();
-    let mut command = python_command(&paths.python, &paths.code_root, &entry, &version);
-    command
+        .env_remove("PYTHONPATH")
         .env("TOOLBOX_DATA_ROOT", &paths.data_root)
         .env("TOOLBOX_APP_HOME", &paths.app_home)
         .env_remove("TOOLBOX_GPUI_OFFLINE_FIXTURE");
     if let Some(install) = &paths.installed {
         command
             .env("TOOLBOX_PORTABLE", "1")
-            .env("TOOLBOX_INSTALLED", if install.isolated { "0" } else { "1" })
+            .env(
+                "TOOLBOX_INSTALLED",
+                if install.isolated { "0" } else { "1" },
+            )
             .env("TOOLBOX_INSTALL_ROOT", &install.root)
-            .env("PLAYWRIGHT_BROWSERS_PATH", install.runtime.join("ms-playwright"));
+            .env(
+                "PLAYWRIGHT_BROWSERS_PATH",
+                install.runtime.join("ms-playwright"),
+            );
         let node = install.runtime.join("node/node.exe");
         if node.is_file() {
             command.env("TOOLBOX_NODE", node);
@@ -70,7 +95,7 @@ pub fn python_service_command(paths: &ToolPaths) -> Command {
             .env_remove("TOOLBOX_INSTALLED")
             .env_remove("TOOLBOX_INSTALL_ROOT");
     }
-    command
+    Ok(command)
 }
 
 pub struct Backend {
@@ -92,12 +117,12 @@ impl Backend {
             .stderr(Stdio::piped());
         let mut child = command
             .spawn()
-            .map_err(|e| format!("无法启动 Python：{e}"))?;
+            .map_err(|e| format!("无法启动任务服务：{e}"))?;
         let input = Arc::new(Mutex::new(
-            child.stdin.take().ok_or("Python stdin unavailable")?,
+            child.stdin.take().ok_or("任务服务输入管道不可用")?,
         ));
-        let output = child.stdout.take().ok_or("Python stdout unavailable")?;
-        let errors = child.stderr.take().ok_or("Python stderr unavailable")?;
+        let output = child.stdout.take().ok_or("任务服务输出管道不可用")?;
+        let errors = child.stderr.take().ok_or("任务服务错误管道不可用")?;
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let responses = Arc::clone(&pending);
@@ -146,7 +171,7 @@ impl Backend {
         {
             let mut pending = self.pending.lock().unwrap();
             if self.is_disconnected() {
-                return Err("Python 任务服务已退出".into());
+                return Err("任务服务已退出".into());
             }
             pending.insert(id, tx);
         }
@@ -164,7 +189,7 @@ impl Backend {
             e.to_string()
         })?;
         if let Some(error) = response.get("error") {
-            Err(error.as_str().unwrap_or("Python 操作失败").into())
+            Err(error.as_str().unwrap_or("任务服务操作失败").into())
         } else {
             Ok(response["result"].clone())
         }

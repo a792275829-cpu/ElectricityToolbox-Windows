@@ -7,11 +7,12 @@ use crate::theme::{
 };
 use gpui_kit::component::input::Input;
 use std::path::Path;
+use crate::system::{Panel, SettingsTab};
 
 impl Pilot {
     pub fn open_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.notes = false;
-        self.status = false;
+        self.close_panel(window, cx);
         self.date_picker = None;
         self.commands = true;
         self.search
@@ -104,7 +105,7 @@ impl Pilot {
                 last_category = category;
             }
             let id = text(&tool["id"]).to_owned();
-            let selected = self.current == id;
+            let selected = !self.in_center() && self.current == id;
             navigation = navigation.child(
                 line()
                     .id(SharedString::from(id.clone()))
@@ -154,7 +155,7 @@ impl Pilot {
                     .tab_stop(true)
                     .hover(|item| item.bg(rgb(if selected { p.selection } else { p.hover })))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.current == id && !view.commands {
+                        if view.current == id && !view.commands && !view.in_center() {
                             return;
                         }
                         view.navigate(&id, window, cx);
@@ -197,7 +198,55 @@ impl Pilot {
                     ),
             )
             .child(navigation)
-            .child(self.status_trigger(p, cx))
+            .child(self.workspace_shortcuts(p, cx))
+            .child(self.status_summary(p))
+    }
+
+    fn workspace_shortcuts(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let links = [
+            (
+                "task-history",
+                "任务中心",
+                "M2 7a6 6 0 1 1 1 5M2 3v4h4M8 5v3l2 1",
+                Panel::History,
+            ),
+            (
+                "settings",
+                "设置",
+                "M2 5h3m3 0h6M2 11h6m3 0h3M5 3.5h3v3H5zM8 9.5h3v3H8z",
+                Panel::Settings(SettingsTab::Account),
+            ),
+        ];
+        line()
+            .flex_shrink_0()
+            .p_2()
+            .gap_1()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .children(links.into_iter().map(|(id, title, path, panel)| {
+                let selected = self
+                    .system
+                    .panel
+                    .is_some_and(|open| panel.same_section(open));
+                let color = if selected { p.accent } else { p.secondary };
+                control(id, title.into(), p, false, false)
+                    .aria_expanded(selected)
+                    .flex_1()
+                    .gap_1()
+                    .px_1()
+                    .border_0()
+                    .bg(rgb(if selected { p.selection } else { p.sidebar }))
+                    .text_color(rgb(color))
+                    .child(icon(path, color))
+                    .child(title)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if selected {
+                            view.close_panel(window, cx);
+                        } else {
+                            view.open_panel(panel, window, cx);
+                        }
+                    }))
+            }))
     }
 
     fn header(
@@ -1035,13 +1084,18 @@ impl Pilot {
             ),
             (
                 "tasks".to_owned(),
-                "任务与状态".to_owned(),
-                "历史 日志 账号 诊断".to_owned(),
+                "任务中心".to_owned(),
+                "任务记录 历史 日志 运行中 需关注 待核实 续传".to_owned(),
             ),
             (
                 "account".to_owned(),
-                "清能网站账号".to_owned(),
-                "登录 密码 凭据".to_owned(),
+                "设置 · 清能账号".to_owned(),
+                "登录 密码 凭据 清能网站账号".to_owned(),
+            ),
+            (
+                "diagnostics".to_owned(),
+                "设置 · 诊断".to_owned(),
+                "环境 检查文件".to_owned(),
             ),
         ];
         if !text(&self.tool()["description"]).is_empty() || !text(&self.tool()["notes"]).is_empty()
@@ -1071,17 +1125,12 @@ impl Pilot {
         self.commands = false;
         match id {
             "update" => {
-                self.open_system(window, cx);
+                self.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
                 self.check_updates(window, cx);
             }
-            "tasks" | "account" => {
-                self.system.tab = if id == "tasks" {
-                    system::SystemTab::Tasks
-                } else {
-                    system::SystemTab::Account
-                };
-                self.open_system(window, cx);
-            }
+            "tasks" => self.open_panel(Panel::History, window, cx),
+            "account" => self.open_panel(Panel::Settings(SettingsTab::Account), window, cx),
+            "diagnostics" => self.open_panel(Panel::Settings(SettingsTab::Diagnostics), window, cx),
             "notes" => self.notes = true,
             tool => self.navigate(tool, window, cx),
         }
@@ -1188,6 +1237,19 @@ impl Pilot {
     }
 }
 
+pub(crate) fn activity_message(task: &Value) -> &str {
+    let detail = if task["state"] == "failed" {
+        text(&task["error"])
+    } else {
+        text(&task["result"]["message"])
+    };
+    if detail.is_empty() {
+        text(&task["message"])
+    } else {
+        detail
+    }
+}
+
 pub(crate) fn task_label(state: &str) -> &'static str {
     match state {
         "queued" | "created" => "等待",
@@ -1221,7 +1283,37 @@ impl Render for Pilot {
                     .h_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(self.header(padding, p, window, cx))
+                    .when(self.in_center(), |page| {
+                        page.child(
+                            line()
+                                .justify_between()
+                                .items_start()
+                                .border_b_1()
+                                .border_color(rgb(p.border_subtle))
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .px(padding)
+                                        .py_4()
+                                        .gap_1()
+                                        .window_control_area(WindowControlArea::Drag)
+                                        .child(
+                                            div()
+                                                .text_size(px(20.))
+                                                .line_height(px(27.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("任务中心"),
+                                        )
+                                        .child(div().text_color(rgb(p.muted)).child(
+                                            "查看所有工具的执行情况，点击记录查看详情与日志。",
+                                        )),
+                                )
+                                .child(self.window_controls(p, window, cx)),
+                        )
+                        .child(self.history_panel(padding, p, cx))
+                    })
+                    .when(!self.in_center(), |page| {
+                        page.child(self.header(padding, p, window, cx))
                     .when(!self.error.is_empty(), |page| {
                         page.child(
                             div()
@@ -1254,12 +1346,19 @@ impl Render for Pilot {
                                 .when(self.ready, |canvas| canvas.child(self.form(narrow, p, cx))),
                         )
                     })
-                    .when(self.ready, |page| page.child(self.dock(padding, p, cx))),
+                    .when(self.ready, |page| page.child(self.dock(padding, p, cx)))
+                    }),
             )
             .when(self.commands || self.notes, |root| {
                 root.child(self.dialog(p, cx))
             })
-            .when(self.status, |root| root.child(self.system_panel(p, cx)))
+            .when_some(self.system.panel, |root, panel| {
+                if let Panel::Settings(tab) = panel {
+                    root.child(self.sidebar_panel(tab, p, cx))
+                } else {
+                    root
+                }
+            })
             .when(self.system.record.is_some(), |root| {
                 root.child(self.task_record(p, cx))
             })

@@ -24,10 +24,10 @@ use gpui_kit::{
 use market::MarketEditor;
 use paths::ToolPaths;
 use platform::SingleInstanceGuard;
-use rpc::{python_service_command, Backend, Notice, DISCONNECTED_MESSAGE};
+use rpc::{service_command, Backend, Notice, DISCONNECTED_MESSAGE};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use system::SystemPanel;
+use system::{Panel, SettingsTab, SystemPanel};
 use theme::{sync_theme, DEFAULT_WINDOW_H, DEFAULT_WINDOW_W, MIN_WINDOW_H, MIN_WINDOW_W};
 use wps::Wps;
 
@@ -103,7 +103,6 @@ struct Pilot {
     editor: Option<MarketEditor>,
     commands: bool,
     notes: bool,
-    status: bool,
     logs_open: bool,
     log_mode: logs::LogViewMode,
     log_follow: bool,
@@ -128,6 +127,7 @@ impl Pilot {
         backend: Arc<Backend>,
         notices: async_channel::Receiver<Notice>,
         ready_event: Option<std::ffi::OsString>,
+        initial_page: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -229,13 +229,27 @@ impl Pilot {
                             .detach();
                         }
                         view.check_updates_silent(window, cx);
-                        let last = text(&view.boot["last_tool"]);
-                        if rows(&view.boot["catalog"])
-                            .iter()
-                            .any(|tool| tool["id"] == last)
-                        {
-                            let last = last.to_owned();
-                            view.navigate(&last, window, cx);
+                        view.start_retention_timer(window, cx);
+                        let target_page = initial_page
+                            .as_deref()
+                            .filter(|page| {
+                                *page == "task-center"
+                                    || rows(&view.boot["catalog"])
+                                        .iter()
+                                        .any(|tool| tool["id"] == *page)
+                            })
+                            .or_else(|| {
+                                let last = text(&view.boot["last_tool"]);
+                                rows(&view.boot["catalog"])
+                                    .iter()
+                                    .any(|tool| tool["id"] == last)
+                                    .then_some(last)
+                            });
+                        if target_page == Some("task-center") {
+                            view.open_panel(Panel::History, window, cx);
+                        } else if let Some(page) = target_page {
+                            let page = page.to_owned();
+                            view.navigate(&page, window, cx);
                         }
                         if let Some(path) = view.report["day_report"]
                             .as_str()
@@ -249,8 +263,7 @@ impl Pilot {
                                 let event_name = event_name.clone();
                                 let service = service.clone();
                                 window.on_next_frame(move |window, _| {
-                                    if platform::is_window_visible(window)
-                                        && service.ping().is_ok()
+                                    if platform::is_window_visible(window) && service.ping().is_ok()
                                     {
                                         platform::signal_update_ready(&event_name);
                                     }
@@ -313,7 +326,6 @@ impl Pilot {
             editor: None,
             commands: false,
             notes: false,
-            status: false,
             logs_open: false,
             log_mode: logs::LogViewMode::Friendly,
             log_follow: true,
@@ -414,6 +426,7 @@ impl Pilot {
                 view.refreshing = false;
                 match updated {
                     Ok((tasks, events)) => {
+                        view.refresh_history_if_finished(&tasks, window, cx);
                         let received = view.apply_events(tasks, events);
                         if received && view.logs_open && view.log_follow {
                             view.scroll_log_to_bottom(window);
@@ -433,6 +446,9 @@ impl Pilot {
     }
 
     fn navigate(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_center() {
+            self.close_panel(window, cx);
+        }
         if self.wps_dirty(cx) && tool != self.current {
             self.leave_wps_for(wps::WpsExit::Tool(tool.to_owned()), window, cx);
             return;
@@ -582,8 +598,7 @@ impl Pilot {
                     Ok((_, true)) => {
                         view.submitting = false;
                         view.error = "请先填写并保存清能网站账号。".into();
-                        view.system.tab = system::SystemTab::Account;
-                        view.open_system(window, cx);
+                        view.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
                     }
                     Ok((prepared, false)) => {
                         let confirmation = [gate.as_str(), text(&prepared["confirmation"])]
@@ -685,6 +700,7 @@ impl Pilot {
                 view.submitting = false;
                 match result {
                     Ok(tasks) if rows(&tasks).iter().any(|task| task["id"] == id) => {
+                        view.refresh_history_if_finished(&tasks, window, cx);
                         view.tasks = tasks;
                         view.refresh(window, cx);
                     }
@@ -851,7 +867,7 @@ impl Pilot {
             return;
         }
         if self.system.installing {
-            self.open_system(window, cx);
+            self.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
             return;
         }
         if self.wps_dirty(cx) {
@@ -939,14 +955,23 @@ impl Pilot {
         if self.editor.is_some() {
             return self.market_key(event, window, cx);
         }
-        if ctrl && key.key == "s" && self.current == "wps-writer" {
+        if self.system.record.is_some() {
+            if key.key == "escape" {
+                self.system.record = None;
+                self.record_log_loading = None;
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        if ctrl && key.key == "s" && self.current == "wps-writer" && !self.in_center() {
             self.validate_wps(window, cx);
             return true;
         }
         if ctrl
             && key.key == "enter"
             && self.ready
-            && !self.status
+            && self.system.panel.is_none()
             && !self.commands
             && !self.notes
             && !self.wps_dirty(cx)
@@ -958,11 +983,10 @@ impl Pilot {
             return true;
         }
         if ctrl && key.key == "." && self.ready {
-            if self.status {
-                self.status = false;
-                cx.notify();
+            if matches!(self.system.panel, Some(Panel::Settings(_))) {
+                self.close_panel(window, cx);
             } else {
-                self.open_system(window, cx);
+                self.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
             }
             return true;
         }
@@ -970,7 +994,11 @@ impl Pilot {
             self.open_commands(window, cx);
             return true;
         }
-        if !self.status && !self.commands && !self.notes && self.date_key(&key.key, window, cx) {
+        if self.system.panel.is_none()
+            && !self.commands
+            && !self.notes
+            && self.date_key(&key.key, window, cx)
+        {
             return true;
         }
         if key.key == "escape" && self.wind_preview.take().is_some() {
@@ -986,15 +1014,10 @@ impl Pilot {
             cx.notify();
             return true;
         }
-        if key.key == "escape" && self.system.record.take().is_some() {
-            cx.notify();
-            return true;
-        }
-        if key.key == "escape" && (self.commands || self.notes || self.status) {
+        if key.key == "escape" && (self.commands || self.notes || self.system.panel.is_some()) {
             self.commands = false;
             self.notes = false;
-            self.status = false;
-            cx.notify();
+            self.close_panel(window, cx);
             return true;
         }
         false
@@ -1003,6 +1026,19 @@ impl Pilot {
 
 fn run_smoke_check(backend: &Arc<Backend>) -> Result<(), String> {
     let ping = backend.ping()?;
+    let expected_engine = if std::env::var("TOOLBOX_SERVICE_BACKEND").as_deref() == Ok("python") {
+        "python"
+    } else {
+        "rust"
+    };
+    if ping["engine"] != expected_engine {
+        return Err("当前任务服务与指定后端不符".into());
+    }
+    backend.request("tasks", json!({}))?;
+    let history = backend.request("tasks.history", json!({}))?;
+    if !history["items"].is_array() || history.get("next").is_none() {
+        return Err("任务中心历史查询协议不匹配".into());
+    }
     if ping["protocol"].as_u64() != Some(3) {
         return Err(format!("服务协议版本不匹配：{ping}"));
     }
@@ -1026,6 +1062,7 @@ fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
     let mut source = None;
     let mut isolated = false;
     let mut isolated_home = None;
+    let mut initial_page = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
@@ -1033,6 +1070,19 @@ fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
             Some("--source") => {
                 let root = iter.next().ok_or("--source 需要源码工作区绝对路径。")?;
                 source = Some(PathBuf::from(root));
+            }
+            Some("--page") => {
+                let page = iter
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .ok_or("--page 需要有效的工具 ID。")?;
+                if page != "task-center" && !TOOL_IDS.contains(&page) {
+                    return Err(format!(
+                        "未知工具页 `{page}`，可选值：{}",
+                        TOOL_IDS.join(", ")
+                    ));
+                }
+                initial_page = Some(page.to_owned());
             }
             Some("--isolated") => isolated = true,
             Some("--isolated-home") => {
@@ -1076,13 +1126,15 @@ fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
 
     paths.prepare()?;
     let (tx, rx) = async_channel::unbounded();
-    let backend = Backend::spawn(python_service_command(&paths), move |notice| {
+    let backend = Backend::spawn(service_command(&paths)?, move |notice| {
         let _ = tx.try_send(notice);
     })?;
 
     if smoke {
         let result = run_smoke_check(&backend);
-        let shutdown = backend.request("shutdown", json!({"cancel": true})).map(|_| ());
+        let shutdown = backend
+            .request("shutdown", json!({"cancel": true}))
+            .map(|_| ());
         let _ = backend.wait();
         result.and(shutdown)?;
         println!("GPUI_SMOKE=OK");
@@ -1118,8 +1170,9 @@ fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
             };
             let service = backend.clone();
             let app_paths = paths.clone();
+            let page = initial_page.clone();
             let result = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| Pilot::new(app_paths, service, rx, ready_event, window, cx))
+                cx.new(|cx| Pilot::new(app_paths, service, rx, ready_event, page, window, cx))
             });
             cx.spawn(async move |cx| {
                 if let Err(error) = result.await {

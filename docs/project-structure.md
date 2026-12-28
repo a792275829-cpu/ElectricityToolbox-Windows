@@ -8,9 +8,11 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 
 ```text
 用户双击  →  desktop/gpui（Rust/GPUI 宿主与界面，toolbox-gpui.exe）
-              ├─ 启动 Rust 任务服务  native/price-xlsx → 电力工具箱/bin/toolbox-service.exe
-              └─ 调用 Python 服务层  desktop/python/service_bridge.py → 电力工具箱/toolbox/service.py + desktop_ui.py
-                                       └─ 各工具调用对应业务目录脚本
+              └─ 默认启动 Rust 任务服务  native/price-xlsx → 电力工具箱/bin/toolbox-service.exe
+                   ├─ service_history.rs → 用户数据目录 .toolbox/task_history.sqlite3
+                   ├─ service_queue.rs → 排队、并发名额和资源互斥
+                   ├─ service_adapter.rs → desktop/python/service_compat.py → toolbox/service.py + desktop_ui.py
+                   └─ desktop/python/task_worker.py → 各工具业务脚本
 ```
 
 ## 顶层目录
@@ -57,10 +59,10 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 | `report` | `每日生产经营情况汇报自动生成工具/` | `scripts/` |
 | `summary-upload` | `广东运行日报PDF解析/` + `电力工具脚本/电量汇总工具/` | 汇总表上传 |
 | `group-upload` | `集团每日上传/` | `upload_daily_report.py` |
-| `private-batch-upload` | `电力工具脚本/private-data-uploader-tool/` | `scripts/upload-private-data.mjs`（Node） |
+| `private-batch-upload` | `电力工具脚本/private-data-uploader-tool/` | `scripts/upload-private-data.mjs`（Node），`scripts/batch-recovery.mjs` 负责断点与回读 |
 | `wps-writer` | `wps自动/` | `wps_operations.py` |
 
-全部 16 个工具页面均由 `desktop/gpui/src/`（`view.rs`、`forms.rs`、`market.rs`、`wps.rs`、`system.rs`）原生渲染，并通过 JSON-lines RPC 调用 `toolbox/service.py` 与 `toolbox/desktop_ui.py`。
+全部 16 个工具页面均由 `desktop/gpui/src/`（`view.rs`、`forms.rs`、`market.rs`、`wps.rs`、`system.rs`）原生渲染，独立任务中心位于 `desktop/gpui/src/system/center.rs`，通过 JSON-lines RPC 调用默认 Rust 服务或可选 Python 服务。
 
 > `500kV断面分析/500kV节点拓扑.md` 属于 `prepare_payload.py` 的 `REQUIRED_RUNTIME_ASSETS` 运行时强依赖数据文件，不可移动或改写格式。
 

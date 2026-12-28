@@ -146,8 +146,25 @@ class ProcessRunner:
         reader.start()
         stream_closed = False
         cancel_sent = False
+        signalled = acknowledged = False
+        if cancel_file is not None:
+            pause = cancel_file.with_suffix(".pause")
+            ack = cancel_file.with_suffix(".paused")
         try:
             while process.poll() is None or not stream_closed:
+                if cancel_file is not None and token.pause_check and not token.cancelled:
+                    observed = signalled and not acknowledged and ack.exists()
+                    requested = token.pause_check(observed)
+                    acknowledged |= observed
+                    if requested != signalled:
+                        try:
+                            if requested:
+                                pause.touch()
+                            else:
+                                pause.unlink(missing_ok=True)
+                            signalled = requested
+                        except OSError:
+                            pass  # keep the slot reserved until the worker acknowledges
                 if token.cancelled and not cancel_sent:
                     if cancel_file is None:
                         raise TaskCancelled("任务已取消")

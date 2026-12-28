@@ -1,29 +1,67 @@
-//! Bottom-left 3-tab system popover (`任务 / 清能账号 / 诊断`), task record modal,
-//! and Windows native update integration synced 1:1 with macOS `gpui-pilot/src/system.rs`.
+//! Task center, settings, task details and Windows updates.
+mod center;
+mod retention;
 use super::*;
 use crate::theme::{button, column, line, overlay, quiet, Palette};
+use center::{batch_recovery, failure_kind, TaskCenter};
 use gpui_kit::component::input::Input;
 use std::{
-    collections::HashSet,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
     time::Duration,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum SystemTab {
-    #[default]
-    Tasks,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    History,
+    Settings(SettingsTab),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
     Account,
     Diagnostics,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TaskFilter {
+    #[default]
+    All,
+    Running,
+    Attention,
+    Pending,
+    Succeeded,
+    Cancelled,
+}
+
+impl Panel {
+    pub fn same_section(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::History, Self::History) | (Self::Settings(_), Self::Settings(_))
+        )
+    }
+}
+
+impl TaskFilter {
+    fn matches(self, task: &Value) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => active(task),
+            Self::Attention => task["state"] == "failed" || task["pending_verification"] == true,
+            Self::Pending => task["pending_verification"] == true,
+            Self::Succeeded => completed_successfully(task),
+            Self::Cancelled => task["state"] == "cancelled" && task["pending_verification"] != true,
+        }
+    }
+}
+
 pub struct SystemPanel {
-    pub tab: SystemTab,
+    pub panel: Option<Panel>,
+    center: TaskCenter,
+    retention: retention::Retention,
     pub record: Option<String>,
-    all_tasks: bool,
-    hidden: HashSet<String>,
     username: Entity<InputState>,
     password: Entity<InputState>,
     loaded: bool,
@@ -72,10 +110,10 @@ impl SystemPanel {
             .detach();
         }
         Self {
-            tab: SystemTab::Tasks,
+            panel: None,
+            center: TaskCenter::default(),
+            retention: retention::Retention::new(window, cx),
             record: None,
-            all_tasks: false,
-            hidden: HashSet::new(),
             username,
             password,
             loaded: false,
@@ -161,14 +199,74 @@ fn mask_username(username: &str) -> String {
     format!("{first}***{last}")
 }
 
+fn completed_successfully(task: &Value) -> bool {
+    task["state"] == "succeeded" && task["pending_verification"] != true
+}
+
+pub(crate) fn record_state(task: &Value) -> &'static str {
+    if task["pending_verification"] == true {
+        "待核实"
+    } else if task["state"] == "running" && task["paused"] == true {
+        "已暂停"
+    } else if task["state"] == "running" && task["pausing"] == true {
+        "待暂停"
+    } else if task["queue_position"].as_u64().unwrap_or(0) > 0 {
+        "排队中"
+    } else {
+        crate::view::task_label(text(&task["state"]))
+    }
+}
+
+fn panel_tabs(p: Palette) -> Div {
+    line()
+        .p_1()
+        .gap(px(3.))
+        .bg(rgb(p.subtle))
+        .border_b_1()
+        .border_color(rgb(p.border))
+}
+
+fn panel_tab(label: &'static str, selected: bool, p: Palette) -> Stateful<Div> {
+    quiet(label, label, p, false)
+        .flex_1()
+        .h(px(28.))
+        .px_1()
+        .role(Role::Tab)
+        .aria_selected(selected)
+        .when(selected, |tab| {
+            tab.bg(rgb(p.surface))
+                .text_color(rgb(p.accent))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+}
+
 impl Pilot {
-    pub fn open_system(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.date_picker = None;
-        self.status = true;
-        cx.notify();
-        if self.system.tab == SystemTab::Diagnostics && self.system.diagnostics.is_null() {
-            self.refresh_diagnostics(window, cx);
+    pub fn close_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.system.panel.take() == Some(Panel::Settings(SettingsTab::Account)) {
+            self.schedule_account(Duration::from_millis(500), true, window, cx);
         }
+        cx.notify();
+    }
+
+    pub fn open_panel(&mut self, panel: Panel, window: &Window, cx: &mut Context<Self>) {
+        if self.system.panel != Some(panel) {
+            self.close_panel(window, cx);
+        }
+        self.date_picker = None;
+        self.system.panel = Some(panel);
+        cx.notify();
+        match panel {
+            Panel::History => self.load_history(window, cx, true),
+            Panel::Settings(SettingsTab::Diagnostics) => {
+                if self.system.diagnostics.is_null() {
+                    self.refresh_diagnostics(window, cx);
+                }
+            }
+            Panel::Settings(SettingsTab::Account) => self.load_account(window, cx),
+        }
+    }
+
+    fn load_account(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.system.loaded || self.system.saving {
             return;
         }
@@ -251,8 +349,7 @@ impl Pilot {
     }
 
     fn account_focused(&self, window: &Window, cx: &App) -> bool {
-        self.status
-            && self.system.tab == SystemTab::Account
+        self.system.panel == Some(Panel::Settings(SettingsTab::Account))
             && [&self.system.username, &self.system.password]
                 .iter()
                 .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
@@ -334,8 +431,7 @@ impl Pilot {
                             "retry": true,
                         });
                         if shutting_down {
-                            view.system.tab = SystemTab::Account;
-                            view.open_system(window, cx);
+                            view.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
                         }
                     }
                 }
@@ -398,7 +494,7 @@ impl Pilot {
         );
     }
 
-    pub fn status_trigger(&self, p: Palette, cx: &Context<Self>) -> Div {
+    pub fn status_summary(&self, p: Palette) -> Div {
         let count = rows(&self.tasks).iter().filter(|task| active(task)).count();
         let error = self.system.credentials["kind"] == "error";
         let manual = self.system.credentials["kind"] == "manual";
@@ -415,7 +511,7 @@ impl Pilot {
             };
             (text, p.accent)
         } else if count > 0 {
-            (format!("{count} 运行中"), p.accent)
+            (format!("{count} 进行中"), p.accent)
         } else if error {
             ("账号待核对".into(), p.danger)
         } else if manual {
@@ -434,20 +530,11 @@ impl Pilot {
             .border_color(rgb(p.border_subtle))
             .child(
                 line()
-                    .id("system-status-trigger")
-                    .role(Role::Button)
-                    .aria_label("系统状态与设置")
-                    .focusable()
-                    .tab_stop(true)
                     .h(px(30.))
                     .px_2()
                     .gap(px(7.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(rgb(p.secondary))
-                    .when(self.status, |pill| pill.bg(rgb(p.surface)))
-                    .hover(|pill| pill.bg(rgb(p.surface)))
                     .child(div().size(px(6.5)).rounded_full().bg(rgb(dot)))
                     .child(div().flex_1().truncate().child(label))
                     .child(
@@ -455,139 +542,6 @@ impl Pilot {
                             .text_size(px(11.))
                             .text_color(rgb(p.muted))
                             .child(format_version(text(&self.boot["version"]))),
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if view.status {
-                            view.status = false;
-                            cx.notify();
-                        } else {
-                            view.open_system(window, cx);
-                        }
-                    })),
-            )
-    }
-
-    fn task_list(&self, p: Palette, cx: &Context<Self>) -> Div {
-        let tasks: Vec<_> = rows(&self.tasks)
-            .iter()
-            .rev()
-            .filter(|task| !self.system.hidden.contains(text(&task["id"])))
-            .collect();
-        let limit = if self.system.all_tasks {
-            tasks.len()
-        } else {
-            10
-        };
-        let mut list = column().gap_1();
-        for task in tasks.iter().take(limit) {
-            let id = text(&task["id"]).to_owned();
-            let time = ["started_at", "created_at", "finished_at"]
-                .into_iter()
-                .map(|key| logs::format_time_hms(text(&task[key])))
-                .find(|value| !value.is_empty())
-                .unwrap_or_default();
-            let name = text(&task["name"]);
-            let state = crate::view::task_label(text(&task["state"]));
-            list = list.child(
-                line()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        line()
-                            .id(SharedString::from(format!("record-{id}")))
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(30.))
-                            .px_2()
-                            .gap_2()
-                            .justify_between()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
-                            .role(Role::Button)
-                            .aria_label(format!("{state} · {name}"))
-                            .hover(|row| row.bg(rgb(p.hover)))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(format!("{state} · {name}")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(p.muted))
-                                    .child(time),
-                            )
-                            .on_click(cx.listener({
-                                let id = id.clone();
-                                move |view, _, window, cx| {
-                                    view.open_task_record(id.clone(), window, cx);
-                                }
-                            })),
-                    )
-                    .when(active(task) && task["cancellable"] == true, |row| {
-                        row.child(
-                            quiet(SharedString::from(format!("cancel-{id}")), "取消", p, false)
-                                .h(px(26.))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.cancel_record(&id, window, cx)
-                                })),
-                        )
-                    }),
-            );
-        }
-        column()
-            .gap_2()
-            .when(tasks.is_empty(), |view| {
-                view.child(
-                    div()
-                        .py_3()
-                        .text_center()
-                        .text_color(rgb(p.muted))
-                        .child("暂无运行记录"),
-                )
-            })
-            .child(list)
-            .child(
-                line()
-                    .justify_end()
-                    .gap_1()
-                    .flex_wrap()
-                    .when(tasks.len() > 10, |bar| {
-                        bar.child(
-                            quiet(
-                                "all-tasks",
-                                if self.system.all_tasks {
-                                    "仅看最近 10 条".to_owned()
-                                } else {
-                                    format!("查看全部 ({})", tasks.len())
-                                },
-                                p,
-                                false,
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.system.all_tasks = !view.system.all_tasks;
-                                cx.notify();
-                            })),
-                        )
-                    })
-                    .when(
-                        tasks.iter().any(|task| task["state"] == "succeeded"),
-                        |bar| {
-                            bar.child(quiet("hide-success", "隐藏成功记录", p, false).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.system.hidden.extend(
-                                        rows(&view.tasks)
-                                            .iter()
-                                            .filter(|task| task["state"] == "succeeded")
-                                            .map(|task| text(&task["id"]).to_owned()),
-                                    );
-                                    cx.notify();
-                                }),
-                            ))
-                        },
                     ),
             )
     }
@@ -598,25 +552,30 @@ impl Pilot {
             json!({"task_id": id}),
             window,
             cx,
-            |view, result, _, _| {
-                if let Err(error) = result {
-                    view.error = error;
+            |view, result, window, cx| {
+                if view.in_center() {
+                    view.system.center.cancel_error = match result {
+                        Ok(value) if value == true => String::new(),
+                        Ok(_) => "任务已结束或无法取消，请核对最新状态。".into(),
+                        Err(error) => error,
+                    };
                 }
+                view.refresh(window, cx);
             },
         );
     }
 
     fn open_task_record(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.system.center.selected = self.center_record(&id).clone();
         self.system.record = Some(id.clone());
-        self.status = false;
         self.record_log_notice.clear();
         self.record_log_search
             .update(cx, |input, cx| input.set_value("", window, cx));
-        let has_in_memory = self.logs.get(&id).is_some_and(|entries| !entries.is_empty());
-        let has_disk_log = rows(&self.tasks)
-            .iter()
-            .find(|task| task["id"].as_str() == Some(id.as_str()))
-            .is_some_and(|task| !text(&task["log_path"]).is_empty());
+        let has_in_memory = self
+            .logs
+            .get(&id)
+            .is_some_and(|entries| !entries.is_empty());
+        let has_disk_log = !text(&self.center_record(&id)["log_path"]).is_empty();
         if !has_in_memory && has_disk_log {
             self.record_log_loading = Some(id.clone());
             let task_id = id.clone();
@@ -647,15 +606,22 @@ impl Pilot {
     }
 
     pub fn task_record(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let task = rows(&self.tasks)
-            .iter()
-            .find(|task| task["id"].as_str() == self.system.record.as_deref())
-            .unwrap_or(&Value::Null);
+        let task = self.center_record(self.system.record.as_deref().unwrap_or_default());
         let id = text(&task["id"]).to_owned();
         let owner = text(&task["tool_id"]).to_owned();
         let failed = task["state"] == "failed" && !owner.is_empty();
         let review_wps = failed && owner == "wps-writer" && task["action"] == "run";
-        let can_retry = task["can_retry"] == true && !owner.is_empty();
+        let resume = batch_recovery(task);
+        let can_retry = task["can_retry"] == true
+            && task["pending_verification"] != true
+            && !owner.is_empty()
+            && owner != "private-batch-upload"
+            && !review_wps;
+        let outputs = if rows(&task["result"]["outputs"]).is_empty() {
+            rows(&task["outputs"])
+        } else {
+            rows(&task["result"]["outputs"])
+        };
         let entries = self.logs.get(&id);
         let loading = self.record_log_loading.as_deref() == Some(id.as_str());
         let started_raw = {
@@ -667,7 +633,10 @@ impl Pilot {
             }
         };
         let finished_raw = text(&task["finished_at"]);
-        let mut meta = vec![crate::view::task_label(text(&task["state"])).to_owned()];
+        let mut meta = vec![record_state(task).to_owned()];
+        if let Some(kind) = failure_kind(task) {
+            meta.push(kind.into());
+        }
         let started_fmt = logs::format_timestamp(started_raw);
         if !started_fmt.is_empty() {
             meta.push(format!("开始：{started_fmt}"));
@@ -680,13 +649,16 @@ impl Pilot {
         if let Some(duration) = logs::format_duration(started_raw, finished_raw) {
             meta.push(format!("耗时：{duration}"));
         }
-        let result_msg = text(&task["result"]["message"]);
+        let summary = crate::view::activity_message(task);
         let show_log_panel = loading
             || active(task)
             || entries.is_some_and(|lines| !lines.is_empty())
             || !text(&task["log_path"]).is_empty();
         overlay(p).child(
             column()
+                .id("task-detail-content")
+                .max_h(relative(0.92))
+                .overflow_y_scroll()
                 .w(px(760.))
                 .gap_3()
                 .p_4()
@@ -717,20 +689,19 @@ impl Pilot {
                         .text_color(rgb(p.muted))
                         .child(meta.join(" · ")),
                 )
-                .when(failed, |panel| {
+                .when(!summary.is_empty(), |panel| {
                     panel.child(
                         div()
-                            .text_color(rgb(p.danger))
-                            .child(text(&task["error"]).to_owned()),
+                            .when(failed, |message| message.text_color(rgb(p.danger)))
+                            .child(summary.to_owned()),
                     )
                 })
-                .when(!result_msg.is_empty(), |panel| {
-                    panel.child(result_msg.to_owned())
-                })
-                .when(!rows(&task["result"]["outputs"]).is_empty(), |panel| {
+                .when(resume, |panel| panel.child(div().text_color(rgb(p.secondary))
+                    .child("请使用原上传单元、选项和原路径文件。确认后先核验，已成功或结果不明的文件不会重复提交。")))
+                .when(!outputs.is_empty(), |panel| {
                     panel.child(
                         line().gap_2().flex_wrap().children(
-                            rows(&task["result"]["outputs"]).iter().enumerate().map(
+                            outputs.iter().enumerate().map(
                                 |(i, value)| {
                                     let path = text(value).to_owned();
                                     button(
@@ -787,11 +758,13 @@ impl Pilot {
                     line()
                         .gap_2()
                         .justify_end()
-                        .when(can_retry || review_wps, |bar| {
+                        .when(can_retry || review_wps || resume, |bar| {
                             bar.child(
                                 button(
                                     "retry-record",
-                                    if review_wps {
+                                    if resume {
+                                        "前往核验与续传"
+                                    } else if review_wps {
                                         "前往 WPS 核对结果"
                                     } else {
                                         "重试任务"
@@ -804,6 +777,7 @@ impl Pilot {
                                     let id = id.clone();
                                     move |view, _, window, cx| {
                                         view.system.record = None;
+                                        view.close_panel(window, cx);
                                         view.navigate(&owner, window, cx);
                                         if can_retry {
                                             view.retry_task(id.clone(), window, cx);
@@ -812,7 +786,7 @@ impl Pilot {
                                 })),
                             )
                         })
-                        .when(active(task) && task["cancellable"] == true, |bar| {
+                        .when(active(task) && task["cancellable"] == true && task["state"] != "cancelling", |bar| {
                             bar.child(
                                 button("cancel-record", "取消任务", p, false, false).on_click(
                                     cx.listener(move |view, _, window, cx| {
@@ -867,8 +841,7 @@ impl Pilot {
         .detach();
     }
 
-    pub fn system_panel(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let installed = updater::can_install(&self.paths);
+    fn account_form(&self, p: Palette, cx: &Context<Self>) -> Div {
         let pending = self.system.credentials["running"] == true;
         let busy = self.system.saving || self.system.installing;
         let blocked = !self.system.loaded || busy;
@@ -891,7 +864,7 @@ impl Pilot {
                 .iter()
                 .any(|action| action["id"] == "login")
             && !matches!(self.current.as_str(), "wps-writer" | "section-analysis");
-        let account = column()
+        column()
             .gap_2()
             .when(!show_account, |form| {
                 form.child(
@@ -1005,13 +978,16 @@ impl Pilot {
                         bar.child(
                             quiet("manual-login", "打开登录窗口", p, self.busy()).on_click(
                                 cx.listener(|view, _, window, cx| {
-                                    view.status = false;
+                                    view.close_panel(window, cx);
                                     view.start_action("login", window, cx);
                                 }),
                             ),
                         )
                     }),
-            );
+            )
+    }
+
+    fn diagnostics_form(&self, p: Palette, cx: &Context<Self>) -> Div {
         let issues = rows(&self.system.diagnostics["issues"]);
         let errors = issues
             .iter()
@@ -1088,7 +1064,7 @@ impl Pilot {
                     ),
                 );
         }
-        diagnostics = diagnostics
+        diagnostics
             .child(
                 line()
                     .gap_2()
@@ -1127,66 +1103,61 @@ impl Pilot {
                         .bg(rgb(p.subtle))
                         .child(self.system.file_report.clone()),
                 )
-            });
-        let footer = self.update_footer(p, installed, cx);
-        let run_count = rows(&self.tasks).iter().filter(|task| active(task)).count();
-        let mut tabs = line()
-            .p_1()
-            .gap(px(3.))
-            .bg(rgb(p.subtle))
-            .border_b_1()
-            .border_color(rgb(p.border));
-        for (tab, label) in [
-            (
-                SystemTab::Tasks,
-                if run_count == 0 {
-                    "任务".to_owned()
-                } else {
-                    format!("任务 ({run_count})")
-                },
-            ),
-            (SystemTab::Account, "清能账号".to_owned()),
-            (SystemTab::Diagnostics, "诊断".to_owned()),
-        ] {
-            tabs = tabs.child(
-                quiet(SharedString::from(label.clone()), label, p, false)
-                    .flex_1()
-                    .h(px(28.))
-                    .px_1()
-                    .role(Role::Tab)
-                    .aria_selected(self.system.tab == tab)
-                    .when(self.system.tab == tab, |tab| {
-                        tab.bg(rgb(p.surface)).font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.system.tab == SystemTab::Account && tab != SystemTab::Account {
-                            view.schedule_account(Duration::from_millis(500), true, window, cx);
-                        }
-                        view.system.tab = tab;
-                        view.open_system(window, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        let content = match self.system.tab {
-            SystemTab::Tasks => self.task_list(p, cx),
-            SystemTab::Account => account,
-            SystemTab::Diagnostics => diagnostics,
+            })
+    }
+
+    fn settings_panel(&self, selected: SettingsTab, p: Palette, cx: &Context<Self>) -> Div {
+        let tabs = panel_tabs(p).children(
+            [
+                (SettingsTab::Account, "清能账号"),
+                (SettingsTab::Diagnostics, "诊断"),
+            ]
+            .map(|(tab, label)| {
+                panel_tab(label, selected == tab, p).on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        view.open_panel(Panel::Settings(tab), window, cx);
+                    },
+                ))
+            }),
+        );
+        let content = match selected {
+            SettingsTab::Account => self.account_form(p, cx),
+            SettingsTab::Diagnostics => self.diagnostics_form(p, cx),
         };
+        column()
+            .child(tabs)
+            .child(
+                column()
+                    .id("settings-content")
+                    .p_3()
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .child(self.update_footer(p, updater::can_install(&self.paths), cx))
+    }
+
+    pub fn sidebar_panel(
+        &self,
+        tab: SettingsTab,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let (id, title, body) = ("settings-panel", "设置", self.settings_panel(tab, p, cx));
         div()
             .absolute()
             .left(px(10.))
-            .bottom(px(44.))
+            .bottom(px(100.))
             .child(deferred(
                 anchored()
                     .anchor(Anchor::BottomLeft)
                     .snap_to_window_with_margin(px(8.))
                     .child(
                         column()
-                            .id("system-status")
+                            .id(id)
                             .role(Role::Dialog)
-                            .aria_label("系统状态与设置")
-                            .w(px(312.))
+                            .aria_label(title)
+                            .w(px(360.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(p.border))
@@ -1194,21 +1165,28 @@ impl Pilot {
                             .shadow_lg()
                             .occlude()
                             .overflow_hidden()
-                            .on_mouse_down_out(cx.listener(|view, _, window, cx| {
-                                view.status = false;
-                                view.schedule_account(Duration::from_millis(500), true, window, cx);
-                                cx.notify();
-                            }))
-                            .child(tabs)
-                            .child(
-                                column()
-                                    .id("system-content")
-                                    .p_3()
-                                    .max_h(px(320.))
-                                    .overflow_y_scroll()
-                                    .child(content),
+                            // Dismiss on release so the shortcut's click still sees its selected state.
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|view, _, window, cx| {
+                                    view.close_panel(window, cx);
+                                }),
                             )
-                            .child(footer),
+                            .child(
+                                line()
+                                    .px_3()
+                                    .py_2()
+                                    .justify_between()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                                    .child(
+                                        quiet("close-panel", "关闭", p, false).h(px(26.)).on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.close_panel(window, cx)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(body),
                     ),
             ))
     }
@@ -1290,7 +1268,11 @@ impl Pilot {
                     line().child(
                         quiet(
                             "updates-cancel",
-                            if cancelling { "正在取消…" } else { "取消下载" },
+                            if cancelling {
+                                "正在取消…"
+                            } else {
+                                "取消下载"
+                            },
                             p,
                             cancelling,
                         )
@@ -1320,31 +1302,28 @@ impl Pilot {
             };
             footer = footer
                 .child(
-                    line()
-                        .justify_between()
-                        .gap_1()
-                        .child(
-                            line()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(p.text))
-                                        .child(format!("当前 {current}")),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(rgb(p.selection))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(p.warning))
-                                        .child(format!("发现 {target}")),
-                                ),
-                        ),
+                    line().justify_between().gap_1().child(
+                        line()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text))
+                                    .child(format!("当前 {current}")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(rgb(p.selection))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.warning))
+                                    .child(format!("发现 {target}")),
+                            ),
+                    ),
                 )
                 .child(
                     column()
@@ -1421,14 +1400,20 @@ impl Pilot {
                         .child(
                             quiet(
                                 "updates-recheck",
-                                if checking { "检查中…" } else { "重新检查" },
+                                if checking {
+                                    "检查中…"
+                                } else {
+                                    "重新检查"
+                                },
                                 p,
                                 checking,
                             )
                             .h(px(26.))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.check_updates(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.check_updates(window, cx);
+                                },
+                            )),
                         )
                         .when(installed && self.system.update_error, |btns| {
                             btns.child(
@@ -1459,14 +1444,20 @@ impl Pilot {
                         row.child(
                             quiet(
                                 "updates-check",
-                                if checking { "检查中…" } else { "检查更新" },
+                                if checking {
+                                    "检查中…"
+                                } else {
+                                    "检查更新"
+                                },
                                 p,
                                 checking,
                             )
                             .h(px(26.))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.check_updates(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.check_updates(window, cx);
+                                },
+                            )),
                         )
                     }),
             )
@@ -1495,9 +1486,11 @@ impl Pilot {
                                 checking,
                             )
                             .h(px(26.))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.check_updates(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.check_updates(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             quiet("updates-fallback-page", "打开发布页", p, false)
@@ -1752,8 +1745,13 @@ impl Pilot {
                                 view.system.version_status = "已取消本次更新下载。".into();
                             }
                             Err(error) => {
-                                view.system.update_error = true;
-                                view.system.version_status = error;
+                                if error.contains("可用更新已变化") {
+                                    view.system.release = Value::Null;
+                                    view.check_updates(window, cx);
+                                } else {
+                                    view.system.update_error = true;
+                                    view.system.version_status = error;
+                                }
                             }
                         }
                         cx.notify();
@@ -1766,5 +1764,68 @@ impl Pilot {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{completed_successfully, record_state, Panel, SettingsTab, TaskFilter};
+    use serde_json::json;
+
+
+    #[test]
+    fn settings_tabs_share_a_shortcut_but_history_is_independent() {
+        let account = Panel::Settings(SettingsTab::Account);
+        let diagnostics = Panel::Settings(SettingsTab::Diagnostics);
+        assert!(account.same_section(diagnostics));
+        assert!(Panel::History.same_section(Panel::History));
+        for tab in [account, diagnostics] {
+            assert!(!tab.same_section(Panel::History));
+            assert!(!Panel::History.same_section(tab));
+        }
+    }
+
+    #[test]
+    fn history_filters_distinguish_active_failed_and_pending_tasks() {
+        for state in ["created", "queued", "running", "cancelling"] {
+            let task = json!({"state":state});
+            assert!(TaskFilter::Running.matches(&task));
+            assert!(!TaskFilter::Attention.matches(&task));
+        }
+        for state in ["failed", "succeeded", "cancelled"] {
+            let task = json!({"state":state});
+            assert!(TaskFilter::All.matches(&task));
+            assert!(!TaskFilter::Running.matches(&task));
+            assert_eq!(TaskFilter::Attention.matches(&task), state == "failed");
+            assert_eq!(completed_successfully(&task), state == "succeeded");
+            let pending = json!({"state":state,"pending_verification":true});
+            assert!(TaskFilter::Attention.matches(&pending));
+            assert!(TaskFilter::Pending.matches(&pending));
+            assert!(!TaskFilter::Succeeded.matches(&pending));
+            assert!(!TaskFilter::Cancelled.matches(&pending));
+            assert_eq!(TaskFilter::Cancelled.matches(&task), state == "cancelled");
+            assert_eq!(TaskFilter::Succeeded.matches(&task), state == "succeeded");
+            assert!(!completed_successfully(&pending));
+            assert_eq!(record_state(&pending), "待核实");
+        }
+    }
+
+    #[test]
+    fn only_unresolved_batch_runs_offer_recovery() {
+        let mut task = json!({"tool_id":"private-batch-upload","action":"run","state":"failed",
+            "error_detail":{"code":"interrupted"}});
+        assert!(super::batch_recovery(&task));
+        assert_eq!(super::failure_kind(&task), Some("上次执行中断"));
+        for state in ["running", "succeeded", "cancelled"] {
+            task["state"] = json!(state);
+            assert!(!super::batch_recovery(&task));
+        }
+        task["pending_verification"] = json!(true);
+        assert!(super::batch_recovery(&task));
+        task["action"] = json!("login");
+        assert!(!super::batch_recovery(&task));
+        task["action"] = json!("run");
+        task["tool_id"] = json!("group-upload");
+        assert!(!super::batch_recovery(&task));
     }
 }

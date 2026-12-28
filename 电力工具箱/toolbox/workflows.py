@@ -31,6 +31,13 @@ def validate(paths, tool_id, action, values):
         values = values.copy()
         values["start_date"] = values["end_date"] = values.pop("run_date")
     fields = {f["key"]: f for f in tool["fields"]}
+    if tool_id == "private-batch-upload":
+        # Old saved forms may still contain the optional readback switch.
+        values = {key: value for key, value in values.items() if key != "verify"}
+        fields["batch_review"] = {"default": "", "kind": "text", "label": "上传确认标识"}
+        token = values.get("batch_review", "")
+        if not isinstance(token, str) or (token and (len(token) != 64 or any(c not in "0123456789abcdef" for c in token))):
+            raise ValueError("上传确认标识无效，请重新确认")
     if tool_id == "summary-upload":
         fields.update({key: {"default": "", "kind": "text", "label": label} for key, label in (
             ("review_fingerprint", "复盘文件核对记录"), ("output_file", "汇总输出路径"),
@@ -222,12 +229,9 @@ def plan(paths, tool_id, action, p):
                 raise ValueError("请先预览上传文件并核对目标。")
             node_executable()
     elif tool_id == "private-batch-upload":
-        files = selected_files(p)
-        oversized = [path.name for path in files if path.stat().st_size > 10 * 1024 * 1024]
-        if oversized:
-            raise ValueError("网站不接受超过 10MB 的单个文件：" + "、".join(oversized))
+        files = [Path(v.strip()).expanduser().absolute() for v in p["files"]]
         return [(commands.private_batch(paths, p["unit"], files,
-                summary_type=p.get("summary_type", "none"), verify=p.get("verify", True),
+                summary_type=p.get("summary_type", "none"), batch_review=p.get("batch_review", ""),
                 power_source=p.get("power_source", "不适用")),
                 paths.private_uploader_dir)]
     elif tool_id == "group-upload":
@@ -244,6 +248,30 @@ def plan(paths, tool_id, action, p):
             if not isinstance(json.loads(p.get("operation") or "{}"), dict):
                 raise ValueError("WPS 操作参数必须是对象")
     return []
+
+
+def prepare_batch_review(paths, values):
+    """Run the same local-only inspection as the uploader. Never launch a browser here."""
+    values["batch_review"] = ""
+    (command, cwd), = plan(paths, "private-batch-upload", "run", values)
+    try:
+        result = subprocess.run([*command, "--review-only"], cwd=cwd, capture_output=True,
+                                encoding="utf-8", timeout=60, check=True)
+        review = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError("无法核对上传文件，请检查文件类型、大小、Node 环境和本地上传进度。") from None
+    values["batch_review"] = review["token"]
+    lines = [f"向「{values['unit']}」提交 {review['count']} 个有效文件中的待上传项？"]
+    known = len(review["previous"]) - len(review.get("expired", []))
+    if known:
+        lines.append(f"已有 {known} 个文件的记录。先回读，跳过已成功或结果不明的提交。")
+    for key, label in (("expired", "历史指纹已过期，请先在网站确认这些文件未成功导入，再继续提交"),
+                       ("changed", "内容已变更，确认后允许上传新版"), ("invalid", "无效或重复，将跳过")):
+        indexes = review.get(key, [])
+        if indexes:
+            shown = "、".join(map(str, indexes[:20]))
+            lines.append(f"{label}（文件序号 {shown}" + (f" 等共 {len(indexes)} 个" if len(indexes) > 20 else "") + "）")
+    return "\n".join(lines)
 
 
 def execute(paths, tool_id, action, p):
@@ -266,6 +294,24 @@ def execute(paths, tool_id, action, p):
         if tool_id == "wind-forecast" and not result.outputs and result.warnings:
             message = f"无数据：{result.warnings[0]}"
         return dict(message=message, **result.as_result())
+    if tool_id == "private-batch-upload" and action == "run":
+        try:
+            run_commands()
+        except subprocess.CalledProcessError as exc:
+            # CalledProcessError includes the full command line and every local filename.
+            if exc.returncode == 2:
+                raise ValueError("部分文件无效或导入失败，请按日志中的序号修正后重新选择。") from None
+            if exc.returncode == 3:
+                raise ValueError("上传确认已失效，请重新选择并确认。") from None
+            if exc.returncode == 4:
+                raise ConnectionError("上传或回读连接异常，请检查登录及网络后重新核验。") from None
+            if exc.returncode == 5:
+                from .tasks.errors import ErrorCategory, RemoteTaskError
+                message = "部分提交待核验，请检查平台状态，勿重复上传。"
+                raise RemoteTaskError(message, details=dict(code=ErrorCategory.VERIFICATION_PENDING.value,
+                                                            stage="verification", message=message)) from None
+            raise RuntimeError("批量上传已暂停，请核对日志。重新选择原文件后将先核验。") from None
+        return dict(message="批量上传已核验完成", outputs=[])
     run_commands()
     if command_list:
         if action == "login":

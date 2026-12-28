@@ -17,8 +17,9 @@ base64 = "0.22"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 regex = "1"
 bigdecimal = "0.4"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sha2 = "0.10"
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

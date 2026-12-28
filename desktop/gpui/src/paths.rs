@@ -23,6 +23,8 @@ impl ToolPaths {
         if !root.is_absolute()
             || !root.join(".python-version").is_file()
             || !root.join("desktop/python/service_bridge.py").is_file()
+            || !root.join("desktop/python/service_compat.py").is_file()
+            || !root.join("desktop/python/task_worker.py").is_file()
             || !root.join("电力工具箱/toolbox/service.py").is_file()
         {
             return Err("源码工作区无效，请通过 start_gpui_test.ps1 启动。".into());
@@ -69,6 +71,9 @@ impl ToolPaths {
         }
         for required in [
             "desktop/python/service_bridge.py",
+            "desktop/python/service_compat.py",
+            "desktop/python/task_worker.py",
+            "电力工具箱/bin/toolbox-service.exe",
             "电力工具箱/toolbox/service.py",
         ] {
             if !payload.join("app").join(required).is_file() {

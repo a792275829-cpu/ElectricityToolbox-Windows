@@ -2,7 +2,8 @@
 from contextvars import ContextVar
 import os
 from pathlib import Path
-from threading import Event
+from threading import Event, current_thread, main_thread
+import time
 
 
 CANCEL_FILE_ENV = "TOOLBOX_TASK_CANCEL_FILE"
@@ -22,6 +23,7 @@ class TaskCancelled(RuntimeError):
 class CancellationToken:
     def __init__(self):
         self._event = Event()
+        self.pause_check = None
 
     @property
     def cancelled(self):
@@ -55,5 +57,20 @@ def checkpoint():
     if check is not None:
         check()
     marker = os.environ.get(CANCEL_FILE_ENV)
-    if marker and Path(marker).exists():
+    if not marker:
+        return
+    cancel = Path(marker)
+    pause = cancel.with_suffix(".pause")
+    if current_thread() is main_thread() and pause.exists() and not cancel.exists():
+        # Only an explicit checkpoint can lend a slot. Keep all workbook/profile
+        # reservations and the original process, including its in-memory progress.
+        ack = cancel.with_suffix(".paused")
+        try:
+            ack.touch()
+        except OSError:
+            pass
+        else:
+            while pause.exists() and not cancel.exists():
+                time.sleep(0.05)
+    if cancel.exists():
         raise TaskCancelled("任务已取消，已完成的写入或上传请查看日志。")

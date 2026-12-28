@@ -24,6 +24,59 @@ class TaskModelTests(unittest.TestCase):
             token.raise_if_cancelled()
 
 
+class TaskQueueTests(unittest.TestCase):
+    def test_aging_fifo_and_independent_light_tasks(self):
+        from toolbox.tasks.scheduler import AGE_SECONDS, Queue, Resources, Ticket
+
+        queue = Queue()
+        for key in ("a", "b", "older", "urgent", "light"):
+            ticket = Ticket(Resources(heavy=key != "light"), 2 if key == "urgent" else 0, False)
+            if key == "older":
+                ticket.added -= 2 * AGE_SECONDS
+            queue.jobs[key] = ticket
+            queue.dispatch()
+        self.assertTrue(queue.waiting("urgent"))
+        self.assertEqual(queue.jobs["older"].position, 1)
+        self.assertFalse(queue.waiting("light"))
+        queue.jobs.pop("a")
+        queue.dispatch()
+        self.assertFalse(queue.waiting("older"))
+        self.assertTrue(queue.waiting("urgent"))
+
+    def test_resource_exclusion_and_safe_cancellation_before_dispatch(self):
+        from toolbox.tasks import TaskEngine, TaskState
+        from toolbox.tasks.scheduler import Resources
+
+        first = Resources.for_task(Path.cwd(), "summary-upload", "run", {}, True)
+        second = Resources.for_task(Path.cwd(), "private-batch-upload", "login", {}, False)
+        self.assertIn("登录", first.conflict(second))
+        self.assertIn("提交", first.conflict(Resources(submission=True)))
+        station = Resources.for_task(Path.cwd(), "power-benefit", "run",
+                                     {"guihu_selected": True, "haifeng_selected": False}, False)
+        self.assertIn("单元", station.conflict(Resources(units={"归湖"})))
+        self.assertFalse(station.conflict(Resources(units={"海风"})))
+        engine = TaskEngine()
+        release, invoked, done = threading.Event(), threading.Event(), threading.Event()
+        try:
+            running = engine.start_callable("protected", lambda *_: release.wait(5), cancellable=False,
+                                            external_submission=True, resources=first, cooperative=True)
+            waiting = engine.start_callable("waiting", lambda *_: invoked.set(), cancellable=False,
+                                            resources=Resources(submission=True), level="high",
+                                            external_submission=True, on_done=lambda _: done.set())
+            self.assertFalse(engine.cancel(running))
+            self.assertFalse(engine.queue_info(running)["pausing"])
+            self.assertEqual(engine.queue_info(waiting)["queue_position"], 1)
+            engine.cancel_waiting()
+            self.assertTrue(done.wait(2))
+            snapshot = engine.snapshot(waiting)
+            self.assertEqual(snapshot.state, TaskState.CANCELLED)
+            self.assertIsNone(snapshot.started_at)
+            self.assertFalse(snapshot.pending_verification or invoked.is_set())
+        finally:
+            release.set()
+            engine.shutdown()
+
+
 class EventBufferTests(unittest.TestCase):
     def test_buffer_batches_events_in_order(self) -> None:
         from toolbox.tasks import EventBuffer, TaskEvent, TaskEventKind
@@ -374,14 +427,15 @@ finally:
 
 class TaskEngineTests(unittest.TestCase):
     def test_history_is_bounded_and_restores_metadata_and_safe_replay(self):
-        import json
+        import sqlite3
+        from contextlib import closing
         from tempfile import TemporaryDirectory
         from toolbox.tasks import TaskEngine, TaskState
         from toolbox.tasks.engine import safe_replay
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            history, output, log = root / "task_history.json", root / "result.xlsx", root / "run.log"
+            history, output, log = root / "task_history.sqlite3", root / "result.xlsx", root / "run.log"
             engine = TaskEngine()
             engine.configure_history(history)
             changes = []
@@ -391,18 +445,27 @@ class TaskEngineTests(unittest.TestCase):
             for index in range(55):
                 finished = threading.Event()
                 task = engine.start_callable(f"运行 {index}", lambda *_: output, source_page="市场表更新",
-                                             log_path=log, replay=replay, on_done=lambda _: finished.set())
+                                             log_path=log, replay=replay, on_done=lambda _: finished.set(),
+                                             request=(str(index), "example-digest"))
+                if index == 0:
+                    oldest = task
                 self.assertTrue(finished.wait(3))
                 self.assertEqual(engine.snapshot(task).state, TaskState.SUCCEEDED)
             unsubscribe()
             self.assertGreaterEqual(len(changes), 55 * 3)
             self.assertEqual(len(engine.snapshots()), 50)
-            self.assertEqual(len(json.loads(history.read_text(encoding="utf-8"))), 50)
+            with closing(sqlite3.connect(history)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 55)
             restarted = TaskEngine()
             restarted.configure_history(history)
+            self.assertEqual(len(restarted.snapshots()), 50)
             last = restarted.snapshot(task)
             self.assertEqual((last.source_page, last.outputs, last.log_path, last.replay),
                              ("市场表更新", (str(output),), str(log), replay))
+            self.assertNotIn(oldest, {s.task_id for s in restarted.snapshots()})
+            self.assertEqual(restarted.previous_request("0", "example-digest"), ("example-digest", oldest))
+            self.assertEqual(restarted.snapshot(oldest).state, TaskState.SUCCEEDED)
+            self.assertEqual(len(restarted.snapshots()), 50)
 
     def test_cancelling_snapshot_never_precedes_cancellation_signal(self):
         from unittest.mock import patch

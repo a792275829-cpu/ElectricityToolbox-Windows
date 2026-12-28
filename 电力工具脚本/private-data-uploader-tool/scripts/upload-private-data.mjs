@@ -8,15 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { loadSharedAccount, markAccountSession, prepareAccountSession, writePrivateJson } from './qingneng-account.mjs';
 import { dataPath } from './storage-paths.mjs';
 import { acquireAuthLock } from './auth-lock.mjs';
+import { batchError, reviewBatch, saveBatchCleanup, uploadRetention, uploadReviewed } from './batch-recovery.mjs';
 import {
   TARGETS,
   buildMultipart,
   buildSourceMap,
-  datesOf,
-  inferDatesFromNames,
-  isAllowedFile,
   parseFileArguments,
-  planBatches,
   resolveTarget,
   sourceName,
   parseImportResponse,
@@ -64,7 +61,7 @@ function parseArgs(argv) {
     unit: undefined,
     files: [],
     summaryType: undefined,
-    verify: true,
+    reviewOnly: false,
     date: undefined,
     powerSource: undefined,
   };
@@ -82,7 +79,6 @@ function parseArgs(argv) {
     else if (arg === '--status') {
       args.mode = 'status';
       args.batchState = true;
-      args.verify = false;
     }
     else if (arg === '--date') args.date = argv[++i];
     else if (arg === '--headed') args.headless = false;
@@ -94,6 +90,7 @@ function parseArgs(argv) {
       if (!args.configPath || args.configPath.startsWith('--')) throw new Error('--config 需要配置文件路径。');
     }
     else if (arg === '--unit') args.unit = argv[++i];
+    else if (arg === '--file') args.files.push(String(argv[++i] ?? ''));
     else if (arg === '--files') {
       // 兼容 --files a,b,c 逗号拆分与 GUI 逐个文件重复传参；
       // Windows 路径本身可以含逗号，含逗号的整体路径保护由 parseFileArguments 完成。
@@ -101,7 +98,12 @@ function parseArgs(argv) {
     }
     else if (arg === '--summary-type') args.summaryType = argv[++i];
     else if (arg === '--power-source') args.powerSource = argv[++i];
-    else if (arg === '--no-verify') args.verify = false;
+    else if (arg === '--review-only') args.reviewOnly = true;
+    else if (arg === '--batch-review') {
+      args.batchReview = argv[++i];
+      if (!/^[a-f0-9]{64}$/.test(args.batchReview)) throw new Error('无效的上传确认标识。');
+    }
+    else if (arg === '--no-verify') throw new Error('批量上传必须回读，已停用 --no-verify。');
     else throw new Error(`未知参数：${arg}`);
   }
 
@@ -547,23 +549,6 @@ async function executeUpload(plan, config) {
   }
 }
 
-async function collectBatchFiles(values) {
-  if (!Array.isArray(values) || values.length === 0) throw new Error('请至少选择一个上传文件。');
-  const files = [];
-  for (const value of values) {
-    const resolved = path.resolve(String(value));
-    const stat = await fs.stat(resolved).catch(() => undefined);
-    if (!stat?.isFile()) throw new Error(`文件不存在：${resolved}`);
-    const name = path.basename(resolved);
-    if (!isAllowedFile(name)) {
-      throw new Error(`不支持的文件类型：${name}（网站只接受 csv、xls、xlsx、pdf、zip）`);
-    }
-    if (stat.size > 10 * 1024 * 1024) throw new Error(`单个文件超过 10MB，网站不接受：${name}`);
-    files.push({ path: resolved, size: stat.size });
-  }
-  return files;
-}
-
 async function switchTenantForImport(page, config, target) {
   // 与目录模式 switchTenant 一致：切单位后被重定向到登录页时自动重新登录并重试，
   // 三次仍失败才抛出明确的「请重新登录」诊断，避免 ReferenceError 吞掉原因。
@@ -585,16 +570,11 @@ async function switchTenantForImport(page, config, target) {
   throw lastError ?? new Error('进入私有数据导入页面时登录态失效，请先重新登录。');
 }
 
-async function postBatch(context, config, batch, fields) {
-  const payloadFiles = [];
-  for (const file of batch.files) {
-    checkpoint();
-    payloadFiles.push({ ...file, buffer: await fs.readFile(file.path) });
-  }
+async function postBatch(context, config, payloadFiles, fields) {
   const { body, contentType } = buildMultipart(payloadFiles, fields);
   checkpoint();
   const startedAt = Date.now();
-  const label = `${batch.files.length} 个文件`;
+  const label = `${payloadFiles.length} 个文件`;
   const heartbeat = setInterval(() => {
     const elapsed = Math.round((Date.now() - startedAt) / 1000);
     log(`服务器仍在处理${label}，已等待 ${elapsed} 秒`);
@@ -604,18 +584,27 @@ async function postBatch(context, config, batch, fields) {
       headers: { 'content-type': contentType },
       data: body,
       timeout: 300_000,
+    }).catch(() => {
+      throw batchError('上传连接中断或超时，提交结果待核验。', 4);
     });
+    if (response.status() >= 400) {
+      throw batchError(`上传失败 HTTP ${response.status()}，提交结果待核验。`, 4);
+    }
     const text = await response.text();
     let parsed;
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new Error(`上传接口返回内容不是 JSON（HTTP ${response.status()}）：${redact(text.slice(0, 300))}`);
+      throw batchError('上传响应格式异常，请核验提交状态。', 5);
     }
-    if (response.status() >= 400 || (parsed?.retCode && parsed.retCode !== 'T200')) {
-      throw new Error(`上传失败 HTTP ${response.status()}（retCode=${parsed?.retCode ?? 'unknown'}）：${redact(JSON.stringify(parsed).slice(0, 500))}`);
+    if (parsed?.retCode && parsed.retCode !== 'T200') {
+      throw batchError('平台未返回成功回执，提交结果待核验。', 5);
     }
-    return parseImportResponse(parsed);
+    try {
+      return parseImportResponse(parsed);
+    } catch {
+      throw batchError('上传回执格式异常，提交结果待核验。', 5);
+    }
   } finally {
     clearInterval(heartbeat);
   }
@@ -641,7 +630,7 @@ async function fetchImportStatus(context, config, dates) {
   const body = await response.json().catch(() => undefined);
   if (body?.retCode !== 'T200') return undefined;
   const rows = body?.data?.data ?? body?.data?.records ?? body?.data;
-  return Array.isArray(rows) ? rows : [];
+  return Array.isArray(rows) ? rows : undefined;
 }
 
 function formatStatusRow(row) {
@@ -655,26 +644,6 @@ function formatStatusRow(row) {
     String(row.importStatus) === '1' ? '已上传' : '未上传',
     row.updateTime,
   ].filter(Boolean).join(' | ');
-}
-
-async function logImportStatus(context, config, dates) {
-  const values = [...new Set(dates.filter(Boolean))].sort();
-  if (values.length === 0) {
-    log('回读：未取得数据日期（文件名里没有 YYYYMMDD 时可加 --date），跳过状态核对。');
-    return;
-  }
-  const rows = await fetchImportStatus(context, config, values);
-  if (rows === undefined) {
-    log('回读：数据状态查询接口暂不可用，已以导入接口返回结果为准。');
-    return;
-  }
-  const pending = rows.filter((row) => String(row.importStatus) !== '1');
-  const monthly = rows.some((row) => String(row.dataType ?? '').includes('月度'));
-  log(`回读 ${values.join('、')}：当日共 ${rows.length} 条记录${monthly ? '（含月度账单）' : ''}，当前已上传 ${rows.length - pending.length} 条、其余 ${pending.length} 条未上传。`);
-  if (pending.length > 0) log('   以下数据项仍为未上传（可能是本次没有准备的数据项）：');
-  for (const row of pending.slice(0, 20)) {
-    log(`   未上传：${formatStatusRow(row)}`);
-  }
 }
 
 function shanghaiToday() {
@@ -710,87 +679,53 @@ async function runStatus(config, args) {
 
 async function runBatch(config, args) {
   const target = resolveTarget(args.unit);
-  const files = await collectBatchFiles(parseFileArguments(args.files));
-  const batches = planBatches(files);
   const sourceMap = buildSourceMap({ source: args.powerSource }, target.energyType);
   const fields = { personalDataTypeSourceMap: JSON.stringify(sourceMap) };
   if (args.summaryType === 'formal' || args.summaryType === 'temporary') {
     fields['customParams[summaryType]'] = args.summaryType === 'temporary' ? '2' : '1';
   }
 
-  log(`单元：${target.key} -> ${target.company}`);
-  if (args.powerSource) log(`原始功率预测数据来源：${args.powerSource}`);
-  log(`共 ${files.length} 个文件，分 ${batches.length} 批上传。`);
-
+  const directory = dataPath(path.resolve(rootDir, '../../.toolbox/batch-upload'));
+  const inspect = async () => reviewBatch({
+    directory,
+    retentionDays: (await uploadRetention(directory)) ?? null,
+    scope: [config.baseUrl, target.tenantId, fields],
+    paths: args.files,
+    date: args.date,
+  });
+  if (args.reviewOnly) {
+    const { review } = await inspect();
+    console.log(JSON.stringify(review));
+    return;
+  }
   const releaseLock = await acquireAuthLock(config, undefined, log, checkpoint);
   let browser;
   let context;
-  const succeeded = [];
-  const failed = [];
-  let completedBatches = 0;
-  const verifyCompletedBatches = async () => {
-    if (!args.verify || completedBatches === 0) return;
-    const reported = datesOf([...succeeded, ...failed]);
-    const uploadedFiles = batches.slice(0, completedBatches).flatMap(batch => batch.files);
-    await logImportStatus(context, config, reported.length > 0 ? reported : inferDatesFromNames(uploadedFiles, args.date));
-  };
   try {
+    const plan = await inspect();
+    const { review } = plan;
+    if (args.batchReview ? args.batchReview !== review.token : review.previous.length > 0) {
+      throw batchError('已有上传记录或文件发生变化。请重新确认，命令行请先用 --review-only 核对，再传 --batch-review。', 3);
+    }
+    const pruned = await saveBatchCleanup(plan);
+    if (pruned) log('已清理 ' + pruned + ' 条过期上传记录。');
+    if (review.invalid.length) log('跳过无效或重复文件，序号：' + review.invalid.join('、'));
     ({ browser, context } = await launchContext(config));
     await ensureLogin(context, config);
     const page = await context.newPage();
     checkpoint();
     await switchTenantForImport(page, config, target);
-
-    for (let index = 0; index < batches.length; index += 1) {
-      checkpoint();
-      const batch = batches[index];
-      log(`[${index + 1}/${batches.length}] 上传 ${batch.files.length} 个文件（${(batch.bytes / 1048576).toFixed(2)}MB）`);
-      for (const file of batch.files) log(`   ${path.basename(file.path)}`);
-      const result = await postBatch(context, config, batch, fields);
-      succeeded.push(...result.succeeded);
-      failed.push(...result.failed);
-      completedBatches += 1;
-      if (result.items.length === 0) {
-        // 网站前端把空数组当作“全部成功”，此时没有逐文件明细可展示。
-        succeeded.push(...batch.files.map(() => ({ date: '', dataType: '' })));
-        log('   接口未返回逐文件明细，无法确认逐文件结果，请核对网站数据状态。');
-        continue;
-      }
-      for (const item of result.succeeded) {
-        log(`   成功：${[item.date, item.dataType].filter(Boolean).join(' ')}`.trim());
-      }
-      for (const item of result.failed) {
-        log(`   失败：${[item.date, item.dataType, item.detail].filter(Boolean).join(' ')}`);
-      }
-      if (result.items.length < batch.files.length) {
-        log(`   提示：本批返回 ${result.items.length} 条结果，少于提交的 ${batch.files.length} 个文件，请核对网站下拉框中的明细。`);
-      }
-    }
-
     await saveAuthState(context, config);
-    await verifyCompletedBatches();
-  } catch (error) {
-    if (error instanceof TaskCancelled) {
-      await verifyCompletedBatches();
-      throw error;
-    }
-    // 前几批可能已经入库：把已完成批次和成功文件数带进错误，避免用户全量重传造成重复数据。
-    throw new Error(
-      `${safeErrorMessage(error)}（已完成 ${completedBatches}/${batches.length} 批、`
-      + `成功 ${succeeded.length} 个文件，请勿重复上传已成功的文件）`,
-    );
+    await uploadReviewed(plan, {
+      sources: sourceMap, checkpoint, log,
+      post: payload => postBatch(context, config, payload, fields),
+      fetchStatus: dates => fetchImportStatus(context, config, dates),
+    });
   } finally {
-    log(`上传进度：已完成 ${completedBatches}/${batches.length} 批，成功 ${succeeded.length} 个文件，失败 ${failed.length} 个文件。`);
     await context?.close().catch(() => {});
     await browser?.close().catch(() => {});
     await releaseLock();
   }
-
-  if (failed.length > 0) {
-    const detail = failed.slice(0, 10).map((item) => `${item.date || '未知日期'} ${item.detail}`).join('；');
-    throw new Error(`有 ${failed.length} 个文件导入失败：${detail}`);
-  }
-  log(`全部上传完成：成功 ${succeeded.length} 个文件。`);
 }
 
 async function loginOnly(config) {
@@ -811,6 +746,9 @@ async function loginOnly(config) {
 
 async function main() {
   const args = parseArgs(process.argv);
+  if ((args.reviewOnly || args.batchReview) && args.mode !== 'batch') {
+    throw new Error('上传核对参数仅适用于 --batch。');
+  }
   const config = await loadConfig(args);
 
   if (args.mode === 'login') {
@@ -861,5 +799,5 @@ main().catch((error) => {
   }
   const detail = error?.stack || error?.message || String(error);
   console.error(redact(detail).split('\nCall log:')[0]);
-  process.exitCode = 1;
+  process.exitCode = error.batchExit ?? 1;
 });
