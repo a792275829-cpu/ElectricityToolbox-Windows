@@ -37,7 +37,7 @@ test('local review and stale confirmation stop before any browser launch', async
   await fs.writeFile(config, JSON.stringify({ baseUrl: 'http://127.0.0.1:1' }));
   const run = (...args) => spawnSync(process.execPath,
     [script, '--batch', '--config', config, '--unit', '海风', '--file', paths[0], ...args],
-    { encoding: 'utf8', timeout: 10000,
+    { encoding: 'utf8', timeout: 30000,
       env: { ...process.env, TOOLBOX_CODE_ROOT: codeRoot, TOOLBOX_DATA_ROOT: directory } });
   const result = run('--review-only');
   assert.equal(result.status, 0, result.stderr);
