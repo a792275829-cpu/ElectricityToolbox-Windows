@@ -11,6 +11,9 @@ from typing import Any, Iterable
 from xml.etree import ElementTree
 
 from gd_power_report.workbook_reader import cached_workbook, load_workbook, reuse_workbook_inputs
+from gd_power_report.workbook_reader import sheet_timeline_cache
+from toolbox_native_domain import backend_mode, invoke, with_native_session
+from toolbox_native_excel import native_session_ready
 from openpyxl.cell.cell import MergedCell
 from openpyxl.styles.colors import COLOR_INDEX
 from openpyxl.utils import get_column_letter, range_boundaries
@@ -259,6 +262,66 @@ def _day_ahead_energy_metrics(workbook: Any) -> tuple[float | None, float | None
     return metrics["long_term_energy_price"], metrics["electricity_fee"]
 
 
+def _realtime_energy_totals(sheet: Any) -> tuple[float | None, float | None]:
+    timeline = _native_timeline(sheet)
+    if timeline is None:
+        _, realtime_range = _reference_appendix_ranges(sheet)
+    else:
+        _, realtime_range = timeline["ranges"]
+    _, start, _, end = range_boundaries(realtime_range)
+    if timeline is not None and "realtime_energy_rows" in timeline:
+        rows = timeline["realtime_energy_rows"]
+        if rows is None:
+            return None, None
+        thermal, renewable = rows
+    else:
+        labels = ("分公司火电", "分公司新能源")
+        matches = {label: [] for label in labels}
+        for row in range(start, end + 1):
+            label = _normalized_label(sheet.cell(row, 1).value)
+            if label in matches:
+                matches[label].append(row)
+        if any(len(matches[label]) != 1 for label in labels):
+            return None, None
+        thermal, renewable = (matches[label][0] for label in labels)
+    if backend_mode() == "rust":
+        top = max(1, start - 3)
+        width = min(int(sheet.max_column or 1), 80)
+        totals = invoke("market_payload", "realtime_energy", {
+            **_recap_grid(sheet, top, thermal, width), "first_child": start - top,
+            "values": [_recap_values(sheet, row, width) for row in (thermal, renewable)],
+        })
+        if totals is not None:
+            return _number(totals[0]), _number(totals[1])
+
+    energy_column = _find_header_column_by_hierarchy(
+        sheet, "实时", ("电量",), before_row=thermal, after_row=start
+    )
+    if energy_column is None:
+        return None, None
+    price_column = None
+    for label in _REALTIME_ALIASES["net_price"]:
+        price_column = _find_standalone_header_column(sheet, label, before_row=thermal)
+        if price_column is not None:
+            break
+    total_energy = 0.0
+    total_amount = 0.0
+    for row in (thermal, renewable):
+        energy = _number(sheet.cell(row, energy_column).value)
+        if energy is None:
+            return None, None
+        if abs(energy) < 1e-9:
+            continue
+        price = _number(sheet.cell(row, price_column).value) if price_column is not None else None
+        if price is None:
+            return None, None
+        total_energy += energy
+        total_amount += energy * price
+    if abs(total_energy) >= 1e-9:
+        return total_amount / total_energy, total_amount / 1000
+    return None, None
+
+
 def _energy_comparison_metrics(
     workbook: Any,
     realtime_day_ahead_workbook: Any | None = None,
@@ -270,49 +333,7 @@ def _energy_comparison_metrics(
     realtime_fee = None
     if ENERGY_METRICS_SHEET_NAME in workbook.sheetnames:
         sheet = workbook[ENERGY_METRICS_SHEET_NAME]
-        _, realtime_range = _appendix_ranges(sheet)
-        _, start, _, end = range_boundaries(realtime_range)
-        labels = ("分公司火电", "分公司新能源")
-        rows = {
-            label: [row for row in range(start, end + 1)
-                    if _normalized_label(sheet.cell(row, 1).value) == label]
-            for label in labels
-        }
-        summary_row = rows[labels[0]][0] if len(rows[labels[0]]) == 1 else None
-        energy_column = (
-            _find_header_column_by_hierarchy(
-                sheet, "实时", ("电量",), before_row=summary_row, after_row=start
-            ) if summary_row is not None else None
-        )
-        price_column = None
-        if summary_row is not None:
-            for label in ("电能电价", "电能均价", "电能量均价（不含容量/机制）"):
-                price_column = _find_standalone_header_column(sheet, label, before_row=summary_row)
-                if price_column is not None:
-                    break
-        complete = all(len(rows[label]) == 1 for label in labels)
-        realtime_energy_parts = [
-            _number(sheet.cell(rows[label][0], energy_column).value)
-            if complete and energy_column is not None else None for label in labels
-        ]
-        realtime_price_parts = [
-            _number(sheet.cell(rows[label][0], price_column).value)
-            if complete and price_column is not None else None for label in labels
-        ]
-        if all(energy is not None for energy in realtime_energy_parts):
-            realtime_energy = 0.0
-            realtime_amount = 0.0
-            for energy, price in zip(realtime_energy_parts, realtime_price_parts):
-                if abs(energy) < 1e-9:
-                    continue
-                if price is None:
-                    break
-                realtime_energy += energy
-                realtime_amount += energy * price
-            else:
-                if abs(realtime_energy) >= 1e-9:
-                    realtime_price = realtime_amount / realtime_energy
-                    realtime_fee = realtime_amount / 1000
+        realtime_price, realtime_fee = _realtime_energy_totals(sheet)
     realtime_day_ahead_price = None
     realtime_day_ahead_fee = None
     if realtime_day_ahead_workbook is not None:
@@ -936,6 +957,9 @@ def _find_header_column(sheet: Any, marker: str, *, max_row: int = 12, max_colum
 
 
 def _find_company_summary_row(sheet: Any) -> int | None:
+    timelines = sheet_timeline_cache()
+    if timelines and sheet in timelines and backend_mode() != "python" and "day_summary" in timelines[sheet]:
+        return timelines[sheet]["day_summary"]
     for row in range(1, min(int(sheet.max_row or 1), 80) + 1):
         label = _normalized_label(sheet.cell(row, 1).value)
         if label == "新能源":
@@ -1090,6 +1114,75 @@ def _find_standalone_header_column(
     return None
 
 
+_RECAP_HEADERS = {
+    "energy": ("日前出清", ("电量",), False),
+    "price": ("日前出清", ("电价",), False),
+    "deviation": ("日前偏差", ("电量",), False),
+    "price_energy": ("日前出清", ("电量",), True),
+    "electricity_fee": ("当日合计", ("电能电费", "电能量电费"), True),
+    "capacity_fee": ("当日合计", ("容量电费",), True),
+    "margin": ("日前偏差", ("边际贡献",), False),
+    "long_term_energy": ("中长期", ("电量",), True),
+    "long_term_margin": ("中长期", ("边际贡献", "边际收益"), True),
+}
+
+
+def _recap_label(cell):
+    if isinstance(cell, MergedCell):
+        return None
+    value = cell.value
+    if value in (None, "") or isinstance(value, date):
+        return ""
+    if isinstance(value, str) and value.strip()[:1].isdigit() and _as_date(value) is not None:
+        return ""
+    # A nonempty parent containing only spaces, False or 0 still blocks a standalone fee.
+    return _normalized_label(value) or " "
+
+
+def _recap_grid(sheet, start, stop, width):
+    """Bounded, zero-based snapshot. stop is the first excluded worksheet row."""
+    grid = [
+        [_recap_label(c) for c in row]
+        for row in sheet.iter_rows(min_row=start, max_row=stop - 1, min_col=1, max_col=width)
+    ] if stop > start else []
+    ranges = []
+    for merged in sheet.merged_cells.ranges:
+        if merged.min_row >= stop or merged.max_row < start or merged.min_col > width:
+            continue
+        if merged.min_row < start:
+            # The original anchor can precede the three-row hierarchy lookback.
+            anchor = _recap_label(sheet.cell(merged.min_row, merged.min_col))
+            grid[0][merged.min_col - 1] = anchor
+        ranges.append((max(0, merged.min_row - start), merged.min_col - 1,
+                       merged.max_row - start, merged.max_col - 1))
+    return {"grid": grid, "ranges": ranges}
+
+
+def _recap_values(sheet, row, width):
+    values = []
+    for col in range(1, width + 1):
+        value = _number(sheet.cell(row, col).value)
+        # Nonfinite text remains distinguishable from missing data on non-fee columns.
+        values.append(str(value) if value is not None and not isfinite(value) else value)
+    return values
+
+
+def _native_day_metrics(sheet, summary_row):
+    mode = backend_mode()
+    if mode == "python":
+        return None
+    width = min(int(sheet.max_column or 1), 80)
+    if mode == "auto" and width * (summary_row - 1) < (150 if native_session_ready() else 5_000):
+        return None
+    metrics = invoke("market_payload", "day_metrics", {
+        **_recap_grid(sheet, 1, summary_row, width),
+        "queries": _RECAP_HEADERS, "values": _recap_values(sheet, summary_row, width),
+    })
+    if metrics is not None:
+        return {key: _number(value) for key, value in metrics.items()}
+    return None
+
+
 def _day_ahead_summary_metrics(sheet: Any) -> dict[str, Any]:
     """Read company day-ahead KPIs from labelled recap headers, not offsets."""
 
@@ -1111,32 +1204,34 @@ def _day_ahead_summary_metrics(sheet: Any) -> dict[str, Any]:
         }
 
     # One header scan serves every KPI lookup instead of ~11 full rescan passes.
+    metrics = _native_day_metrics(sheet, summary_row)
+    if metrics is not None:
+        return metrics
     lookup = _header_column_lookup(sheet, summary_row)
+    columns = {key: lookup(*query) for key, query in _RECAP_HEADERS.items()}
 
-    def value(
-        parent: str, *children: str, meaningful: bool = False, exact_parent: bool = False
-    ) -> float | None:
-        column = lookup(parent, children, exact_parent)
+    def value(key: str, *, meaningful: bool = False) -> float | None:
+        column = columns[key]
         if column is None:
             return None
         parser = _meaningful_number if meaningful else _number
         number = parser(sheet.cell(summary_row, column).value)
-        if exact_parent and number is not None and not isfinite(number):
+        if _RECAP_HEADERS[key][2] and number is not None and not isfinite(number):
             return None
         return number
 
-    energy = value("日前出清", "电量", meaningful=True)
-    energy_price = value("日前出清", "电价", meaningful=True)
-    deviation_energy = value("日前偏差", "电量")
+    energy = value("energy", meaningful=True)
+    energy_price = value("price", meaningful=True)
+    deviation_energy = value("deviation")
     # All day-ahead price entry points use these fees and this recap row's
     # clearing energy. Explicit price caches and legacy quantity/price models
     # cannot substitute for a missing input.
-    price_energy = value("日前出清", "电量", exact_parent=True)
+    price_energy = value("price_energy")
     if price_energy == 0:
         price_energy = None
-    electricity_fee = value("当日合计", "电能电费", "电能量电费", exact_parent=True)
-    capacity_total_column = lookup("当日合计", ("容量电费",), True)
-    capacity_fee = value("当日合计", "容量电费", exact_parent=True)
+    electricity_fee = value("electricity_fee")
+    capacity_total_column = columns["capacity_fee"]
+    capacity_fee = value("capacity_fee")
     if capacity_total_column is None:
         standalone_capacity_column = _find_standalone_header_column(
             sheet, "容量电费", before_row=summary_row,
@@ -1168,9 +1263,9 @@ def _day_ahead_summary_metrics(sheet: Any) -> dict[str, Any]:
         "electricity_fee": electricity_fee,
         "capacity_fee": capacity_fee,
         "deviation": deviation_energy,
-        "margin": value("日前偏差", "边际贡献"),
-        "long_term_energy": value("中长期", "电量", exact_parent=True),
-        "long_term_margin": value("中长期", "边际贡献", "边际收益", exact_parent=True),
+        "margin": value("margin"),
+        "long_term_energy": value("long_term_energy"),
+        "long_term_margin": value("long_term_margin"),
         "day_total_energy_price": long_term_energy_price,
         "day_total_capacity_price": capacity_energy_price,
     }
@@ -1305,6 +1400,7 @@ def _comparison_day_ahead_profit(workbook: Any) -> float | None:
     return _legacy_quick_report_profit(workbook)
 
 
+@with_native_session
 @reuse_workbook_inputs
 def parse_day_ahead_comparison_workbook(path: str | Path) -> dict[str, Any]:
     """Read D company day-ahead summary metrics for D+1 comparisons."""
@@ -1328,7 +1424,7 @@ def parse_day_ahead_comparison_workbook(path: str | Path) -> dict[str, Any]:
         sheet,
     )
     comparison_metrics = _day_ahead_summary_metrics(sheet)
-    recap_metrics = _day_ahead_summary_metrics(recap_sheet)
+    recap_metrics = comparison_metrics if recap_sheet is sheet else _day_ahead_summary_metrics(recap_sheet)
     energy = comparison_metrics["energy"] or recap_metrics["energy"]
     capacity_energy_price = recap_metrics["capacity_energy_price"]
     report_date = infer_day_ahead_comparison_date(source)
@@ -1410,6 +1506,15 @@ def _operations(workbook: Any) -> dict[str, str]:
     if "基础信息" not in workbook.sheetnames:
         return {}
     sheet = workbook["基础信息"]
+    limit = min(int(sheet.max_row or 1), 150)
+    if backend_mode() == "rust":
+        rows = [
+            [str(cell.value or "").strip() for cell in row]
+            for row in sheet.iter_rows(min_row=1, max_row=limit, min_col=1, max_col=3)
+        ]
+        result = invoke("market_payload", "report_operations", {"rows": rows})
+        if result is not None:
+            return result
     plant_names = {
         "汕头": "汕头厂",
         "汕头厂": "汕头厂",
@@ -1423,7 +1528,7 @@ def _operations(workbook: Any) -> dict[str, str]:
     groups: dict[str, list[tuple[str, str]]] = {plant: [] for plant in set(plant_names.values())}
     current_plant: str | None = None
     set_numbers = "一二三四五六七八九十"
-    for row in range(1, min(int(sheet.max_row or 1), 150) + 1):
+    for row in range(1, limit + 1):
         plant_label = str(sheet.cell(row, 1).value or "").strip()
         if plant_label in plant_names:
             current_plant = plant_names[plant_label]
@@ -1686,6 +1791,62 @@ def _reported_unit_profits(
     return values
 
 
+_STRATEGY_UNITS = {
+    "汕头厂": ("#1机组", "#2机组", "#3机组"),
+    "海门厂": (
+        "#1机组", "#2机组", "#3机组", "#4机组", "#5机组", "#6机组",
+    ),
+    "东莞厂": ("一套机组", "二套机组", "三套机组", "四套机组"),
+}
+
+
+def _profit_cell(value):
+    if value is None or (isinstance(value, str) and value.strip() in {"", "/", "／"}):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        return "invalid"
+    return float(value)
+
+
+def _native_strategy_profits(sheet, start, summary_row, end):
+    mode = backend_mode()
+    if mode == "python" or (mode == "auto" and not native_session_ready()):
+        return None
+    width = min(int(sheet.max_column or 1), 80)
+    if mode == "auto" and width * (summary_row - start) < 128:
+        return None
+    grid = _recap_grid(sheet, start, summary_row, width)
+    candidates = sorted({col for row in grid["grid"] for col, text in enumerate(row, 1)
+                         if text == "边际贡献"})
+    names = {name for plant in _STRATEGY_UNITS for name in (plant, plant.removesuffix("厂"))}
+    rows = []
+    for row in range(summary_row + 1, end + 1):
+        name = _normalized_label(_merged_header_value(sheet, row, 1))
+        if name in names:
+            unit = _normalized_label(sheet.cell(row, 2).value)
+            values = {str(c): _profit_cell(sheet.cell(row, c).value) for c in candidates}
+            rows.append((name, unit, values))
+    return invoke("market_payload", "strategy_profits", {
+        **grid, "orders": _STRATEGY_UNITS, "rows": rows,
+    })
+
+
+def _reference_profit_column(sheet, start, summary_row):
+    columns = set()
+    for row in range(start, summary_row):
+        for column in range(1, min(int(sheet.max_column or 1), 80) + 1):
+            if _normalized_label(sheet.cell(row, column).value) != "边际贡献":
+                continue
+            if any(
+                _normalized_label(_merged_header_value(sheet, parent_row, column))
+                .replace("(", "（").replace(")", "）")
+                in {"日前偏差", "日前偏差（较中长期）"}
+                for parent_row in range(max(start, row - 3), row)
+            ):
+                columns.add(column)
+    return columns.pop() if len(columns) == 1 else None
+
+
 def _sync_strategy_profits(
     strategies: list[dict[str, str]], sheet: Any, report_date: date
 ) -> list[dict[str, str]]:
@@ -1696,6 +1857,8 @@ def _sync_strategy_profits(
     or ambiguous data leaves the original sentence intact instead of assigning
     values by row position.
     """
+    if not strategies:
+        return strategies
     day_range, _ = _appendix_ranges(sheet)
     _, start, _, end = range_boundaries(day_range)
     if _as_date(sheet.cell(start, 1).value) != report_date:
@@ -1709,28 +1872,13 @@ def _sync_strategy_profits(
     ):
         return strategies
 
-    columns = set()
-    for row in range(start, summary_row):
-        for column in range(1, min(int(sheet.max_column or 1), 80) + 1):
-            if _normalized_label(sheet.cell(row, column).value) != "边际贡献":
-                continue
-            if any(
-                _normalized_label(_merged_header_value(sheet, parent_row, column))
-                .replace("(", "（").replace(")", "）")
-                in {"日前偏差", "日前偏差（较中长期）"}
-                for parent_row in range(max(start, row - 3), row)
-            ):
-                columns.add(column)
-    if len(columns) != 1:
+    profits = _native_strategy_profits(sheet, start, summary_row, end)
+    if profits is None:
+        profit_column = _reference_profit_column(sheet, start, summary_row)
+        if profit_column is None:
+            return strategies
+    elif not profits:
         return strategies
-    profit_column = columns.pop()
-    unit_orders = {
-        "汕头厂": ("#1机组", "#2机组", "#3机组"),
-        "海门厂": (
-            "#1机组", "#2机组", "#3机组", "#4机组", "#5机组", "#6机组",
-        ),
-        "东莞厂": ("一套机组", "二套机组", "三套机组", "四套机组"),
-    }
     amount_pattern = r"[+-]?\d+(?:\.\d+)?\s*万元"
     sentence_pattern = re.compile(
         r"(?:^|(?<=[。；;]))\s*各机组(?:日前(?:偏差)?)?收益(?:分别)?为[：:]?\s*"
@@ -1739,7 +1887,7 @@ def _sync_strategy_profits(
     )
     result = []
     for strategy in strategies:
-        expected_units = unit_orders.get(strategy["plant"])
+        expected_units = _STRATEGY_UNITS.get(strategy["plant"])
         matches = list(sentence_pattern.finditer(strategy["text"]))
         if expected_units is None or len(matches) != 1:
             result.append(strategy)
@@ -1749,20 +1897,20 @@ def _sync_strategy_profits(
         if not 0 < len(amounts) <= len(expected_units):
             result.append(strategy)
             continue
-        values = _reported_unit_profits(
-            sheet, strategy["plant"], expected_units, profit_column, summary_row, end
-        )
-        if values is None:
-            result.append(strategy)
-            continue
         reported_units = expected_units[: len(amounts)]
-        # 句中金额数少于表内可核对机组、对应机组缺值，或表内还有句中未体现的数值时，
-        # 都不猜测金额与机组的对应关系。
-        if any(unit not in values for unit in reported_units) or any(
-            unit in values for unit in expected_units[len(amounts):]
-        ):
-            result.append(strategy)
-            continue
+        if profits is not None:
+            ordered = profits.get(strategy["plant"], [])
+            if len(ordered) != len(amounts):
+                result.append(strategy)
+                continue
+            values = dict(zip(reported_units, ordered, strict=True))
+        else:
+            values = _reported_unit_profits(
+                sheet, strategy["plant"], expected_units, profit_column, summary_row, end
+            )
+            if values is None or set(values) != set(reported_units):
+                result.append(strategy)
+                continue
         replacement = match["amounts"]
         for amount, unit in reversed(list(zip(amounts, reported_units))):
             replacement = (
@@ -1774,6 +1922,46 @@ def _sync_strategy_profits(
             "text": strategy["text"][:match.start("amounts")] + replacement
             + strategy["text"][match.end("amounts"):],
         })
+    return result
+
+
+def _native_timeline(sheet):
+    mode = backend_mode()
+    if mode == "python" or (mode == "auto" and not native_session_ready()):
+        return None
+    cache = sheet_timeline_cache()
+    if cache is not None and sheet in cache:
+        return cache[sheet]
+    # Read instantiated cells only. Calling sheet.cell on a blank rectangle
+    # would grow the worksheet and change max_row for subsequent consumers.
+    cells = getattr(sheet, "_cells", None)
+    if not isinstance(cells, dict):
+        return None
+    rows = []
+    # Last possible day title is 299, followed by the 60-row minimum,
+    # a 100-row paragraph search, 12 title rows and a 60-row realtime scan.
+    for row in range(1, 541):
+        first = cells.get((row, 1))
+        value = first.value if first is not None else None
+        present = value not in (None, "")
+        if not present and not any((c := cells.get((row, col))) is not None and c.value not in (None, "")
+                                   for col in range(2, 18)):
+            continue
+        fmt = str(first.number_format or "") if present else ""
+        title = 1 if "分公司日前出清复盘" in fmt else 2 if "分公司实时出清复盘" in fmt else 0
+        text = str(value or "")
+        pair = [None, None]
+        if row <= 300 and ":" in text:
+            for i in (0, 1):
+                cell = cells.get((row, i + 2))
+                number = _number(cell.value) if cell is not None else None
+                if number is not None and not isfinite(number):
+                    return None
+                pair[i] = number
+        rows.append([row, text, _as_date(value) is not None, title, True, *pair])
+    result = invoke("market_payload", "report_timeline", {"rows": rows})
+    if result is not None and cache is not None:
+        cache[sheet] = result
     return result
 
 
@@ -1795,6 +1983,10 @@ def _time_rows(sheet: Any) -> list[int]:
 
 
 def _series(sheet: Any, energy_column: int, price_column: int) -> dict[str, list[Any] | bool]:
+    if (energy_column, price_column) == (2, 3):
+        timeline = _native_timeline(sheet)
+        if timeline is not None:
+            return {k: v.copy() if isinstance(v, list) else v for k, v in timeline["series"].items()}
     labels = [f"{hour}:00" for hour in range(24)]
     energy: list[float | None] = []
     price: list[float | None] = []
@@ -1842,6 +2034,25 @@ def _must_run_capacity(workbook: Any | None) -> float | None:
     labels = {"必开总容量", "必开机组容量"}
     max_row = min(int(sheet.max_row or 1), 200)
     max_column = min(int(sheet.max_column or 1), 50)
+    mode = backend_mode()
+    cells = getattr(sheet, "_cells", None)
+    scan_size = max_row * max_column
+    if isinstance(cells, dict) and (
+        mode == "rust" or (mode == "auto" and scan_size >= 1_000
+                           and len(cells) <= scan_size // 4 and native_session_ready())
+    ):
+        entries = []
+        for (row, column), cell in cells.items():
+            value = cell.value
+            if row > max_row or column > max_column or value in (None, ""):
+                continue
+            if isinstance(value, str) and "必" in value and "开" in value:
+                entries.append((row, column, value))
+            elif (number := _number(value)) is not None:
+                entries.append((row, column, number if isfinite(number) else str(number)))
+        result = invoke("market_payload", "must_run_capacity", {"cells": entries})
+        if result is not None:
+            return _number(result["capacity"])
     for row in range(1, max_row + 1):
         for column in range(1, max_column + 1):
             if _normalized_label(sheet.cell(row, column).value) not in labels:
@@ -2059,6 +2270,64 @@ def _find_summary_row(sheet: Any, labels: set[str], start: int, end: int, value_
     return start
 
 
+_REALTIME_HEADERS = {
+    "energy": ("实时", ("电量",), False),
+    "price": ("实时", ("电价",), False),
+    "day_price": ("日前", ("电价",), False),
+    "deviation": ("实时偏差", ("电量",), False),
+    "income": ("实时偏差", ("收益",), False),
+    "actual_deviation": ("实际上网偏差", ("电量",), False),
+    "actual_income": ("实际上网偏差", ("收益",), False),
+}
+_REALTIME_ALIASES = {
+    "net_price": ("电能电价", "电能均价", "电能量均价（不含容量/机制）"),
+    "total_price": ("综合电价",),
+}
+
+
+def _realtime_summary_metrics(sheet):
+    timeline = _native_timeline(sheet)
+    if timeline is not None:
+        realtime_range = timeline["ranges"][1]
+    else:
+        _, realtime_range = _reference_appendix_ranges(sheet)
+    _, start, _, end = range_boundaries(realtime_range)
+    if timeline is not None and "realtime_summary" in timeline:
+        row = timeline["realtime_summary"]
+    else:
+        row = next((r for r in range(start, end + 1)
+                    if _normalized_label(sheet.cell(r, 1).value) in {"分公司火电", "分公司"}), None)
+    if row is None:
+        return dict.fromkeys((*_REALTIME_HEADERS, *_REALTIME_ALIASES))
+    if timeline is not None:
+        top = max(1, start - 3)
+        width = min(int(sheet.max_column or 1), 80)
+        metrics = invoke("market_payload", "realtime_metrics", {
+            **_recap_grid(sheet, top, row, width), "first_child": start - top,
+            "values": _recap_values(sheet, row, width),
+            "queries": _REALTIME_HEADERS, "aliases": _REALTIME_ALIASES,
+        })
+        if metrics is not None:
+            return {key: _number(value) for key, value in metrics.items()}
+
+    metrics = {}
+    for key, (parent, children, exact) in _REALTIME_HEADERS.items():
+        column = _find_header_column_by_hierarchy(
+            sheet, parent, children, before_row=row, after_row=start, exact_parent=exact,
+        )
+        parser = _meaningful_number if key in ("energy", "price", "day_price") else _number
+        metrics[key] = parser(sheet.cell(row, column).value) if column is not None else None
+    for key, aliases in _REALTIME_ALIASES.items():
+        metrics[key] = None
+        for label in aliases:
+            column = _find_standalone_header_column(sheet, label, before_row=row)
+            if column is not None:
+                metrics[key] = _number(sheet.cell(row, column).value)
+                if metrics[key] is not None:
+                    break
+    return metrics
+
+
 def _summary_cards(
     sheet: Any,
     series: dict[str, Any],
@@ -2068,70 +2337,17 @@ def _summary_cards(
 ) -> list[dict[str, Any]]:
     energy_metrics = energy_metrics or {}
     if realtime:
-        _, realtime_range = _appendix_ranges(sheet)
-        _, start, _, end = range_boundaries(realtime_range)
-        row = next(
-            (
-                candidate
-                for candidate in range(start, end + 1)
-                if _normalized_label(sheet.cell(candidate, 1).value)
-                in {"分公司火电", "分公司"}
-            ),
-            None,
-        )
-
-        def value(parent: str, child: str, *, meaningful: bool = False) -> float | None:
-            if row is None:
-                return None
-            column = _find_header_column_by_hierarchy(
-                sheet,
-                parent,
-                (child,),
-                before_row=row,
-                after_row=start,
-            )
-            if column is None:
-                return None
-            return (_meaningful_number if meaningful else _number)(sheet.cell(row, column).value)
-
-        def standalone(label: str) -> float | None:
-            if row is None:
-                return None
-            column = _find_standalone_header_column(sheet, label, before_row=row)
-            return _number(sheet.cell(row, column).value) if column is not None else None
-
-        def standalone_any(*labels: str) -> float | None:
-            for label in labels:
-                candidate = standalone(label)
-                if candidate is not None:
-                    return candidate
-            return None
-
-        energy = value("实时", "电量", meaningful=True)
-        price = value("实时", "电价", meaningful=True)
-        day_ahead_price = value("日前", "电价", meaningful=True)
-        price_delta = (
-            price - day_ahead_price
-            if price is not None and day_ahead_price is not None
-            else None
-        )
+        metrics = _realtime_summary_metrics(sheet)
         return [
-            _card("实时出清电量", energy, "万千瓦时"),
-            _card("实时加权均价", price, "元/兆瓦时", delta=price_delta),
-            _card(
-                "电能电价",
-                standalone_any(
-                    "电能电价",
-                    "电能均价",
-                    "电能量均价（不含容量/机制）",
-                ),
-                "元/兆瓦时",
-            ),
-            _card("含容量综合电价", standalone("综合电价"), "元/兆瓦时"),
-            _card("实时较日前偏差电量", value("实时偏差", "电量"), "万千瓦时"),
-            _card("实时偏差收益", value("实时偏差", "收益"), "万元"),
-            _card("实际上网偏差电量", value("实际上网偏差", "电量"), "万千瓦时"),
-            _card("实际上网偏差收益", value("实际上网偏差", "收益"), "万元"),
+            _card("实时出清电量", metrics["energy"], "万千瓦时"),
+            _card("实时加权均价", metrics["price"], "元/兆瓦时",
+                  delta=_difference(metrics["price"], metrics["day_price"])),
+            _card("电能电价", metrics["net_price"], "元/兆瓦时"),
+            _card("含容量综合电价", metrics["total_price"], "元/兆瓦时"),
+            _card("实时较日前偏差电量", metrics["deviation"], "万千瓦时"),
+            _card("实时偏差收益", metrics["income"], "万元"),
+            _card("实际上网偏差电量", metrics["actual_deviation"], "万千瓦时"),
+            _card("实际上网偏差收益", metrics["actual_income"], "万元"),
         ]
 
     metrics = _day_ahead_summary_metrics(sheet)
@@ -2195,6 +2411,13 @@ def _day_appendix_model(sheet: Any, day_range: str, theme_colors: list[str]) -> 
 
 
 def _appendix_ranges(sheet: Any) -> tuple[str, str]:
+    timeline = _native_timeline(sheet)
+    if timeline is not None:
+        return tuple(timeline["ranges"])
+    return _reference_appendix_ranges(sheet)
+
+
+def _reference_appendix_ranges(sheet: Any) -> tuple[str, str]:
     time_rows = _time_rows(sheet)
     first_time_row = min(time_rows) if time_rows else 68
 
@@ -2303,6 +2526,7 @@ def parse_realtime_report_workbook_for_date(
     return parse_daily_report_workbook(source, sheet_name=selected.title)
 
 
+@with_native_session
 @reuse_workbook_inputs
 def parse_daily_report_workbook(
     path: str | Path,

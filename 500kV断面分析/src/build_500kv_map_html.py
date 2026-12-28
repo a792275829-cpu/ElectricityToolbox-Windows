@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+from array import array
 import html
 import json
 import math
@@ -23,6 +25,8 @@ from src.analyze_500kv_section_gaps import (
 from src.classify_500kv_nodes import topology_inventory
 from src.node_city_catalog import NODE_CITY, city_pair_label, price_hierarchy
 from src.region_curve_view import VIEW_HTML, view_assets
+from toolbox_native_domain import backend_mode, invoke, with_native_session
+from toolbox_native_excel import native_session_ready
 
 
 REGION_CENTERS = {
@@ -188,6 +192,7 @@ DIAGRAM_PADDING_X = 92
 DIAGRAM_PADDING_Y = 50
 
 
+@with_native_session
 def build_map_html(
     topology_path: Path,
     original_price_path: Path,
@@ -220,7 +225,9 @@ def build_map_html(
         interval_details = _analysis_records(analysis_data["interval_details"])
         group_summary = _analysis_records(analysis_data["group_summary"])
     topology_nodes = sorted({edge.a for edge in edges} | {edge.b for edge in edges})
-    matched_rows = match_price_rows(topology_nodes, price_rows)
+    curve_names, connected_names = topology_inventory(topology_path)
+    all_matches = match_price_rows(dict.fromkeys([*topology_nodes, *curve_names]), price_rows)
+    matched_rows = {name: all_matches[name] for name in topology_nodes if name in all_matches}
     node_regions = _parse_node_regions(topology_path)
     for edge in edges:
         inferred_region = TOPOLOGY_GROUP_REGIONS.get(edge.group)
@@ -273,11 +280,10 @@ def build_map_html(
     }
     nodes = _build_node_payloads(topology_nodes, node_regions, coordinates, matched_rows, time_headers, blocked_nodes)
     regions = _build_region_payloads(nodes)
-    curve_names, connected_names = topology_inventory(topology_path)
     curve_regions = price_hierarchy(curve_names, node_cities or None)
     administrative = {name: (region["name"], city["name"])
                       for region in curve_regions for city in region["cities"] for name in city["nodes"]}
-    curve_rows = match_price_rows(curve_names, price_rows)
+    curve_rows = all_matches
     curve_nodes = [{"name": name, "region": administrative[name][0], "city": administrative[name][1],
                     "connected": name in connected_names,
                     "prices": [curve_rows[name]["prices"].get(t) for t in time_headers] if name in curve_rows else []}
@@ -659,6 +665,56 @@ def _build_flow_directions(
     if not edges or not matched_rows or not time_headers:
         return {}
 
+    edges = list(edges)
+    mode = backend_mode()
+    threshold = 5_000 if native_session_ready() else 60_000
+    if (mode == "rust" or mode == "auto" and len(edges) * len(time_headers) >= threshold) and (
+        len(set(time_headers)) == len(time_headers)
+    ):
+        native = _native_flows(edges, matched_rows, time_headers)
+        if native is not None:
+            return native
+    return _reference_flows(edges, matched_rows, time_headers)
+
+
+def _native_flows(edges, matched_rows, times):
+    # Windows x64 little-endian f64. Send each node once, regardless of its degree.
+    usable = [e for e in edges if matched_rows.get(e.a) and matched_rows.get(e.b)]
+    if not usable:
+        return {}
+    nodes = dict.fromkeys(name for e in usable for name in (e.a, e.b))
+    prices = array("d")
+    for index, name in enumerate(nodes):
+        nodes[name] = index
+        row = matched_rows[name]["prices"]
+        for t in times:
+            value = row.get(t)
+            if isinstance(value, (int, float)):
+                if not math.isfinite(value):
+                    return None
+                prices.append(value)
+            else:
+                prices.append(math.nan)
+    flows = invoke("sections", "map_flows", dict(
+        times=times, nodes=list(nodes), minimum=MIN_SECTION_INTERVALS,
+        edges=[[nodes[e.a], nodes[e.b]] for e in usable],
+        prices=base64.b64encode(prices).decode("ascii"),
+    ))
+    if flows is None:
+        return None
+    result = {}
+    for e, (series, directions) in zip(usable, flows, strict=True):
+        if directions:
+            names = {"1": f"{e.a}->{e.b}", "2": f"{e.b}->{e.a}"}
+            result[f"{e.a}-{e.b}"] = {
+                "kind": "bidirectional" if len(directions) > 1 else "single",
+                "directions": directions,
+                "by_time": {t: names[c] for t, c in zip(times, series, strict=True) if c != "0"},
+            }
+    return result
+
+
+def _reference_flows(edges, matched_rows, time_headers):
     time_index = {time: index for index, time in enumerate(time_headers)}
     rows_by_edge: dict[str, list[dict[str, object]]] = {}
     for edge in edges:
@@ -832,10 +888,10 @@ def _render_html(data: dict[str, object]) -> str:
   <title>{artifact_title}</title>
   <style>
     :root {{
-      color-scheme: light; --ink:#2d2823; --muted:#665c52; --line:#dcd2c6;
-      --panel:#fffcf7; --soft:#f8f5ef; --accent:#923e33; --focus:#955438;
-      --selected:#f1e0d4; --hover:#f0e8dd; --control-line:#b5a799; --input-line:#9a8b7d;
-      --shadow:0 2px 8px rgb(45 40 35 / 6%);
+      color-scheme: light; --ink:#16202a; --muted:#6c7c8c; --line:#e1e7ee;
+      --panel:#ffffff; --soft:#f3f6f9; --accent:#b42318; --focus:#1d567e;
+      --selected:#e4eff8; --hover:#eaedf2; --control-line:#c4cfdb; --input-line:#c4cfdb;
+      --shadow:0 2px 8px rgb(15 23 42 / 6%);
     }}
     * {{ box-sizing: border-box; }}
     body {{
@@ -1146,7 +1202,7 @@ def _render_html(data: dict[str, object]) -> str:
       flex-direction:column;
       position:sticky;
       top:0;
-      box-shadow: -4px 0 16px rgb(45 40 35 / 7%);
+      box-shadow: -4px 0 16px rgb(15 23 42 / 7%);
     }}
     .side > * {{ flex-shrink:0; }}
     .side-header {{
@@ -1242,10 +1298,10 @@ def _render_html(data: dict[str, object]) -> str:
     .uncomputed-disclosure {{
       margin: 4px 12px 0;
       padding: 6px 10px;
-      border: 1px solid #d8b27c;
+      border: 1px solid #f5d08a;
       border-radius: 8px;
-      background: #fff6e5;
-      color: #805522;
+      background: #fffbeb;
+      color: #92400e;
       font-size: 12.5px;
     }}
     .uncomputed-disclosure summary {{ cursor: pointer; font-weight: 600; }}

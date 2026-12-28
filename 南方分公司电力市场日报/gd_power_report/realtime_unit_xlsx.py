@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time
+import math
 from pathlib import Path
+import subprocess
 from typing import Any
 
-from gd_power_report.workbook_reader import load_value_workbook as load_workbook, reuse_workbook_inputs
+from gd_power_report.workbook_reader import cached_workbook, load_value_workbook as load_workbook, reuse_workbook_inputs
+import toolbox_native_excel as native
 
 
 EXPECTED_UNITS = {
@@ -180,6 +183,72 @@ def _parse_unit(sheet: Any, plant: str, source_unit: str, block: tuple[int, dict
     return hours
 
 
+def _unit_snapshot(workbook):
+    """Use the pipeline's existing data-only cells without materializing blank rectangles."""
+    result = {}
+    for plant in EXPECTED_UNITS:
+        if plant not in workbook.sheetnames:
+            continue
+        # Normal openpyxl worksheets keep only instantiated cells in this map.
+        # For other worksheet implementations use the original reader.
+        cells = getattr(workbook[plant], "_cells", None)
+        if not isinstance(cells, dict) or len(cells) > 500_000:
+            raise ValueError("无法提取机组单元格快照")
+        rows = []
+        for (row, col), cell in cells.items():
+            value = cell.value
+            if value is None:
+                continue
+            if isinstance(value, time):
+                value = f"{value.hour}:00"
+            elif not isinstance(value, (int, float, str)):
+                value = str(value)
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError("无法传输非有限电量")
+            rows.append((row, col, value))
+        result[plant] = rows
+    return result
+
+
+def _native_units(source, target_date):
+    mode = native.backend_mode()
+    if mode == "python":
+        return None
+    styled = cached_workbook(source, data_only=True, read_only=False)
+    # Serializing the cells costs more than validating this already loaded grid.
+    if styled is not None and mode == "auto":
+        return None
+    binary = native.native_binary()
+    if binary is None:
+        if mode == "rust":
+            raise RuntimeError("未安装 Rust Excel 后端，请运行 native/price-xlsx/build.py")
+        return None
+    # Keep plant names, label mappings, optional units and order in one place.
+    plants = []
+    for plant, required in EXPECTED_UNITS.items():
+        optional = OPTIONAL_UNITS.get(plant, {})
+        units = [(key, label, key in optional) for key, label in {**required, **optional}.items()]
+        plants.append(dict(name=plant, units=units))
+    payload = dict(plants=plants, metrics=list(_METRICS.items()))
+    try:
+        if styled is not None:
+            payload["sheets"] = _unit_snapshot(styled)
+        result = native.call(binary, "realtime_units", source, payload=payload)
+        dates = styled if styled is not None else native.ValueWorkbook(result["dates"], read_only=False)
+        if "validation_error" not in result and not isinstance(result.get("plants"), list):
+            raise ValueError("机组解析响应无效")
+    except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+        if mode == "rust":
+            raise
+        native.fallback_warning(exc)
+        return None
+    # Validate dates before reporting a unit error, just as the reference parser does.
+    detected = _realtime_date(dates, target_date)
+    if "validation_error" in result:
+        raise ValueError(result["validation_error"])
+    return dict(realtime_date=detected.isoformat(), source_path=str(source), plants=result["plants"])
+
+
 @reuse_workbook_inputs
 def parse_realtime_unit_workbook(path: str | Path, expected_date: date) -> dict[str, Any]:
     """Parse a current-workbook unit-level realtime recap into ordered MWh hours."""
@@ -187,6 +256,9 @@ def parse_realtime_unit_workbook(path: str | Path, expected_date: date) -> dict[
     target_date = _as_date(expected_date)
     if target_date is None:
         raise ValueError(f"实时机组 Excel 的目标日期不可用：{expected_date!r}")
+    result = _native_units(source, target_date)
+    if result is not None:
+        return result
     workbook = load_workbook(source, data_only=True, read_only=False)
     realtime_date = _realtime_date(workbook, target_date)
     plants: list[dict[str, Any]] = []

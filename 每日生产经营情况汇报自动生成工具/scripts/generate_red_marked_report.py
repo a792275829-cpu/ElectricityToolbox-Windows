@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import re
@@ -32,6 +33,7 @@ if str(APP_ROOT.parent) not in sys.path:
 from toolbox_task_output import record_task_output
 from toolbox_clearing_layout import brief_row_index, qingyuan_plan_values
 from toolbox_dates import normalize_date_input
+from toolbox_native_domain import invoke
 from toolbox_storage import data_path, report_filename, save_office_atomic
 
 OUTPUT_DIR = data_path(APP_ROOT / "\u8f93\u51fa")
@@ -527,6 +529,16 @@ def weather_code_label(code: Any) -> str:
     return "\u591a\u4e91"
 
 
+def _weather_bytes(source: str, report_date: str, request) -> bytes:
+    result = invoke("market_payload", "report_weather", {"source": source, "date": report_date})
+    if result is None:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            return response.read()
+    if result.get("error"):
+        raise RuntimeError(result["error"])
+    return base64.b64decode(result["content"], validate=True)
+
+
 def _fetch_open_meteo_weather(report_date: str) -> str:
     start = datetime.strptime(report_date, "%Y-%m-%d").date()
     end = start + timedelta(days=2)
@@ -541,8 +553,7 @@ def _fetch_open_meteo_weather(report_date: str) -> str:
         }
     )
     url = f"https://api.open-meteo.com/v1/forecast?{query}"
-    with urllib.request.urlopen(url, timeout=8) as response:
-        data = json.load(response)
+    data = json.loads(_weather_bytes("open-meteo", report_date, url))
     daily = data.get("daily") or {}
     expected_dates = [(start + timedelta(days=i)).isoformat() for i in range(3)]
     if daily.get("time") != expected_dates:
@@ -612,8 +623,7 @@ def fetch_guangdong_weather_text(report_date: str) -> str:
                 "https://www.weather.com.cn/weather/101280101.shtml",
                 headers={"User-Agent": "Mozilla/5.0"},
             )
-            with urllib.request.urlopen(request, timeout=8) as response:
-                text = _parse_china_weather(response.read(), report_date)
+            text = _parse_china_weather(_weather_bytes("china-weather", report_date, request), report_date)
             log("天气已更新，来源：中国天气网（广州），已核对报告日起三天日期。")
             return text
         except Exception as fallback_error:

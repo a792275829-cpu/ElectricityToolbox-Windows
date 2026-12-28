@@ -3,7 +3,8 @@
     [switch]$Smoke,
     [string]$Python,
     [string]$DataRoot,
-    [switch]$Console
+    [switch]$Console,
+    [switch]$QuietBuild
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -37,10 +38,53 @@ $exePath = Join-Path $targetDir "$profile/toolbox-gpui.exe"
 $buildArgs = @('build', '--locked')
 if ($Release) { $buildArgs += '--release' }
 
+if ($env:TOOLBOX_SERVICE_BACKEND -cne 'python') {
+    $native = Join-Path $root 'native/price-xlsx'
+    $serviceTarget = Join-Path $native 'target'
+    $serviceArgs = $buildArgs + @('--manifest-path', (Join-Path $native 'Cargo.toml'),
+        '--bin', 'toolbox-service', '--target-dir', $serviceTarget)
+    if ($QuietBuild) {
+        $logDir = Join-Path $root '.toolbox/logs'
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        $serviceLog = Join-Path $logDir 'service-build.log'
+        $previous = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $cargo.Source @serviceArgs *> $serviceLog
+        } finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Rust 任务服务构建失败，详见 $serviceLog" }
+    } else {
+        & $cargo.Source @serviceArgs
+        if ($LASTEXITCODE -ne 0) { throw "Rust 任务服务构建失败。" }
+    }
+    $env:TOOLBOX_SOURCE_SERVICE = Join-Path $serviceTarget "$profile/toolbox-service.exe"
+}
+
 Push-Location -LiteralPath $project
 try {
-    & $cargo.Source @buildArgs
-    if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（退出码 $LASTEXITCODE）。" }
+    if ($QuietBuild) {
+        $buildLogDir = Join-Path $root '.toolbox/logs'
+        New-Item -ItemType Directory -Force -Path $buildLogDir | Out-Null
+        $buildLog = Join-Path $buildLogDir 'gpui-build.log'
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $cargo.Source @buildArgs *> $buildLog
+            $buildExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($buildExit -ne 0) {
+            $tail = (Get-Content -LiteralPath $buildLog -Tail 30 -ErrorAction SilentlyContinue) -join "`n"
+            throw "cargo build 失败（退出码 $buildExit，完整日志：$buildLog）：`n$tail"
+        }
+        Write-Output "GPUI_BUILD=OK ($buildLog)"
+    } else {
+        & $cargo.Source @buildArgs
+        if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（退出码 $LASTEXITCODE）。" }
+    }
 } finally {
     Pop-Location
 }

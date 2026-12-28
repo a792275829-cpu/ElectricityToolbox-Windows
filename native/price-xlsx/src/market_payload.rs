@@ -1,3 +1,12 @@
+mod clearing;
+mod operations;
+mod full_day;
+mod timeline;
+mod reconcile;
+mod daily_report;
+mod spot;
+mod weather;
+
 use chrono::{Duration, NaiveDate};
 use serde_json::{json, Value};
 use std::error::Error;
@@ -450,6 +459,25 @@ pub fn execute(p: &Value) -> R {
         return Err("groups 必须是数组，燃煤燃气分项需要两个组".into());
     }
     match action {
+        "report_load_summary" => daily_report::load_summary(p),
+        "report_load_info" => daily_report::load_info(p),
+        "report_forecast" => daily_report::forecast(p),
+        "report_prices" => daily_report::prices(p),
+        "report_weather" => weather::request(p),
+        "spot_price_days" => spot::price_days(p),
+        "strategy_profits" => clearing::strategy_profits(p),
+        "realtime_metrics" => clearing::realtime_metrics(p),
+        "day_metrics" => clearing::day_metrics(p),
+        "clearing_columns" => clearing::columns(p),
+        "full_day_layout" => full_day::locate(p),
+        "full_day_grid" => full_day::grid(p),
+        "report_timeline" => timeline::compute(p),
+        "report_operations" => operations::compute(p),
+        "must_run_capacity" => operations::must_run_capacity(p),
+        "realtime_energy" => clearing::realtime_energy(p),
+        "day_comparisons" => reconcile::compare(p),
+        "realtime_totals" => reconcile::totals(p),
+        "online_energy_blocks" => daily_report::energy_blocks(p),
         "classify_unit_status" => {
             let (a, b) = status(&p["hours"], num(&p["realtime"]), num(&p["actual"]));
             Ok(json!([a, b]))

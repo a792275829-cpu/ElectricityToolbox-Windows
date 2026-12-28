@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from toolbox_redaction import redact
+
 from .models import TaskCancelled
 from .process import ProcessExecutionError
 
@@ -15,6 +17,8 @@ class ErrorCategory(str, Enum):
     PERMISSION = "permission"
     EXTERNAL_PROCESS = "external_process"
     CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    VERIFICATION_PENDING = "verification_pending"
     UNKNOWN = "unknown"
 
 
@@ -30,16 +34,35 @@ class RemoteTaskError(RuntimeError):
                             else message)
 
 
+def normalize_detail(detail, *, tool_id="", action="", stage="execute"):
+    """Only these fields may cross the worker boundary or enter task history."""
+    try:
+        code = ErrorCategory(detail.get("code")).value
+    except ValueError:
+        code = ErrorCategory.UNKNOWN.value
+    result = {"code": code}
+    for key, fallback in (("tool_id", tool_id), ("action", action), ("stage", stage),
+                          ("exception_type", ""), ("login_kind", ""), ("message", "")):
+        value = detail.get(key)
+        if not isinstance(value, str) or not value:
+            value = fallback
+        if value:
+            result[key] = redact(value)[:500 if key == "message" else 100]
+    exit_code = detail.get("exit_code")
+    result["exit_code"] = exit_code if type(exit_code) is int else None
+    return result
+
+
 def error_detail(exc, *, tool_id="", action="", stage="execute"):
     """Transport stable metadata alongside the unchanged human-readable error."""
     existing = getattr(exc, "error_detail", None)
-    if existing:
-        return dict(existing)
+    if isinstance(existing, dict) and existing:
+        return normalize_detail(existing, tool_id=tool_id, action=action, stage=stage)
     from toolbox_qingneng_login import LoginError
     if isinstance(exc, LoginError):
         return dict(code="network" if exc.kind in {"network", "server"} else "authentication",
                     tool_id=tool_id, action=action, stage="login", login_kind=exc.kind,
-                    message=str(exc),
+                    message=redact(str(exc))[:500],
                     exception_type=type(exc).__name__, exit_code=getattr(exc, "returncode", None))
     code = next((value for kind, value in (
         (TaskCancelled, "cancelled"), (PermissionError, "permission"),

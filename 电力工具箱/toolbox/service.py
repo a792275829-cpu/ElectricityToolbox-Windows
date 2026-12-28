@@ -1,6 +1,7 @@
 """Headless application service, shared task engine and bounded event journal."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -14,18 +15,19 @@ from toolbox_credentials import CredentialStore
 from toolbox_redaction import redact
 from toolbox_storage import data_path, new_run_log
 from toolbox_cancellation import uses_checkpoints
+from toolbox_cli_login import ERROR_PREFIX
+from toolbox_task_output import RESULT_PREFIX
 from .runtime import ToolPaths, TaskRegistry, python_executable, utf8_environment
 from .service_catalog import desktop_catalog
 from .tool_metadata import TOOL_METADATA
 from .tasks import ProcessRunner, ProcessExecutionError, TaskEvent, TaskEventKind
-from .workflows import validate
-from .tasks.errors import RemoteTaskError, error_detail
+from .workflows import prepare_batch_review, validate
+from .tasks.errors import RemoteTaskError
 from .tasks.engine import safe_replay
 from .tasks.models import TaskState
+from .tasks.scheduler import Resources, priority
 
 PROTOCOL_VERSION = 3
-RESULT_PREFIX = "TOOLBOX_RESULT="
-ERROR_PREFIX = "TOOLBOX_ERROR="
 
 
 class ToolboxService:
@@ -33,7 +35,8 @@ class ToolboxService:
         self.paths = ToolPaths(workspace)
         self.registry = registry if registry is not None else TaskRegistry(event_capacity=2000)
         if registry is None:
-            self.registry.configure_history(data_path(self.paths.workspace / ".toolbox" / "task_history.json"))
+            self.registry.configure_history(data_path(self.paths.workspace) / ".toolbox/task_history.sqlite3",
+                                            retention_days=None)
         self.closed = threading.Event()
         self.maintenance = False
         self._lock = threading.RLock()
@@ -59,19 +62,27 @@ class ToolboxService:
                     kind=event.kind.value, message=redact(event.message)[:16000], progress=event.progress,
                     created_at=event.created_at.isoformat(timespec="seconds")))
 
-    def snapshots(self):
-        return [dict(id=s.task_id, tool_id=self._tasks.get(s.task_id) or (s.replay or {}).get("tool_id", ""), name=s.name,
-                     action=self._task_actions.get(s.task_id) or (s.replay or {}).get("action"),
+    def snapshots(self, *, archived=None):
+        records = [dict(id=s.task_id, tool_id=s.tool_id or self._tasks.get(s.task_id) or (s.replay or {}).get("tool_id", ""), name=s.name,
+                     action=s.action or self._task_actions.get(s.task_id) or (s.replay or {}).get("action"),
                      state=s.state.value, cancellable=s.cancellable, message=redact(s.message),
-                     created_at=s.started_at.isoformat(timespec="seconds") if s.started_at else None,
+                     created_at=s.created_at.isoformat(timespec="seconds") if s.created_at else None,
                      started_at=s.started_at.isoformat(timespec="seconds") if s.started_at else None,
                      finished_at=s.finished_at.isoformat(timespec="seconds") if s.finished_at else None,
                      progress=s.progress,
                      result=s.result, outputs=s.outputs, log_path=s.log_path,
-                     can_retry=self._retry_available(s),
-                     error=redact(str(s.error)) if s.error else None,
-                     error_detail=error_detail(s.error, tool_id=self._tasks.get(s.task_id, ""), stage="worker") if s.error else None)
-                for s in self.registry.snapshots()]
+                     can_retry=archived is None and self._retry_available(s),
+                     pending_verification=s.pending_verification,
+                     error=redact(s.message) if s.state in {TaskState.FAILED, TaskState.CANCELLED} else None,
+                     error_detail=s.error_detail)
+                for s in (self.registry.snapshots() if archived is None else archived)]
+        if archived is None:
+            for record in records:
+                if record["finished_at"] is None:
+                    record.update(self.registry.queue_info(record["id"]))
+                    if record.get("queue_position"):
+                        record["cancellable"] = True
+        return records
 
     def task_finished(self, snapshot, action):
         """Hook for hosts that deliver terminal-state events."""
@@ -83,14 +94,24 @@ class ToolboxService:
             if self.maintenance:
                 raise ValueError("工具箱正在更新，请等待更新完成")
             tool_id, action = params.get("tool_id"), params.get("action", "run")
+            level = params.get("priority", "normal")
+            priority(level)
             request_id = params.get("request_id")
             if not isinstance(request_id, str) or not 1 <= len(request_id) <= 100:
                 raise ValueError("任务缺少有效请求标识")
             # A timed-out invocation can be retried with the same id without a
             # second upload or workbook write.
-            fingerprint = json.dumps([tool_id, action, params.get("values", {})], sort_keys=True, ensure_ascii=False)
-            if request_id in self._requests:
-                previous, task_id = self._requests[request_id]
+            request_key = hashlib.sha256(request_id.encode()).hexdigest()
+            payload = json.dumps([tool_id, action, params.get("values", {})], sort_keys=True, ensure_ascii=False)
+            fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+            accepted = self._requests.get(request_key)
+            if accepted and not any(s.task_id == accepted[1] for s in self.registry.snapshots()):
+                self._requests.pop(request_key)
+                accepted = None
+            if not accepted:
+                accepted = self.registry.previous_request(request_key, fingerprint)
+            if accepted:
+                previous, task_id = accepted
                 if previous != fingerprint:
                     raise ValueError("同一请求标识不能用于不同参数")
                 return task_id
@@ -100,12 +121,12 @@ class ToolboxService:
                 raise ValueError("该工具已有任务运行，请等待完成")
             if self.confirmation(tool_id, action, p) and params.get("confirmed") is not True:
                 raise ValueError("请先确认上传、覆盖或文件归类操作")
+            if tool_id == "private-batch-upload" and action == "run" and not p["batch_review"]:
+                raise ValueError("请先核对上传文件并确认")
             cancellable = self.cancellable(tool_id, action, p)
             cooperative = uses_checkpoints(tool_id, action)
             log_path = new_run_log(data_path(self.paths.workspace / "logs" / "runs"))
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="toolbox-task-", suffix=".json", delete=False) as stream:
-                request_path = Path(stream.name)
-                json.dump(dict(tool_id=tool_id, action=action, values=p), stream, ensure_ascii=False)
+            resources = Resources.for_task(self.paths.workspace, tool_id, action, p, not cancellable)
 
             def worker(token, emit):
                 result = None
@@ -134,7 +155,11 @@ class ToolboxService:
                             first_trace.append(safe_line[:16000 - trace_size])
                             trace_size += len(first_trace[-1])
                         emit(TaskEvent("", TaskEventKind.LOG, message=safe_line[:16000]))
+                request_path = None
                 try:
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="toolbox-task-", suffix=".json", delete=False) as stream:
+                        request_path = Path(stream.name)
+                        json.dump(dict(tool_id=tool_id, action=action, values=p), stream, ensure_ascii=False)
                     start_msg = f"任务已开始，正在准备「{self._tool_names[tool_id]}」运行环境…"
                     if not log_failed:
                         try:
@@ -163,23 +188,21 @@ class ToolboxService:
                         raise RuntimeError(f"{exc}\n{''.join(first_trace)}") from exc
                     raise
                 finally:
-                    request_path.unlink(missing_ok=True)
+                    if request_path:
+                        request_path.unlink(missing_ok=True)
             def finished(snapshot):
-                request_path.unlink(missing_ok=True)
                 self.task_finished(snapshot, action)
 
-            try:
-                task_id = self.registry.start_callable(self._tool_names[tool_id], worker, cancellable=cancellable,
+            task_id = self.registry.start_callable(self._tool_names[tool_id], worker, cancellable=cancellable,
                     source_page=self._tool_names[tool_id], log_path=log_path, replay=safe_replay(tool_id, action, p),
+                    tool_id=tool_id, action=action, request=(request_key, fingerprint),
+                    external_submission=not cancellable, resources=resources, level=level, cooperative=cooperative,
                     on_done=finished)
-            except BaseException:
-                request_path.unlink(missing_ok=True)
-                raise
             self._tasks[task_id] = tool_id
             self._task_actions[task_id] = action
             if cooperative:
                 self._cooperative_tasks.add(task_id)
-            self._requests[request_id] = (fingerprint, task_id)
+            self._requests[request_key] = (fingerprint, task_id)
             retained = {item.task_id for item in self.registry.snapshots()}
             self._tasks = {key: value for key, value in self._tasks.items() if key in retained}
             self._task_actions = {key: value for key, value in self._task_actions.items() if key in retained}
@@ -216,6 +239,7 @@ class ToolboxService:
         return self.start(self.retry_request(task_id, confirmed=confirmed))
 
     def cancel_on_disconnect(self):
+        self.registry.cancel_waiting()
         for task in self.registry.active_snapshots():
             if task.task_id not in self._cooperative_tasks:
                 self.registry.cancel(task.task_id)
@@ -289,6 +313,9 @@ class ToolboxService:
             tool, action = params.get("tool_id"), params.get("action", "run")
             try:
                 values = validate(self.paths, tool, action, params.get("values", {}))
+                if tool == "private-batch-upload" and action == "run":
+                    confirmation = prepare_batch_review(self.paths, values)
+                    return dict(values=values, confirmation=confirmation)
             except ValueError as error:
                 if params.get("field_feedback") is not True:
                     raise
@@ -302,6 +329,15 @@ class ToolboxService:
             return self.start(params)
         if method == "tasks":
             return self.snapshots()
+        if method == "tasks.history":
+            items, cursor = self.registry.history_page(params.get("filter", "all"), params.get("before", ""))
+            return dict(items=self.snapshots(archived=items), next=cursor)
+        if method == "tasks.maintenance":
+            from .tasks.maintenance import maintain
+            with self._lock:
+                result = maintain(data_path(self.paths.workspace), params, backend="python")
+                self.registry.forget_archived(result.pop("removed"))
+            return result
         if method == "events":
             self.collect_events()
             cursor = params.get("after", 0)
@@ -312,6 +348,8 @@ class ToolboxService:
                 return dict(cursor=self._sequence, truncated=cursor < oldest - 1,
                             pending=self.registry.events.pending_count,
                             events=[e for e in self._journal if e["sequence"] > cursor])
+        if method == "task.priority":
+            return self.registry.reprioritize(str(params.get("task_id", "")), params.get("priority"))
         if method == "cancel":
             return self.registry.cancel(str(params.get("task_id", "")))
         if method == "retry":
@@ -396,7 +434,7 @@ class ToolboxService:
                 active = self.registry.active_snapshots()
                 if active and (method != "shutdown" or params.get("cancel") is not True):
                     raise ValueError("仍有任务运行，请先结束任务或确认取消")
-                if any(not s.cancellable for s in active):
+                if any(not s.cancellable and not self.registry.queue_info(s.task_id).get("queue_position") for s in active):
                     raise ValueError("仍有不可安全中断的写入任务，请等待完成")
                 if self.registry.terminate_all():
                     raise ValueError("后台任务尚未退出，请稍后重试")

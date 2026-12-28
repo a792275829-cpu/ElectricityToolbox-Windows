@@ -27,6 +27,7 @@ from export_online_energy import (
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 from toolbox_storage import save_office_atomic
+from toolbox_native_domain import backend_mode, invoke, with_native_session
 SUBJECT_MAP_PATH = SCRIPT_DIR / "load_compare_subject_map.json"
 DEFAULT_SUBJECT_MAP = {
     "统调负荷": "1",
@@ -167,7 +168,50 @@ def select_load_type(dataset: dict[str, Any], load_type: str) -> dict[str, Any]:
     raise RuntimeError(f"接口返回中没有 loadType={load_type} 的数据，可用 loadType: {available or '无'}")
 
 
+def report_periods(periods, *, curves: bool):
+    """Send only calculation fields. Non-finite API points cannot cross JSON."""
+    rows = []
+    for period in periods:
+        if not isinstance(period, dict):
+            continue
+        row = {
+            "date": str(period.get("date") or "")[:10],
+            "versionDate": str(period.get("versionDate") or ""),
+            "sum": number_or_none(period.get("sum")),
+        }
+        if curves:
+            values = period.get("loadVal")
+            if isinstance(values, list):
+                row["loadVal"] = [number_or_none(value) for value in values]
+        else:
+            row.update({key: number_or_none(period.get(key)) for key in ("max", "min", "avg")})
+            row.update({key: period.get(key) for key in ("maxDate", "minDate")})
+        rows.append(row)
+    return rows
+
+
 def build_summary(series: dict[str, Any], start_date: str, end_date: str, *, point: int) -> dict[str, Any]:
+    result = None
+    if backend_mode() != "python":
+        result = invoke("market_payload", "report_load_summary", {
+            "start": start_date, "end": end_date, "point": point,
+            "periods": report_periods(series.get("forecastPeriodList") or [], curves=True),
+        })
+    if result is None:
+        result = _python_summary(series, start_date, end_date, point=point)
+    elif result.get("error") == "empty":
+        raise RuntimeError(f"{start_date} 到 {end_date} 没有返回负荷数据")
+    elif result.get("error") == "invalid":
+        raise RuntimeError(f"{start_date} 到 {end_date} 没有有效负荷点位数据")
+    elif result.get("error") == "excess":
+        raise RuntimeError(f"{result['day']} 负荷点位超过预期的 {point} 点")
+    missing = result["missingPointCount"]
+    if missing:
+        log(f"负荷类型 {series.get('loadType', '')} 缺失或无效 {missing} 点，仅统计有效点")
+    return result
+
+
+def _python_summary(series: dict[str, Any], start_date: str, end_date: str, *, point: int) -> dict[str, Any]:
     periods = latest_periods(series.get("forecastPeriodList") or [], start_date, end_date)
     if not periods:
         raise RuntimeError(f"{start_date} 到 {end_date} 没有返回负荷数据")
@@ -213,8 +257,6 @@ def build_summary(series: dict[str, Any], start_date: str, end_date: str, *, poi
         raise RuntimeError(f"{start_date} 到 {end_date} 没有有效负荷点位数据")
 
     missing = expected_days * point - total_points
-    if missing:
-        log(f"负荷类型 {series.get('loadType', '')} 缺失或无效 {missing} 点，仅统计有效点")
     return {
         "missingPointCount": missing,
         "startDate": start_date,
@@ -493,6 +535,7 @@ def run_compare_one(
     return build_subject_payload(subject_name, load_type, selected_summary, compare_summary)
 
 
+@with_native_session
 def run_compare_many(
     *,
     subjects: list[str],

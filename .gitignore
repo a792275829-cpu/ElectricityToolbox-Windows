@@ -10,6 +10,7 @@
 南方分公司电力市场日报/.state/
 **/.browser-profile-uploader/
 **/wps-browser-profile/
+**/topology-editor-profile/
 **/wps-auth-state.json
 **/wps-auth-state.json.tmp
 **/wps-chrome.pid

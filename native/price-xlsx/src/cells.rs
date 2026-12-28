@@ -122,14 +122,18 @@ fn frame_scalar(cell: &Data) -> Result<Value, Error> {
 }
 
 pub fn read(path: &str, selected: &[String]) -> Result<Value, Error> {
-    read_impl(path, selected, false)
+    read_impl(path, selected, false, false)
 }
 
 pub fn frame(path: &str, selected: &[String]) -> Result<Value, Error> {
-    read_impl(path, selected, true)
+    read_impl(path, selected, true, false)
 }
 
-fn read_impl(path: &str, selected: &[String], compact: bool) -> Result<Value, Error> {
+pub fn recap_dates(path: &str) -> Result<Value, Error> {
+    read_impl(path, &["基础信息".into(), "新".into()], false, true)
+}
+
+fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Result<Value, Error> {
     let mut zip = ZipArchive::new(File::open(path)?)?;
     let workbook = xml(&mut zip, "xl/workbook.xml")?;
     let mut epoch1904 = false;
@@ -263,6 +267,10 @@ fn read_impl(path: &str, selected: &[String], compact: bool) -> Result<Value, Er
                         }
                         let pos = position.ok_or("missing cell coordinate")?;
                         let (row, col) = coordinate(&pos)?;
+                        if recap && (row > 400 || col != 1) {
+                            numeric_cell = false;
+                            continue;
+                        }
                         actual_row = actual_row.max(row);
                         actual_col = actual_col.max(col);
                         numeric_cell = kind.as_deref().is_none_or(|kind| kind == "n");
@@ -324,6 +332,25 @@ fn read_impl(path: &str, selected: &[String], compact: bool) -> Result<Value, Er
         // allocates the value grid, instead of holding both large buffers.
         drop(parser);
         drop(text);
+        // The recap resolver uses only A1:A400, including the custom title
+        // number format. Never expand the rest of the D-2 sheet to a grid.
+        if recap {
+            let mut reader = book.worksheet_cells_reader(&name)?;
+            let mut rows = vec![vec![Value::Null]; 400];
+            while let Some(cell) = reader.next_cell()? {
+                let (row, col) = cell.get_position();
+                if row >= 400 {
+                    break;
+                }
+                if col == 0 {
+                    rows[row as usize][0] = scalar(&cell.get_value().clone().into())?
+                }
+            }
+            sheets.push(json!({"name":name,"row_offset":0,"col_offset":0,"merges":merges,
+                "max_row":actual_row,"max_column":1,"actual_max_row":actual_row,"actual_max_column":1,
+                "rows":rows,"styles":styles,"types":types,"raw_numbers":raw_numbers}));
+            continue;
+        }
         let range = book.worksheet_range(&name)?;
         let (row_offset, col_offset) = range.start().unwrap_or((0, 0));
         let mut object_cells = Vec::new();

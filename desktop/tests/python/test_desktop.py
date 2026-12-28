@@ -21,6 +21,15 @@ spec.loader.exec_module(workspace)
 
 class DesktopTests(unittest.TestCase):
 
+    def test_embedded_rust_catalog_is_current(self):
+        crate = ROOT / "native/price-xlsx"
+        spec = importlib.util.spec_from_file_location("generate_catalog", crate / "generate_catalog.py")
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "path", list(sys.path)):
+            spec.loader.exec_module(module)
+            expected = module.render()
+        self.assertEqual((crate / "src/service_catalog.json").read_text(encoding="utf-8"), expected,
+                         "请运行 .venv/Scripts/python.exe native/price-xlsx/generate_catalog.py 并重新构建服务")
 
     def test_payload_export_keeps_required_sources_and_excludes_private_data(self):
         spec = importlib.util.spec_from_file_location("payload_tests", ROOT / "packaging/tauri/prepare_payload.py")
@@ -32,7 +41,7 @@ class DesktopTests(unittest.TestCase):
                      "测试样例/市场表更新/业务副本.xlsx"):
             with self.subTest(name=name):
                 self.assertFalse(module.build_support.exportable(Path(name)))
-        for name in ("service_bridge.py", "github_update.py", "gpui_update.py", "native_bridge.py"):
+        for name in ("service_bridge.py", "service_compat.py", "task_worker.py", "github_update.py", "gpui_update.py", "native_bridge.py"):
             self.assertTrue(module.runtime_source(Path("desktop/python") / name))
         self.assertGreater((ROOT / "desktop/python/native_bridge.py").stat().st_size, 0)
         self.assertFalse(module.runtime_source(Path("desktop/python/update_ui.py")))

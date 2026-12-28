@@ -9,6 +9,7 @@ from toolbox_redaction import redact
 
 STRUCTURED_TOOLS = frozenset({"online-energy", "report", "market-table", "market-report", "wind-forecast"})
 RESULT_FILE_ENV = "TOOLBOX_TASK_RESULT_FILE"
+RESULT_PREFIX = "TOOLBOX_RESULT="
 
 
 @dataclass(frozen=True)

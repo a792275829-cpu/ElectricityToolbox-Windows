@@ -67,6 +67,8 @@ class Case:
     module: str          # 模块文件名（Python 不含 .py，Node 保留 .mjs）
     tags: set[str] = field(default_factory=set)
     platforms: tuple[str, ...] = ()
+    explicit_tags: bool = True
+    path: Path | None = None
 
 
 @dataclass
@@ -90,6 +92,16 @@ def declared_platforms(path: Path) -> tuple[str, ...]:
                 raise ValueError(f"{path.name}: TOOLBOX_TEST_PLATFORMS 必须是平台名称元组")
             return tuple(values)
     return ()
+
+
+def has_explicit_tags(path: Path) -> bool:
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    for statement in ast.parse(text).body:
+        if isinstance(statement, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "TOOLBOX_TEST_TAGS"
+                for target in statement.targets):
+            return True
+    return False
 
 
 def classify(path: Path, *, legacy_desktop: bool = False) -> set[str]:
@@ -117,11 +129,18 @@ def group_cases(group: str) -> list[Case]:
     if group == "node":
         paths = sorted(NODE_TESTS.glob("*.test.mjs"))
         paths += sorted(TOOLBOX_TESTS.glob("test_*.mjs"))
-        return [Case(f"node:{path.name}", "node", path.name) for path in paths]
+        return [Case(f"node:{path.name}", "node", path.name, path=path) for path in paths]
     _, directory = GROUP_DIRECTORIES[group]
-    return [Case(f"{group}:{path.stem}", group, path.stem,
-                 classify(path, legacy_desktop=group == "desktop"), declared_platforms(path))
-            for path in sorted(directory.glob("test_*.py"))]
+    cases: list[Case] = []
+    for path in sorted(directory.glob("test_*.py")):
+        cases.append(Case(
+            f"{group}:{path.stem}", group, path.stem,
+            classify(path, legacy_desktop=group == "desktop"),
+            declared_platforms(path),
+            has_explicit_tags(path),
+            path,
+        ))
+    return cases
 
 
 def all_cases() -> list[Case]:
@@ -265,6 +284,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
                         help=f"单模块超时秒数，默认 {DEFAULT_TIMEOUT}")
     parser.add_argument("--list", action="store_true", help="只打印本轮会跑哪些模块")
+    parser.add_argument("--check-tags", action="store_true",
+                        help="校验所选 Python 测试模块均已显式声明 TOOLBOX_TEST_TAGS")
+    parser.add_argument("--compact", action="store_true",
+                        help="紧凑输出：隐藏通过模块详情，失败日志落盘到 --log-dir")
+    parser.add_argument("--log-dir", type=Path,
+                        help="保存失败/超时模块完整 stdout/stderr 日志的目录（--compact 默认 .toolbox/logs/tests）")
     parser.add_argument("--keep-temp", action="store_true", help="保留本轮临时目录便于排查")
     parser.add_argument("--strict", action="store_true", help="模块依赖缺失导致的跳过视为失败；发行验证必用")
     parser.add_argument("--report", type=Path, help="保存逐模块执行计数与跳过原因 JSON")
@@ -281,9 +306,26 @@ def main(argv: list[str] | None = None) -> int:
     if not cases:
         print("没有匹配的用例，未执行验证。")
         return 1
+    if args.check_tags:
+        missing = [
+            str(case.path.relative_to(ROOT)) if case.path else case.name
+            for case in cases
+            if case.kind != "node" and not case.explicit_tags
+        ]
+        if missing:
+            print("以下测试模块缺少顶层 TOOLBOX_TEST_TAGS 声明（请显式声明 () 或 ('gui', 'network')）：")
+            for item in missing:
+                print(f"  - {item}")
+            return 1
+        print(f"TOOLBOX_TEST_TAGS 校验通过（{sum(c.kind != 'node' for c in cases)} 个模块）。")
+        return 0
     if args.list:
         print_list(cases)
         return 0
+
+    log_dir = args.log_dir or (ROOT / ".toolbox" / "logs" / "tests" if args.compact else None)
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
 
     scratch_root = Path(tempfile.mkdtemp(prefix="toolbox-tests-"))
     print(f"档位={args.tier} 分组={','.join(groups)} 用例={len(cases)} 临时目录={scratch_root}", flush=True)
@@ -295,10 +337,20 @@ def main(argv: list[str] | None = None) -> int:
             scratch.mkdir()
             outcome = run_case(case, scratch, args.timeout)
             outcomes.append(outcome)
-            print(f"[{outcome.status:<7}] {case.name:<56} {outcome.seconds:6.1f}s", flush=True)
-            if outcome.detail:
-                for line in outcome.detail.splitlines():
-                    print(f"          {line}")
+            saved_log: Path | None = None
+            if log_dir is not None and outcome.status in {"FAIL", "TIMEOUT"}:
+                safe_name = re.sub(r"[^\w.-]+", "_", case.name)
+                saved_log = log_dir / f"{safe_name}.log"
+                stdout_txt = (scratch / "stdout.log").read_text(encoding="utf-8", errors="replace") if (scratch / "stdout.log").is_file() else ""
+                stderr_txt = (scratch / "stderr.log").read_text(encoding="utf-8", errors="replace") if (scratch / "stderr.log").is_file() else ""
+                saved_log.write_text(f"=== STDOUT ===\n{stdout_txt}\n=== STDERR ===\n{stderr_txt}", encoding="utf-8")
+            if not args.compact or outcome.status != "OK":
+                print(f"[{outcome.status:<7}] {case.name:<56} {outcome.seconds:6.1f}s", flush=True)
+                if outcome.detail and (not args.compact or outcome.status in {"FAIL", "TIMEOUT"}):
+                    for line in outcome.detail.splitlines():
+                        print(f"          {line}")
+                if saved_log is not None:
+                    print(f"          完整日志：{saved_log}")
             if not args.keep_temp:
                 shutil.rmtree(scratch, ignore_errors=True)
     finally:

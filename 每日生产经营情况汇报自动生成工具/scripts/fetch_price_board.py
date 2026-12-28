@@ -26,6 +26,7 @@ from export_online_energy import (
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 from toolbox_storage import save_office_atomic
+from toolbox_native_domain import invoke, with_native_session
 PRICE_DATA_TYPES = {
     "日前": "PRE",
     "实时": "RT",
@@ -88,23 +89,36 @@ def build_price_summary(date_text: str, type_name: str, data_type: str, payload:
     avg_values = [safe_number(value) for value in data.get("avgList") or []]
     max_values = [safe_number(value) for value in data.get("maxList") or []]
     min_values = [safe_number(value) for value in data.get("minList") or []]
-    avg_values = [value for value in avg_values if value is not None]
-    max_values = [value for value in max_values if value is not None]
-    min_values = [value for value in min_values if value is not None]
+    stats = invoke("market_payload", "report_prices", {
+        "avgList": avg_values, "maxList": max_values, "minList": min_values,
+    })
+    if stats is None:
+        avg_values = [value for value in avg_values if value is not None]
+        max_values = [value for value in max_values if value is not None]
+        min_values = [value for value in min_values if value is not None]
+        stats = {
+            "pointCount": len(avg_values),
+            "dailyAvgPrice": round_or_none(average(avg_values), 4),
+            "maxPrice": round_or_none(max(max_values), 4) if max_values else None,
+            "minPrice": round_or_none(min(min_values), 4) if min_values else None,
+            "avgList": avg_values, "maxList": max_values, "minList": min_values,
+            "hasData": bool(avg_values),
+        }
 
     return {
         "date": date_text,
         "typeName": type_name,
         "dataType": data_type,
         "unit": "厘/kWh",
-        "pointCount": len(avg_values),
-        "dailyAvgPrice": round_or_none(average(avg_values), 4),
-        "maxPrice": round_or_none(max(max_values), 4) if max_values else None,
-        "minPrice": round_or_none(min(min_values), 4) if min_values else None,
-        "avgList": avg_values,
-        "maxList": max_values,
-        "minList": min_values,
-        "hasData": bool(avg_values),
+        # The raw JSON sheet follows the original field order on both backends.
+        "pointCount": stats["pointCount"],
+        "dailyAvgPrice": stats["dailyAvgPrice"],
+        "maxPrice": stats["maxPrice"],
+        "minPrice": stats["minPrice"],
+        "avgList": stats["avgList"],
+        "maxList": stats["maxList"],
+        "minList": stats["minList"],
+        "hasData": stats["hasData"],
     }
 
 
@@ -226,6 +240,7 @@ def print_payload(payload: dict[str, Any]) -> None:
         )
 
 
+@with_native_session
 def run_price_board(selected_date: str, compare_date: str | None = None) -> dict[str, Any]:
     config = load_config()
     with sync_playwright() as playwright:

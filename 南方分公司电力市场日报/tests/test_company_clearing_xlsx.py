@@ -8,6 +8,7 @@ never touch real business files, credentials or the network.
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from unittest import mock
 
+TOOLBOX_TEST_TAGS = ()
 TOOL_DIR = Path(__file__).resolve().parents[1]
 ROOT = TOOL_DIR.parent
 for entry in (str(ROOT), str(TOOL_DIR)):
@@ -447,6 +449,38 @@ class HeaderHierarchyTests(unittest.TestCase):
 
 
 class DayAheadMetricsTests(unittest.TestCase):
+    def test_native_recap_columns_match_reopened_merged_headers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test.xlsx"
+            sheet = recap_sheet(capacity_standalone=True)
+            sheet["G1"] = "中 长 期"
+            sheet.merge_cells("G1:H1")
+            sheet["G4"] = "电量"
+            sheet["H4"] = "边际收益"
+            sheet["G5"], sheet["H5"] = 2.5, -3.25
+            sheet["H5"].number_format = "0.00"
+            sheet["I2"] = "旧当日合计"
+            sheet["I3"] = "容量电费"
+            sheet["I5"] = 100
+            sheet["D3"] = "电能量电费"
+            sheet.parent.save(path)
+            before = path.read_bytes()
+            outputs = []
+            for mode in ("python", "rust"):
+                book = openpyxl.load_workbook(path, data_only=True)
+                try:
+                    with mock.patch.dict(os.environ, TOOLBOX_DOMAIN_BACKEND=mode):
+                        outputs.append(MODULE._day_ahead_summary_metrics(book.active))
+                    self.assertEqual(book.active["H5"].number_format, "0.00")
+                finally:
+                    book.close()
+            self.assertEqual(outputs[0], outputs[1])
+            self.assertEqual(outputs[1]["long_term_margin"], -3.25)
+            self.assertEqual(outputs[1]["long_term_energy"], 2.5)
+            self.assertEqual(outputs[1]["capacity_fee"], 20000)
+            self.assertEqual(outputs[1]["electricity_fee"], 400000)
+            self.assertEqual(path.read_bytes(), before)
+
     def test_price_is_derived_from_fee_and_clearing_energy(self):
         metrics = MODULE._day_ahead_summary_metrics(recap_sheet())
         self.assertEqual(metrics["energy"], 1000.0)

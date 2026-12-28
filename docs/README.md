@@ -21,3 +21,10 @@
 
 - [项目来源](../NOTICE.md) · [应用图标](../desktop/assets/README.md) · [截图字体](../风力预测截图/fonts/README.md)
 - [500kV 节点拓扑](../500kV断面分析/500kV节点拓扑.md)由打包脚本收录为运行时资源。[通用安装说明](../packaging/tauri/release_notes.md)由发行脚本拼接。两份文件均须保留原格式。
+
+## 按需 Agent Skills
+
+- [视觉验收](../.agents/skills/visual-verification/SKILL.md)：GPUI 页面、PDF 报表与 HTML 报告渲染看图自检。
+- [打包与发行](../.agents/skills/release-and-packaging/SKILL.md)：Windows 构建、隔离验收、打标签发布与暂停分发止损。
+- [Excel 与 WPS 安全](../.agents/skills/excel-workbook-safety/SKILL.md)：工作簿副本验证、写后回读、Rust/openpyxl 回退与独立登录态。
+- [GPUI 工具接入](../.agents/skills/gpui-tool-integration/SKILL.md)：工具页注册、表单契约、载荷收录与文档同步全链路。

@@ -24,20 +24,20 @@ def login(paths, tool_id):
             "--workspace", str(paths.workspace), "--tool", tool_id]
 
 
-def private_batch(paths, unit, files, *, summary_type="none", verify=True, power_source="不适用"):
+def private_batch(paths, unit, files, *, summary_type="none", batch_review="", power_source="不适用"):
     from .runtime import node_executable
     if not files:
         raise ValueError("请至少选择一个上传文件。")
     command = [node_executable(), str(paths.private_uploader), "--batch", "--unit", str(unit)]
-    # --files 可重复传入；逗号是 Windows 合法路径字符，不能用逗号拼接，否则路径会被截断。
+    # --file 始终代表一个路径，文件消失时也不能按逗号拆成其他文件。
     for file in files:
-        command.extend(("--files", str(file)))
+        command.extend(("--file", str(file)))
     if summary_type in {"formal", "temporary"}:
         command.extend(("--summary-type", summary_type))
     if power_source and power_source != "不适用":
         command.extend(("--power-source", str(power_source)))
-    if not verify:
-        command.append("--no-verify")
+    if batch_review:
+        command.extend(("--batch-review", batch_review))
     return command
 
 

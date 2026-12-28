@@ -32,7 +32,7 @@ from toolbox_excel_read import read_cell_snapshots
 from toolbox_file_dialogs import FileDialogState
 from toolbox_workbook_defaults import annual_workbook, validate_spot_price_workbook_station
 import toolbox_native_workbook as native_workbook
-from toolbox_native_domain import with_native_session
+from toolbox_native_domain import backend_mode, invoke, with_native_session
 from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_workbook_commit import (
     FileFingerprint, assert_workbook_unchanged, commit_workbooks, workbook_fingerprint,
@@ -274,50 +274,95 @@ def parse_price_payload(
     if not isinstance(rows, list):
         raise RuntimeError(f"{label} 返回格式异常：unitDateList 不是数组。")
 
-    expected = set(expected_dates)
-    result: dict[date, tuple[float, ...]] = {}
+    # Only the selected station's date and price points cross the native boundary.
+    expected = [item.isoformat() for item in expected_dates]
+    selected = []
     for row in rows:
         if not isinstance(row, dict) or str(row.get("unitId") or "") != str(unit_id):
             continue
-        raw_date = str(row.get("date") or "")[:10]
-        try:
-            row_date = datetime.strptime(raw_date, "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        if row_date not in expected:
-            continue
-        raw_prices = row.get("acPrice")
-        if not isinstance(raw_prices, list) or len(raw_prices) != EXPECTED_POINT_COUNT:
-            count = len(raw_prices) if isinstance(raw_prices, list) else 0
-            message = (
-                f"{label} {row_date.isoformat()} 应有 24 个电价点，实际为 {count} 个。"
-            )
-            if skip_incomplete:
-                log(f"跳过：{message}")
+        day = str(row.get("date") or "")[:10]
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+            try:
+                day = datetime.strptime(day, "%Y-%m-%d").date().isoformat()
+            except ValueError:
                 continue
-            raise RuntimeError(message)
-        try:
-            prices = tuple(
-                _number(value, label=f"{label} {row_date.isoformat()} {hour:02d}:00")
-                for hour, value in enumerate(raw_prices)
-            )
-        except ValueError as exc:
-            if skip_incomplete:
+        raw = row.get("acPrice")
+        selected.append((day, raw if isinstance(raw, list) else []))
+
+    checked = None
+    # Even a full year of 24-point rows is cheaper locally than a JSON round trip.
+    if backend_mode() == "rust":
+        checked = invoke("market_payload", "spot_price_days", {
+            "expected": expected,
+            "rows": [(day, [_wire_price(v) for v in raw]) for day, raw in selected],
+        })
+    if checked is None:
+        checked = _python_price_days(selected, expected)
+
+    for index, reason, detail in checked["issues"]:
+        day, raw = selected[index]
+        if reason == "duplicate":
+            raise RuntimeError(f"{label} {day} 同一场站返回重复完整电价记录，无法唯一确定数据。")
+        if reason == "value":
+            try:
+                _number(raw[detail], label=f"{label} {day} {detail:02d}:00")
+            except ValueError as exc:
+                if not skip_incomplete:
+                    raise
                 log(f"跳过：{exc}")
                 continue
-            raise
-        if row_date in result:
-            raise RuntimeError(f"{label} {row_date.isoformat()} 同一场站返回重复完整电价记录，无法唯一确定数据。")
-        result[row_date] = prices
-
-    missing = [item.isoformat() for item in expected_dates if item not in result]
-    if missing:
-        message = f"{label} 缺少日期：{'、'.join(missing)}"
-        if skip_incomplete:
-            log(f"跳过：{message}")
-        else:
+            raise RuntimeError("电价数值校验结果不一致。")
+        if reason != "count":
+            raise RuntimeError("未知电价校验结果。")
+        message = f"{label} {day} 应有 24 个电价点，实际为 {detail} 个。"
+        if not skip_incomplete:
             raise RuntimeError(message)
-    return result
+        log(f"跳过：{message}")
+
+    if checked["missing"]:
+        message = f"{label} 缺少日期：{'、'.join(checked['missing'])}"
+        if not skip_incomplete:
+            raise RuntimeError(message)
+        log(f"跳过：{message}")
+    return {date.fromisoformat(day): tuple(values) for day, values in checked["prices"]}
+
+
+def _wire_price(value):
+    """Keep ordinary decimal strings intact and encode non-JSON numbers safely."""
+    if isinstance(value, str) and value.isascii() and "_" not in value:
+        return value
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _python_price_days(rows, expected):
+    wanted = set(expected)
+    prices = {}
+    issues = []
+    for index, (day, raw) in enumerate(rows):
+        if day not in wanted:
+            continue
+        if len(raw) != EXPECTED_POINT_COUNT:
+            issues.append((index, "count", len(raw)))
+            continue
+        values = []
+        for hour, value in enumerate(raw):
+            try:
+                values.append(_number(value, label="电价"))
+            except ValueError:
+                issues.append((index, "value", hour))
+                break
+        else:
+            if day in prices:
+                issues.append((index, "duplicate", None))
+                break
+            prices[day] = values
+    return dict(prices=prices.items(), issues=issues, missing=[d for d in expected if d not in prices])
 
 
 def fetch_price_series(

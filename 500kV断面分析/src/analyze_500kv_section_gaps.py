@@ -21,7 +21,7 @@ MIN_SECTION_INTERVALS = 4
 
 # The toolkit launcher and standalone CLI share the same native domain adapter.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from toolbox_native_domain import invoke as _native_invoke
+from toolbox_native_domain import backend_mode, invoke as _native_invoke
 
 
 # One pipeline (or one run_many batch) parses the same topology text several
@@ -325,8 +325,17 @@ def read_price_workbook(workbook_path: Path, *, cleaned_workbook=None) -> tuple[
 def match_price_rows(topology_nodes: Iterable[str], price_rows: list[dict[str, object]]) -> dict[str, dict[str, object]]:
     price_rows = [row for row in price_rows if price_node_voltage(row["raw_name"]) in (None, 500)]
     nodes = list(topology_nodes)
-    native = _native_invoke("sections", "match", {"nodes": nodes, "rows": price_rows})
-    return native if native is not None else _match_price_rows_reference(nodes, price_rows)
+    if backend_mode() != "python":
+        # Matching needs no price points. Keep the original rows in the caller.
+        indices = _native_invoke("sections", "match_indices", {
+            "nodes": nodes, "rows": [
+                {"raw_name": row["raw_name"], "normalized_name": row["normalized_name"]}
+                for row in price_rows
+            ],
+        })
+        if indices is not None:
+            return {name: price_rows[indices[name]] for name in nodes if name in indices}
+    return _match_price_rows_reference(nodes, price_rows)
 
 
 def _match_price_rows_reference(topology_nodes, price_rows):

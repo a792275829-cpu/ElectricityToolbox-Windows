@@ -5,17 +5,17 @@
 
   <p>
     <a href="https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases/latest">
-      <img src="https://img.shields.io/github/v/release/a792275829-cpu/ElectricityToolbox-Windows?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=955438&labelColor=665C52&style=flat-square" alt="最新版本">
+      <img src="https://img.shields.io/github/v/release/a792275829-cpu/ElectricityToolbox-Windows?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=1D567E&labelColor=485868&style=flat-square" alt="最新版本">
     </a>
-    <img src="https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E5%B9%B3%E5%8F%B0-Windows%2010%2F11%20x64-D77757?labelColor=665C52&style=flat-square" alt="运行平台 Windows 10/11 x64">
+    <img src="https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E5%B9%B3%E5%8F%B0-Windows%2010%2F11%20x64-1D567E?labelColor=485868&style=flat-square" alt="运行平台 Windows 10/11 x64">
     <a href="https://github.com/a792275829-cpu/ElectricityToolbox-Windows/actions/workflows/windows-desktop.yml">
-      <img src="https://img.shields.io/github/actions/workflow/status/a792275829-cpu/ElectricityToolbox-Windows/windows-desktop.yml?branch=main&label=%E6%9E%84%E5%BB%BA%E7%8A%B6%E6%80%81&labelColor=665C52&style=flat-square" alt="构建状态">
+      <img src="https://img.shields.io/github/actions/workflow/status/a792275829-cpu/ElectricityToolbox-Windows/windows-desktop.yml?branch=main&label=%E6%9E%84%E5%BB%BA%E7%8A%B6%E6%80%81&labelColor=485868&style=flat-square" alt="构建状态">
     </a>
   </p>
 
   <p>
     <a href="https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases/latest">
-      <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%E4%B8%8B%E8%BD%BD%20Windows%20x64%20%E5%AE%89%E8%A3%85%E5%8C%85-955438?style=for-the-badge" alt="下载 Windows x64 安装包">
+      <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%E4%B8%8B%E8%BD%BD%20Windows%20x64%20%E5%AE%89%E8%A3%85%E5%8C%85-1D567E?style=for-the-badge" alt="下载 Windows x64 安装包">
     </a>
   </p>
 

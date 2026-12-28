@@ -1051,24 +1051,25 @@ impl Pilot {
         cx.notify();
     }
 
-    pub(crate) fn wps_dock(&self, p: Palette, cx: &Context<Self>) -> Div {
+    pub(crate) fn wps_status(&self) -> String {
+        let count = self.wps.selected.len();
+        if !self.wps.recovery.is_null() {
+            "上次写入批次待核对".into()
+        } else if count == 0 {
+            "勾选左侧配置以预览或写入".into()
+        } else {
+            format!(
+                "将写入 {count} 份配置 · 共 {} 个区域",
+                self.wps_region_count()
+            )
+        }
+    }
+
+    pub(crate) fn wps_dock(&self, actions: Div, p: Palette, cx: &Context<Self>) -> Div {
         let count = self.wps.selected.len();
         let recovery = !self.wps.recovery.is_null();
         let disabled = self.wps.saving || self.wps_dirty(cx) || self.backend.is_disconnected();
-        line()
-            .w_full()
-            .gap_2()
-            .flex_wrap()
-            .child(div().flex_1().text_color(rgb(p.muted)).child(if recovery {
-                "上次写入批次待核对".into()
-            } else if count == 0 {
-                "勾选左侧配置以预览或写入".into()
-            } else {
-                format!(
-                    "将写入 {count} 份配置 · 共 {} 个区域",
-                    self.wps_region_count()
-                )
-            }))
+        actions
             .child(
                 button(
                     "wps-preview",
@@ -1077,6 +1078,9 @@ impl Pilot {
                     false,
                     disabled || count == 0,
                 )
+                .h(px(34.))
+                .text_size(px(14.))
+                .px(px(15.))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !disabled && count > 0 {
                         view.start_action("preview", window, cx);
@@ -1095,6 +1099,9 @@ impl Pilot {
                     true,
                     disabled || (!recovery && count == 0),
                 )
+                .h(px(34.))
+                .text_size(px(14.))
+                .px(px(15.))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !disabled {
                         view.submit_wps(window, cx);

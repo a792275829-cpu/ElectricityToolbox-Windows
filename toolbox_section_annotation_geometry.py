@@ -1,9 +1,13 @@
 """Shared OCR name matching and circle candidates for diagram annotation."""
 from __future__ import annotations
+import base64
 import math
 import re
 import unicodedata
 from dataclasses import dataclass
+
+from toolbox_native_domain import backend_mode, invoke
+from toolbox_native_excel import native_session_ready
 
 FACILITY_SUFFIXES = (
     "海风场陆上站",
@@ -132,17 +136,17 @@ def candidate_score(node_name: str, text: str, source: str, category: str,
             if node_variant in text_variant or text_variant in node_variant:
                 coverage = min(len(node_variant), len(text_variant)) / max(len(node_variant), len(text_variant))
                 best = max(best, 0.62 + coverage * 0.18)
-            distance = levenshtein(node_variant, text_variant)
-            if distance == 1 and max(len(node_variant), len(text_variant)) >= 2:
+            if abs(len(node_variant) - len(text_variant)) <= 1 and levenshtein(node_variant, text_variant) == 1:
                 best = max(best, 0.68)
     if category != "node":
         best -= 0.08
     return max(0.0, best)
 
 
-def match_text_candidates(node_name: str, records: list[dict[str, object]]) -> list[TextCandidate]:
+def match_text_candidates(node_name: str, records: list[dict[str, object]], *,
+                          variants=name_variants) -> list[TextCandidate]:
     best_by_record: dict[str, TextCandidate] = {}
-    node_variants = name_variants(node_name)
+    node_variants = variants(node_name)
     text_variant_cache: dict[str, set[str]] = {}
     for record in records:
         if record.get("status") in {"ignored", "omission"}:
@@ -150,7 +154,7 @@ def match_text_candidates(node_name: str, records: list[dict[str, object]]) -> l
         category = str(record.get("category", ""))
         for text, source in _record_texts(record):
             if text not in text_variant_cache:
-                text_variant_cache[text] = name_variants(text, ocr=True)
+                text_variant_cache[text] = variants(text, ocr=True)
             score = candidate_score(node_name, text, source, category,
                                     node_variants=node_variants,
                                     text_variants=text_variant_cache[text])
@@ -170,23 +174,106 @@ def match_text_candidates(node_name: str, records: list[dict[str, object]]) -> l
     )
 
 
+def match_text_batch(names, records, *, allowed=None, variants=name_variants, limit=None):
+    """Rank a common OCR pool or a restricted, ordered list per station."""
+    mode = backend_mode()
+    names = list(names)
+    if not names:
+        return {}
+
+    def reference():
+        return {
+            name: match_text_candidates(name, records if allowed is None else allowed[name],
+                                        variants=variants)[:limit]
+            for name in names
+        }
+
+    # Restricted prelabel pools are already indexed. For small scans process
+    # startup costs more than the comparisons themselves.
+    if mode == "python" or (mode == "auto" and (allowed is not None or len(names) * len(records) < 2000)):
+        return reference()
+
+    # Send distinct normalized strings once. Keep raw alternatives, images and
+    # record objects in Python, including separate records with the same ID.
+    indices = {}
+    sources = []
+    rows = []
+    texts = {}
+
+    def register(pool):
+        selected = []
+        for record in pool:
+            if record.get("status") in {"ignored", "omission"}:
+                continue
+            key = id(record)
+            if key not in indices:
+                indices[key] = len(rows)
+                choices = _record_texts(record)
+                sources.append((record, choices))
+                rows.append(dict(id=str(record.get("id", "")), node=record.get("category") == "node",
+                                 confidence=float(record.get("confidence", 0) or 0),
+                                 texts=[(texts.setdefault(t, len(texts)), s) for t, s in choices]))
+            selected.append(indices[key])
+        return selected
+
+    if allowed is None:
+        register(records)
+    queries = [dict(variants=list(variants(name)),
+                    allowed=None if allowed is None else register(allowed[name])) for name in names]
+    result = invoke("sections", "ocr_candidates", dict(
+        queries=queries, records=rows, texts=[list(variants(t, ocr=True)) for t in texts], limit=limit,
+    ))
+    if result is None:
+        return reference()
+    return {
+        name: [TextCandidate(sources[i][0], *sources[i][1][j], score) for i, j, score in matches]
+        for name, matches in zip(names, result, strict=True)
+    }
+
+
 def rectangle_distance(x: float, y: float, box: dict[str, float]) -> float:
     dx = max(float(box["x"]) - x, 0.0, x - (float(box["x"]) + float(box["width"])))
     dy = max(float(box["y"]) - y, 0.0, y - (float(box["y"]) + float(box["height"])))
     return math.hypot(dx, dy)
 
 
-def refine_circle(gray, x, y, radius, cv2):
-    """Fit angularly distributed radial edges; reject line intersections and drift."""
+def _refine_batch(gray, circles, cv2):
     import numpy as np
 
+    if not circles:
+        return []
+    angles = np.linspace(0, 2*np.pi, 96, endpoint=False)
+    mode = backend_mode()
+    threshold = 3 if native_session_ready() else 16
+    if gray.dtype == np.uint8 and (mode == "rust" or mode == "auto" and len(circles) >= threshold):
+        samples = invoke("sections", "radial_edges", {
+            "shape": gray.shape, "gray": base64.b64encode(gray.tobytes()).decode("ascii"),
+            "angles": np.column_stack((np.cos(angles), np.sin(angles))).tolist(),
+            "circles": circles,
+        })
+        if samples is not None:
+            return [_fit_circle(*circle, [
+                ([(x, y) for x, y, _ in points], [i for _, _, i in points])
+                for points in polarities
+            ]) for circle, polarities in zip(circles, samples, strict=True)]
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    angles = np.linspace(0, 2*np.pi, 96, endpoint=False)
+    return [_sample_circle(gray, gx, gy, angles, *circle) for circle in circles]
+
+
+def refine_circle(gray, x, y, radius, cv2):
+    """Fit angularly distributed radial edges; reject line intersections and drift."""
+    return _refine_batch(gray, [(float(x), float(y), float(radius))], cv2)[0]
+
+
+def _sample_circle(gray, gx, gy, angles, x, y, radius):
+    import numpy as np
+
     evidence = {1: ([], []), -1: ([], [])}
+    rr_all = np.arange(max(2, radius-5), radius+6, .5)
     for i, angle in enumerate(angles):
         dx, dy = np.cos(angle), np.sin(angle)
-        rr = np.arange(max(2, radius-5), radius+6, .5)
+        rr = rr_all
         xx, yy = np.rint(x+rr*dx).astype(int), np.rint(y+rr*dy).astype(int)
         valid = (xx >= 0) & (xx < gray.shape[1]) & (yy >= 0) & (yy < gray.shape[0])
         xx, yy, rr = xx[valid], yy[valid], rr[valid]
@@ -204,9 +291,15 @@ def refine_circle(gray, x, y, radius, cv2):
             score = np.where(aligned, polarity*radial/(1+abs(rr-radius)), -1)
             best = score.argmax()
             points.append((xx[best], yy[best])); sectors.append(i)
+    return _fit_circle(x, y, radius, evidence.values())
+
+
+def _fit_circle(x, y, radius, evidence):
+    import numpy as np
+
     fits = []
     best_support = 0.0
-    for points, sectors in evidence.values():
+    for points, sectors in evidence:
         best_support = max(best_support, len(points)/96)
         if len(points) < 48:
             continue
@@ -256,11 +349,12 @@ def dark_ring_candidates(crop, cv2):
     return found
 
 
-def ring_dark_coverage(crop, x, y, radius, cv2):
+def ring_dark_coverage(crop, x, y, radius, cv2, *, hsv=None):
     """Angular black-ring evidence, independent of colored sectors inside a symbol."""
     import numpy as np
 
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    if hsv is None:
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     angles = np.linspace(0, 2*np.pi, 96, endpoint=False)[:, None]
     radii = np.linspace(radius, radius*1.35, 8)[None, :]
     xx = np.rint(x+np.cos(angles)*radii).astype(int)
@@ -423,12 +517,9 @@ def detect_circle_candidates(image, box: dict[str, float], cv2, *, refine=True, 
     if refine and voltage == 220:
         measured.extend((x, y, r, True, support, 'dark-ring-contour')
                         for x, y, r, support in dark_ring_candidates(crop, cv2))
-    for x, y, radius in (() if circles is None else circles[0]):
-        if refine:
-            x, y, radius, refined, support = refine_circle(original_gray, float(x), float(y), float(radius), cv2)
-        else:
-            x, y, radius, refined, support = float(x), float(y), float(radius), False, 0.0
-        measured.append((x, y, radius, refined, support, 'hough'))
+    seeds = [] if circles is None else [tuple(map(float, c)) for c in circles[0]]
+    fitted = _refine_batch(original_gray, seeds, cv2) if refine else [(*c, False, 0.0) for c in seeds]
+    measured.extend((*c, 'hough') for c in fitted)
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     results = []
     for local_x, local_y, radius, refined, support, source in measured:
@@ -456,7 +547,7 @@ def detect_circle_candidates(image, box: dict[str, float], cv2, *, refine=True, 
             radius_fit = max(radius_fit, 1-min(abs(radius-45)/16, 1))
             score = (.30*math.exp(-distance/80) + .30*min(saturation/150, 1)
                      + .25*support + .15*radius_fit)
-        dark_coverage = ring_dark_coverage(crop, local_x, local_y, radius, cv2) if refine else 0.0
+        dark_coverage = ring_dark_coverage(crop, local_x, local_y, radius, cv2, hsv=hsv) if refine else 0.0
         if refine and voltage == 220:
             # Diagram-specific candidate ranking evidence, never a voltage label.
             # Cross-voltage names still require semantic review in the caller.

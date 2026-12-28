@@ -1,0 +1,322 @@
+//! Desktop diagnostic reports, including issue ordering and the legacy ok flag.
+mod runtime;
+use super::{
+    service_config::{expand, resolve},
+    Config,
+};
+use chrono::Local;
+use serde_json::{json, Value};
+use std::{fs, io::Write, path::Path};
+
+const FILES: &str = "文件与权限";
+const ENV: &str = "运行环境";
+const SETUP: &str = "运行平台初始化脚本 setup_windows.ps1（在工具箱目录下用 PowerShell 执行）。";
+const TOOLS: [(&str, &str); 18] = [
+    ("上网电量", "上网电量抓取/export_online_energy.py"),
+    ("风力预测截图", "风力预测截图/wind_forecast_screenshot.py"),
+    (
+        "交易分析",
+        "电力工具脚本/电力交易分析工具/generate_electricity_report.py",
+    ),
+    ("500kV断面分析", "500kV断面分析/run_500kv_analysis.py"),
+    ("500kV拓扑名单", "500kV断面分析/500kV节点拓扑.md"),
+    (
+        "广东运行日报解析上传",
+        "广东运行日报PDF解析/run_daily_pdf_parser.py",
+    ),
+    (
+        "南方分公司电力市场日报",
+        "南方分公司电力市场日报/run_market_report.py",
+    ),
+    (
+        "电量汇总",
+        "电力工具脚本/电量汇总工具/summarize_511_excel.py",
+    ),
+    (
+        "报告工具",
+        "每日生产经营情况汇报自动生成工具/scripts/generate_red_marked_report.py",
+    ),
+    (
+        "私有上传",
+        "电力工具脚本/private-data-uploader-tool/scripts/upload-private-data.mjs",
+    ),
+    ("集团上传", "集团每日上传/upload_daily_report.py"),
+    ("市场表更新", "市场表更新/update_market_table.py"),
+    ("现货价格分析表更新", "现货价格更新/update_spot_prices.py"),
+    (
+        "交易系统信息更新",
+        "交易系统信息更新/update_transaction_info.py",
+    ),
+    (
+        "功率调整收益统计表更新",
+        "功率调整收益统计表更新/update_power_benefit.py",
+    ),
+    ("WPS写入", "wps自动/wps_operations.py"),
+    ("广东数据抓取", "广东电价预测/update_gdfire_data.py"),
+    ("广东电价预测", "广东电价预测/train_d1_forecast.py"),
+];
+
+#[derive(Default)]
+struct Report {
+    passed: usize,
+    errors: Vec<Value>,
+    warnings: Vec<Value>,
+    lines: Vec<String>,
+    // Missing browser/backend are warnings in the UI but fail diagnostics.ok.
+    unavailable: bool,
+}
+fn display(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\")
+}
+fn writable(dir: &Path) -> bool {
+    let Ok(mut file) = tempfile::Builder::new()
+        .prefix(".toolbox-write-probe-")
+        .tempfile_in(dir)
+    else {
+        return false;
+    };
+    file.write_all(b"probe").and_then(|_| file.flush()).is_ok() && file.close().is_ok()
+}
+impl Report {
+    fn check(&mut self, category: &str, name: &str, detail: &str, hint: &str, warning: bool) {
+        let icon = if hint.is_empty() {
+            self.passed += 1;
+            "✓"
+        } else if warning {
+            "!"
+        } else {
+            "✗"
+        };
+        self.lines
+            .push(format!("{icon} [{category}] {name}：{detail}"));
+        if !hint.is_empty() {
+            self.lines.push(format!("  建议：{hint}"));
+            let (issues, status) = if warning {
+                (&mut self.warnings, "warning")
+            } else {
+                (&mut self.errors, "error")
+            };
+            issues.push(json!({"name":name,"detail":hint,"status":status}));
+        }
+    }
+    fn pass(&mut self, category: &str, name: &str, detail: &str) {
+        self.check(category, name, detail, "", false)
+    }
+    fn access(&mut self, category: &str, name: &str, p: &Path) {
+        let path = display(p);
+        if !p.exists() {
+            self.check(
+                category,
+                name,
+                &format!("找不到：{path}"),
+                "确认工具箱目录完整；不要单独移动或删除脚本文件。",
+                false,
+            )
+        } else if if p.is_dir() {
+            fs::read_dir(p).is_err()
+        } else {
+            fs::File::open(p).is_err()
+        } {
+            self.check(
+                category,
+                name,
+                &format!("没有读取权限：{path}"),
+                "请授予工具箱读取该目录的权限（文件夹属性 → 安全 → 编辑，给当前用户读取权限）。",
+                false,
+            )
+        } else {
+            self.pass(category, name, &path)
+        }
+    }
+    fn write_access(&mut self, name: &str, path: &Path, hint: &str) {
+        let dir = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        if writable(dir)
+            && (!path.is_file() || path.metadata().is_ok_and(|m| !m.permissions().readonly()))
+        {
+            self.pass(FILES, name, &display(dir))
+        } else {
+            self.check(
+                FILES,
+                name,
+                &format!("没有写入权限：{}", display(dir)),
+                hint,
+                false,
+            )
+        }
+    }
+    fn path(&mut self, p: &Path) {
+        self.access(FILES, "文件存在且可读取", p);
+        if p.exists() {
+            self.write_access(
+                "保存目录可写",
+                p,
+                "关闭可能占用文件的 WPS/Excel，并检查目录访问权限。",
+            );
+            if p.is_file()
+                && p.file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with("~$"))
+            {
+                self.check(
+                    FILES,
+                    "临时锁文件",
+                    "这是 Office/WPS 生成的临时文件，不应作为输入文件。",
+                    "请选择不以 ~$ 开头的原始工作簿。",
+                    true,
+                )
+            }
+        }
+    }
+    fn environment(&mut self, cfg: &Config) {
+        let python = runtime::interpreter(cfg);
+        let version = runtime::python_version(&python);
+        let supported = version
+            .as_deref()
+            .and_then(|s| {
+                let mut parts = s.split('.');
+                Some(
+                    (
+                        parts.next()?.parse::<u32>().ok()?,
+                        parts.next()?.parse::<u32>().ok()?,
+                    ) >= (3, 11),
+                )
+            })
+            .unwrap_or(false);
+        let detail = format!(
+            "{} · {}",
+            version.as_deref().unwrap_or("找不到 Python 或无法读取版本"),
+            display(&python)
+        );
+        self.check(
+            ENV,
+            "Python",
+            &detail,
+            if supported {
+                ""
+            } else {
+                "请运行 setup_windows.ps1 初始化环境，或重新安装工具箱。"
+            },
+            false,
+        );
+        let root = &cfg.workspace;
+        self.access(FILES, "工具箱工作目录", root);
+        if root.exists() {
+            self.write_access(
+                "工作目录写入权限",
+                root,
+                "检查目录权限，或将完整工具箱移动到当前用户可写的目录。",
+            );
+            match runtime::free_gib(root) {
+                Some(free) => self.check(
+                    ENV,
+                    "可用磁盘空间",
+                    &format!("{free:.1} GB"),
+                    if free < 1.0 {
+                        "建议至少保留 1 GB 空间用于浏览器缓存和报表输出。"
+                    } else {
+                        ""
+                    },
+                    true,
+                ),
+                None => self.check(
+                    ENV,
+                    "可用磁盘空间",
+                    "无法读取磁盘空间",
+                    "如生成文件失败，请检查磁盘剩余空间。",
+                    true,
+                ),
+            }
+        }
+        for (name, rel) in TOOLS {
+            self.access("工具文件", name, &root.join(rel))
+        }
+        let node = "Node.js（仅私有上传需要）";
+        match runtime::node(cfg){
+            Some(p)=>self.pass(ENV,node,&display(&p)),
+            None=>self.check(ENV,node,"未找到；其他工具不受影响","私有数据上传不可用时，运行 setup_windows.ps1 自动准备便携 Node.js，或配置 TOOLBOX_NODE 环境变量。",true),
+        }
+        let dep = "私有上传依赖（node_modules）";
+        let modules = root.join("电力工具脚本/private-data-uploader-tool/node_modules");
+        if modules.is_dir() {
+            self.pass(ENV, dep, &display(&modules))
+        } else {
+            self.check(
+                ENV,
+                dep,
+                "未安装；私有数据批量上传会直接失败",
+                "在电力工具脚本/private-data-uploader-tool 目录执行 npm ci。",
+                true,
+            )
+        }
+        match runtime::backend(cfg) {
+            Some(path) => self.pass(ENV, "Rust 业务后端", &display(&path)),
+            None => {
+                self.unavailable = true;
+                self.check(ENV,"Rust 业务后端","未安装；WPS 文档配置、市场日报「填写日前及实时市场」不可用，其余工具自动回退 Python 实现",&format!("构建原生后端：{SETUP}"),true)
+            }
+        }
+        self.browser(cfg)
+    }
+    fn browser(&mut self, cfg: &Config) {
+        let name = "浏览器自动化";
+        let portable = std::env::var("TOOLBOX_PORTABLE").as_deref() == Ok("1");
+        let cache = runtime::browser_cache(cfg);
+        let bundled = cache.as_deref().and_then(runtime::bundled);
+        if let Some(p) = if portable { None } else { runtime::system() } {
+            let path = display(&p);
+            let detail = if bundled.is_some() {
+                format!("系统浏览器：{path}（已内置 Chromium 兜底）")
+            } else {
+                format!("使用系统浏览器：{path}")
+            };
+            self.pass(ENV, name, &detail)
+        } else if let Some(p) = bundled {
+            self.pass(ENV, name, &format!("内置 Chromium：{}", display(&p)))
+        } else {
+            self.unavailable = true;
+            if portable {
+                let dir = cache
+                    .as_deref()
+                    .map(display)
+                    .unwrap_or_else(|| "None".into());
+                self.check(ENV,name,&format!("便携版固定使用内置 Chromium，但内置浏览器缺失（查找目录：{dir}）；登录抓取和市场日报 PDF 不可用"),"重新安装工具箱（安装包自带 Chromium），或运行初始化脚本补齐运行时。",true)
+            } else {
+                self.check(
+                    ENV,
+                    name,
+                    "未找到 Chrome/Edge，也没有内置 Chromium；登录抓取和市场日报 PDF 不可用",
+                    &format!("安装 Chrome 或 Edge，或{SETUP}"),
+                    true,
+                )
+            }
+        }
+    }
+    fn result(mut self, legacy: bool) -> Value {
+        let now = Local::now();
+        let (errors, warnings) = (self.errors.len(), self.warnings.len());
+        let summary = format!(
+            "诊断时间：{}\n结果：{} 项正常，{warnings} 项提醒，{errors} 项异常\n\n{}",
+            now.format("%Y-%m-%d %H:%M:%S"),
+            self.passed,
+            self.lines.join("\n")
+        );
+        if legacy {
+            return json!({"ok":errors==0 && !self.unavailable,"summary":summary});
+        }
+        self.errors.append(&mut self.warnings);
+        json!({"summary":summary,"errors":errors,"warnings":warnings,"time":now.format("%H:%M").to_string(),"issues":self.errors})
+    }
+}
+pub fn run(cfg: &Config, method: &str, p: &Value) -> Result<Value, String> {
+    let mut report = Report::default();
+    let legacy = method == "diagnostics";
+    if let Some(raw) = p["path"].as_str().filter(|s| !legacy && !s.is_empty()) {
+        report.path(&resolve(cfg, &expand(raw)));
+    } else {
+        report.environment(cfg)
+    }
+    Ok(report.result(legacy))
+}

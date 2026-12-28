@@ -8,12 +8,15 @@ import os
 import re
 import sys
 import unicodedata
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(ROOT.parent))
 
+import toolbox_section_annotation_geometry as geometry
+from toolbox_section_annotation_geometry import TextCandidate, rectangle_distance
 
 DEFAULT_TOPOLOGY = ROOT / "500kV节点拓扑.md"
 DEFAULT_IMAGE = ROOT / "接线图.png"
@@ -47,14 +50,6 @@ _WS_RE = re.compile(r"\s+")
 _KV_SUFFIX_RE = re.compile(r"500\s*kV.*$", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]")
 _OCR_BUS_VARIANT_RE = re.compile(r"^([\u4e00-\u9fff]{2,8})[ABY](?:F|D|G|H|N|M|P|Z|\d).*$")
-
-
-@dataclass(frozen=True)
-class TextCandidate:
-    record: dict[str, object]
-    matched_text: str
-    source: str
-    score: float
 
 
 def parse_topology_edges_light(path: Path) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
@@ -127,110 +122,17 @@ def name_variants(text: object, *, ocr: bool = False) -> set[str]:
     return {item.casefold() for item in expanded if item}
 
 
-def levenshtein(left: str, right: str) -> int:
-    # The caller only distinguishes distance == 1; any larger value is equivalent.
-    if abs(len(left) - len(right)) > 1:
-        return 2
-    previous = list(range(len(right) + 1))
-    for row, char_left in enumerate(left, 1):
-        current = [row]
-        for column, char_right in enumerate(right, 1):
-            current.append(
-                min(
-                    current[-1] + 1,
-                    previous[column] + 1,
-                    previous[column - 1] + (char_left != char_right),
-                )
-            )
-        # Along each DP diagonal values never decrease, so once a whole row is
-        # above 1 the final distance can no longer be 0 or 1.
-        if min(current) > 1:
-            return 2
-        previous = current
-    return previous[-1]
-
-
-def _record_texts(record: dict[str, object]) -> list[tuple[str, str]]:
-    texts = [(str(record.get("text", "")), "primary")]
-    ppocr = record.get("ppocrv6")
-    if isinstance(ppocr, dict) and ppocr.get("text"):
-        texts.append((str(ppocr["text"]), "ppocrv6"))
-    for alternative in record.get("alternatives", []) or []:
-        if isinstance(alternative, dict) and alternative.get("text"):
-            texts.append((str(alternative["text"]), "alternative"))
-    return texts
-
-
-def candidate_score(
-    node_name: str,
-    text: str,
-    source: str,
-    category: str,
-    *,
-    node_variants: set[str] | None = None,
-    text_variants: set[str] | None = None,
-) -> float:
-    if node_variants is None:
-        node_variants = name_variants(node_name)
-    if text_variants is None:
-        text_variants = name_variants(text, ocr=True)
-    if node_variants & text_variants:
-        base = {"primary": 1.0, "ppocrv6": 0.96, "alternative": 0.92}[source]
-        return base if category == "node" else base - 0.12
-
-    best = 0.0
-    for node_variant in node_variants:
-        for text_variant in text_variants:
-            if len(node_variant) < 2 or len(text_variant) < 2:
-                continue
-            if node_variant in text_variant or text_variant in node_variant:
-                coverage = min(len(node_variant), len(text_variant)) / max(len(node_variant), len(text_variant))
-                best = max(best, 0.62 + coverage * 0.18)
-            distance = levenshtein(node_variant, text_variant)
-            if distance == 1 and max(len(node_variant), len(text_variant)) >= 2:
-                best = max(best, 0.68)
-    if category != "node":
-        best -= 0.08
-    return max(0.0, best)
-
-
-def match_text_candidates(node_name: str, records: list[dict[str, object]]) -> list[TextCandidate]:
-    node_variants = name_variants(node_name)
-    text_variants_cache: dict[str, set[str]] = {}
-    best_by_record: dict[str, TextCandidate] = {}
-    for record in records:
-        if record.get("status") in {"ignored", "omission"}:
-            continue
-        category = str(record.get("category", ""))
-        for text, source in _record_texts(record):
-            text_variants = text_variants_cache.get(text)
-            if text_variants is None:
-                text_variants = name_variants(text, ocr=True)
-                text_variants_cache[text] = text_variants
-            score = candidate_score(
-                node_name, text, source, category,
-                node_variants=node_variants, text_variants=text_variants,
-            )
-            if score < 0.67:
-                continue
-            record_id = str(record.get("id", ""))
-            candidate = TextCandidate(record, text, source, round(score, 3))
-            if record_id not in best_by_record or candidate.score > best_by_record[record_id].score:
-                best_by_record[record_id] = candidate
-    return sorted(
-        best_by_record.values(),
-        key=lambda item: (
-            -item.score,
-            -float(item.record.get("confidence", 0) or 0),
-            str(item.record.get("id", "")),
-        ),
+def candidate_score(node_name, text, source, category, *, node_variants=None, text_variants=None):
+    # The offline catalog intentionally has its own suffix and bus rules.
+    return geometry.candidate_score(
+        node_name, text, source, category,
+        node_variants=name_variants(node_name) if node_variants is None else node_variants,
+        text_variants=name_variants(text, ocr=True) if text_variants is None else text_variants,
     )
 
 
-def rectangle_distance(x: float, y: float, box: dict[str, float]) -> float:
-    dx = max(float(box["x"]) - x, 0.0, x - (float(box["x"]) + float(box["width"])))
-    dy = max(float(box["y"]) - y, 0.0, y - (float(box["y"]) + float(box["height"])))
-    return math.hypot(dx, dy)
+def match_text_candidates(node_name: str, records: list[dict[str, object]]) -> list[TextCandidate]:
+    return geometry.match_text_candidates(node_name, records, variants=name_variants)
 
 
 def detect_circle_candidates(image, box: dict[str, float], cv2) -> list[dict[str, float]]:
@@ -320,10 +222,11 @@ def build_candidates(topology_path: Path, spotmap_data_path: Path, image_path: P
     image_height, image_width = image.shape[:2]
 
     nodes = []
+    ranked = geometry.match_text_batch(node_names, records, variants=name_variants, limit=6)
     for node_name in node_names:
-        text_candidates = match_text_candidates(node_name, records)
+        text_candidates = ranked[node_name]
         serialized = []
-        for candidate in text_candidates[:6]:
+        for candidate in text_candidates:
             box = candidate.record.get("box")
             circles = detect_circle_candidates(image, box, cv2) if isinstance(box, dict) else []
             serialized.append(
