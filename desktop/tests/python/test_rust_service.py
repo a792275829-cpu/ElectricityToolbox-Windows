@@ -800,7 +800,9 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
         self.assertEqual(actual["issues"], expected["issues"])
         self.assertIn(f"✓ [运行环境] Python：{sys.version.split()[0]}", actual["summary"])
         def stable_lines(report):
-            return [line for line in report["summary"].splitlines()[1:] if "可用磁盘空间" not in line]
+            # Windows 路径大小写不敏感：shutil.which 按 PATHEXT 拼出大写 .EXE，原生实现保留小写 .exe。
+            return [line.replace(".EXE", ".exe") for line in report["summary"].splitlines()[1:]
+                    if "可用磁盘空间" not in line]
         self.assertEqual(stable_lines(actual), stable_lines(expected))
 
     def test_native_wps_legacy_grouping_and_invalid_ranges_preserve_source(self):
