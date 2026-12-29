@@ -663,12 +663,17 @@ impl Pilot {
                                     .focus_visible(|control| control.opacity(1.))
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         if !disabled && !view.wps_dirty(cx) {
-                                            let mut row = view.wps.config["configs"][i].clone();
+                                            let Some(mut row) =
+                                                rows(&view.wps.config["configs"]).get(i).cloned()
+                                            else {
+                                                return;
+                                            };
                                             row["name"] =
                                                 json!(format!("{} 副本", text(&row["name"])));
                                             let next = rows(&view.wps.config["configs"]).len();
                                             view.wps.draft =
                                                 Some(Draft::make(next, row, window, cx));
+                                            view.wps.drilled = true;
                                             cx.notify();
                                         }
                                     })),
@@ -1568,6 +1573,7 @@ impl Pilot {
                                         &indexes,
                                         json!({"revision": revision, "reviewed": unknown}),
                                     );
+                                    view.wps.review = false;
                                     view.prepare_action(
                                         TOOL.into(),
                                         "run".into(),
@@ -1606,6 +1612,7 @@ impl Pilot {
                                     |view, result, window, cx| match result {
                                         Ok(_) => {
                                             view.wps.selected.clear();
+                                            view.wps.review = false;
                                             view.load_wps_recovery(window, cx);
                                         }
                                         Err(error) => view.error = error,

@@ -69,6 +69,7 @@ pub fn format_timestamp(iso: &str) -> String {
     }
     let bytes = trimmed.as_bytes();
     if bytes.len() >= 19
+        && bytes[..19].is_ascii()
         && bytes[4] == b'-'
         && bytes[7] == b'-'
         && (bytes[10] == b'T' || bytes[10] == b' ')
@@ -87,11 +88,14 @@ pub fn format_time_hms(iso: &str) -> String {
         return String::new();
     }
     let normalized = format_timestamp(trimmed);
-    if normalized.len() == 19 && normalized.as_bytes()[10] == b' ' {
+    if normalized.len() == 19
+        && normalized.is_ascii()
+        && normalized.as_bytes()[10] == b' '
+    {
         return normalized[11..19].to_owned();
     }
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 8 && bytes[2] == b':' && bytes[5] == b':' {
+    if bytes.len() >= 8 && bytes[..8].is_ascii() && bytes[2] == b':' && bytes[5] == b':' {
         return trimmed[..8].to_owned();
     }
     String::new()
@@ -101,7 +105,11 @@ pub fn format_time_hms(iso: &str) -> String {
 pub fn format_duration(started_at: &str, finished_at: &str) -> Option<String> {
     let start_norm = format_timestamp(started_at);
     let end_norm = format_timestamp(finished_at);
-    if start_norm.len() != 19 || end_norm.len() != 19 {
+    if start_norm.len() != 19
+        || end_norm.len() != 19
+        || !start_norm.is_ascii()
+        || !end_norm.is_ascii()
+    {
         return None;
     }
     let start_iso = format!("{}T{}", &start_norm[..10], &start_norm[11..19]);
@@ -982,5 +990,12 @@ mod tests {
             latest_friendly_preview(&entries).as_deref(),
             Some("正在读取清分数据…")
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn non_ascii_timestamps_never_panic_on_byte_boundaries() {
+        assert_eq!(format_timestamp("2026-12-23T12:34:中"), "2026-12-23T12:34:中");
+        assert_eq!(format_time_hms("12:34:中"), "");
+        assert_eq!(format_duration("中文测试长度!", "中文测试长度!"), None);
     }
 }

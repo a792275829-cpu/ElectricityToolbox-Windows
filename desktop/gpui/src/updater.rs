@@ -219,7 +219,22 @@ pub fn install(
     drop(input);
     // Reap the transient worker before closing the two planned processes.
     // Otherwise it could keep the old workspace service executable open.
-    let _ = child.wait();
+    if (cancel.load(Ordering::Acquire) || cancellation_sent) && commit_path.is_none() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    } else {
+        let _ = child.wait();
+    }
     let decision_committed = commit_path.as_ref().is_some_and(|path| {
         std::fs::read(path)
             .ok()
@@ -233,7 +248,11 @@ pub fn install(
         return Ok(true);
     }
     if reserved {
-        service.request("abort_update", json!({}))?;
+        if let Err(abort_err) = service.request("abort_update", json!({})) {
+            if result.is_ok() {
+                return Err(abort_err);
+            }
+        }
     }
     result
 }

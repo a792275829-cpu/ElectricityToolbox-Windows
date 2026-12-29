@@ -22,6 +22,7 @@ import tempfile
 import unicodedata
 from uuid import uuid4
 
+from toolbox_platform import directory_lock
 from toolbox_section_schema import (
     _column_map, normalize_price_node_name, parse_topology_edges, price_node_voltage,
 )
@@ -260,7 +261,7 @@ def read_catalog(path: Path) -> dict:
 
 def seed_catalog() -> dict:
     edges, _ = parse_topology_edges(MODULE / '500kV节点拓扑.md')
-    positions = json.loads((MODULE / 'data/500kv_node_positions.json').read_text())
+    positions = json.loads((MODULE / 'data/500kv_node_positions.json').read_text(encoding='utf-8'))
     records = {n['name']: n.get('anchor') for n in positions['nodes']}
     nodes = []
     names = sorted({e.a for e in edges} | {e.b for e in edges})
@@ -500,10 +501,11 @@ def save_catalog(data: dict, path: Path | None = None, *, check_revision: bool =
     path = path or catalog_path()
     validate_catalog(data)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix('.lock').open('a') as lock:
+    lock_cm = directory_lock(path.parent) if fcntl is None else path.with_suffix('.lock').open('a')
+    with lock_cm as lock:
         if fcntl is not None:
             fcntl.flock(lock, fcntl.LOCK_EX)
-        previous = json.loads(path.read_text()) if path.exists() else {'revision': 0}
+        previous = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'revision': 0}
         if check_revision and previous['revision'] != data['revision']:
             raise ValueError('拓扑已在其他窗口更新，请导出当前编辑后重新打开')
         result = deepcopy(data)

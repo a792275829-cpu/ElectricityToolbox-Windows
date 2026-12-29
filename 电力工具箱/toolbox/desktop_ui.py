@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 import webbrowser
@@ -29,6 +30,24 @@ WINDOWS_RELEASES_PREFIXES = (
     "https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases",
     "https://github.com/a792275829-cpu/electricity_toolbox-Windows/releases",
 )
+
+
+def _valid_releases_url(url: str) -> bool:
+    if not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return False
+    if "\\" in url or "?" in url or "#" in url:
+        return False
+    rest = None
+    for prefix in WINDOWS_RELEASES_PREFIXES:
+        if url.startswith(prefix):
+            rest = url[len(prefix):]
+            break
+    if rest is None or (rest and not rest.startswith("/")):
+        return False
+    lower = rest.lower()
+    if "%2e" in lower or "%2f" in lower or "%5c" in lower:
+        return False
+    return not any(seg in {".", ".."} for seg in rest.split("/"))
 
 
 def review_folder_for_day(day: date) -> Path:
@@ -508,7 +527,13 @@ class DesktopUI:
             return dict(lines=[redact(line.rstrip("\r\n")) for line in tail])
 
         if method == "ui.logs.save":
-            output = data_path(self.paths.workspace / "电力工具箱/logs") / str(params["tool_id"])
+            tool_id = str(params.get("tool_id", "")).strip()
+            if not re.fullmatch(r"[a-z0-9-]+", tool_id):
+                raise ValueError("日志工具标识无效")
+            base = data_path(self.paths.workspace / "电力工具箱/logs").resolve()
+            output = (base / tool_id).resolve()
+            if not output.is_relative_to(base):
+                raise ValueError("日志保存路径不在工作区日志目录内")
             output.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             path = output / f"{stamp}.log"
@@ -520,8 +545,8 @@ class DesktopUI:
             return str(path)
 
         if method == "ui.updates.page":
-            url = str(params["url"])
-            if not any(url.startswith(prefix) for prefix in WINDOWS_RELEASES_PREFIXES):
+            url = str(params.get("url", ""))
+            if not _valid_releases_url(url):
                 raise ValueError("发布页面地址无效")
             return webbrowser.open_new_tab(url)
 

@@ -54,7 +54,7 @@ def circle_signature(circles):
 
 def decisions_reviewer(path, image_id, recipe):
     """Replay explicit visual choices only against exactly the measured candidates."""
-    data = json.loads(Path(path).read_text())
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
     if data.get('image_sha256') != image_id or data.get('recipe') != recipe or not isinstance(data.get('choices'), dict):
         raise ValueError('视觉复核文件的底图、处理版本或格式不匹配')
 

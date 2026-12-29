@@ -203,7 +203,9 @@ impl Pilot {
     }
 
     fn preview_market(&mut self, immediate: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.editor.as_mut().unwrap();
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
         let data = editor.data(&self.report_date, cx);
         if editor
             .paste
@@ -255,7 +257,9 @@ impl Pilot {
     }
 
     fn save_editor(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let editor = self.editor.as_mut().unwrap();
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
         if editor.saving || editor.confirming {
             return;
         }
@@ -284,7 +288,9 @@ impl Pilot {
     }
 
     fn confirm_editor(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.editor.as_mut().unwrap();
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
         if editor.saving || editor.confirming {
             return;
         }
@@ -309,11 +315,12 @@ impl Pilot {
                 }
                 if answer == Ok(1) {
                     if clear {
-                        let editor = view.editor.as_mut().unwrap();
-                        editor.replace_period(&Value::Null, window, cx);
-                        editor.paste = None;
-                        editor.status.clear();
-                        view.preview_market(true, window, cx);
+                        if let Some(editor) = view.editor.as_mut() {
+                            editor.replace_period(&Value::Null, window, cx);
+                            editor.paste = None;
+                            editor.status.clear();
+                            view.preview_market(true, window, cx);
+                        }
                     } else {
                         view.editor = None;
                     }
@@ -325,7 +332,9 @@ impl Pilot {
     }
 
     pub fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.editor.as_ref().unwrap();
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
         if editor.saving || editor.confirming {
             return;
         }
@@ -338,7 +347,9 @@ impl Pilot {
     }
 
     fn undo_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let editor = self.editor.as_mut().unwrap();
+        let Some(editor) = self.editor.as_mut() else {
+            return false;
+        };
         let Some((before, _)) = editor.paste.take() else {
             return false;
         };
@@ -364,7 +375,9 @@ impl Pilot {
             self.save_editor(window, cx);
             return true;
         }
-        let editor = self.editor.as_mut().unwrap();
+        let Some(editor) = self.editor.as_mut() else {
+            return false;
+        };
         if editor.saving || editor.confirming {
             return false;
         }
@@ -411,11 +424,15 @@ impl Pilot {
         if ctrl || key.modifiers.alt {
             return false;
         }
+        if editor.fields.is_empty() {
+            return false;
+        }
+        let last_row = editor.fields.len().saturating_sub(1);
         let next = match key.key.as_str() {
-            "down" => (row + 1).min(editor.fields.len() - 1),
+            "down" => (row + 1).min(last_row),
             "up" => row.saturating_sub(1),
             "enter" if key.modifiers.shift => row.saturating_sub(1),
-            "enter" => (row + 1).min(editor.fields.len() - 1),
+            "enter" => (row + 1).min(last_row),
             _ => return false,
         };
         editor.cells[editor.period][next][col]
@@ -463,7 +480,9 @@ impl Pilot {
                 .text_color(rgb(if index == period { p.accent } else { p.muted }))
                 .bg(rgb(if index == period { p.surface } else { p.subtle }))
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    let editor = view.editor.as_mut().unwrap();
+                    let Some(editor) = view.editor.as_mut() else {
+                        return;
+                    };
                     editor.period = index;
                     editor.paste = None;
                     editor.status.clear();

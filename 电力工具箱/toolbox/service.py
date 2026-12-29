@@ -137,24 +137,31 @@ class ToolboxService:
                 def output(line):
                     nonlocal result, trace_size, failure_detail, log_failed
                     if line.startswith(RESULT_PREFIX):
-                        result = json.loads(line[len(RESULT_PREFIX):])
+                        try:
+                            result = json.loads(line[len(RESULT_PREFIX):])
+                            return
+                        except ValueError:
+                            pass
                     elif line.startswith(ERROR_PREFIX):
-                        incoming = json.loads(line[len(ERROR_PREFIX):])
-                        if not failure_detail or not failure_detail.get("login_kind"):
-                            failure_detail = incoming
-                    else:
-                        safe_line = redact(line)
-                        if not log_failed:
-                            try:
-                                with log_path.open("a", encoding="utf-8") as log:
-                                    log.write(safe_line.rstrip("\n") + "\n")
-                            except OSError:
-                                log_failed = True
-                                emit(TaskEvent("", TaskEventKind.LOG, message="任务日志无法继续保存到磁盘。"))
-                        if (first_trace or "Traceback (most recent call last)" in line) and trace_size < 16000:
-                            first_trace.append(safe_line[:16000 - trace_size])
-                            trace_size += len(first_trace[-1])
-                        emit(TaskEvent("", TaskEventKind.LOG, message=safe_line[:16000]))
+                        try:
+                            incoming = json.loads(line[len(ERROR_PREFIX):])
+                            if isinstance(incoming, dict) and (not failure_detail or not failure_detail.get("login_kind")):
+                                failure_detail = incoming
+                            return
+                        except ValueError:
+                            pass
+                    safe_line = redact(line)
+                    if not log_failed:
+                        try:
+                            with log_path.open("a", encoding="utf-8") as log:
+                                log.write(safe_line.rstrip("\n") + "\n")
+                        except OSError:
+                            log_failed = True
+                            emit(TaskEvent("", TaskEventKind.LOG, message="任务日志无法继续保存到磁盘。"))
+                    if (first_trace or "Traceback (most recent call last)" in line) and trace_size < 16000:
+                        first_trace.append(safe_line[:16000 - trace_size])
+                        trace_size += len(first_trace[-1])
+                    emit(TaskEvent("", TaskEventKind.LOG, message=safe_line[:16000]))
                 request_path = None
                 try:
                     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="toolbox-task-", suffix=".json", delete=False) as stream:

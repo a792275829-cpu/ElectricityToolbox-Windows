@@ -162,7 +162,7 @@ def _commit_locked(prepared, verify, *, create_backup):
             # Register immediately: verification can fail after replacement.
             replaced.append(item)
             verify(item.original, item)
-    except Exception as error:
+    except BaseException as error:
         for item in reversed(replaced):
             rollback = rollbacks[item.original]
             try:

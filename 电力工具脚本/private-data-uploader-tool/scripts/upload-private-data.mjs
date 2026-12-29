@@ -469,8 +469,8 @@ async function switchTenant(page, config, target) {
     break;
   }
 
-  const debugDir = path.join(rootDir, 'logs', 'debug');
-  await fs.mkdir(debugDir, { recursive: true });
+  const debugDir = path.join(dataDir, 'logs', 'debug');
+  await fs.mkdir(debugDir, { recursive: true }).catch(() => {});
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const screenshotPath = path.join(debugDir, `${target.key}-${stamp}.png`);
   await page.screenshot({ path: screenshotPath, fullPage: true }).catch(() => {});
@@ -503,8 +503,16 @@ async function uploadFile(page, filePath, current, total) {
     await page.locator('input[name="files"][type="file"], input[type="file"]').first().setInputFiles(filePath);
     const response = await responsePromise;
     const body = await response.json().catch(async () => ({ text: await response.text() }));
-    if (response.status() >= 400 || body.retCode !== 'T200') {
+    if (response.status() >= 400) {
       throw new Error(`上传失败 HTTP ${response.status()}: ${JSON.stringify(body).slice(0, 500)}`);
+    }
+    const parsed = parseImportResponse(body);
+    if (parsed.failed.length > 0) {
+      const reasons = parsed.failed.map((item) => item.detail).join('；');
+      throw new Error(`上传失败：${reasons}`);
+    }
+    if (parsed.succeeded.length === 0) {
+      throw new Error(`上传未返回成功记录：${JSON.stringify(body).slice(0, 500)}`);
     }
   } finally {
     clearInterval(heartbeat);

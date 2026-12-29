@@ -262,11 +262,33 @@ impl Pilot {
                             window.on_next_frame(move |window, _| {
                                 let event_name = event_name.clone();
                                 let service = service.clone();
-                                window.on_next_frame(move |window, _| {
-                                    if platform::is_window_visible(window) && service.ping().is_ok()
-                                    {
-                                        platform::signal_update_ready(&event_name);
-                                    }
+                                window.on_next_frame(move |window, cx| {
+                                    window
+                                        .spawn(cx, async move |cx| {
+                                            let ping_ok = cx
+                                                .background_spawn(async move {
+                                                    service.ping().is_ok()
+                                                })
+                                                .await;
+                                            if !ping_ok {
+                                                return;
+                                            }
+                                            for _ in 0..25 {
+                                                let visible = cx
+                                                    .update(|window, _| {
+                                                        platform::is_window_visible(window)
+                                                    })
+                                                    .unwrap_or(false);
+                                                if visible {
+                                                    platform::signal_update_ready(&event_name);
+                                                    return;
+                                                }
+                                                cx.background_executor()
+                                                    .timer(std::time::Duration::from_millis(80))
+                                                    .await;
+                                            }
+                                        })
+                                        .detach();
                                 });
                             });
                         }
@@ -831,6 +853,31 @@ impl Pilot {
         );
     }
 
+    pub(crate) fn exit_for_update(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        let service = self.backend.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            cx.background_spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !service.is_disconnected() && std::time::Instant::now() < deadline {
+                    if matches!(service.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+            .await;
+            let _ = view.update_in(cx, |_, window, cx| {
+                window.remove_window();
+                cx.quit();
+            });
+        })
+        .detach();
+    }
+
     fn shutdown(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.closing || self.flush_account_before_shutdown(window, cx) {
             return;
@@ -839,24 +886,43 @@ impl Pilot {
         let service = self.backend.clone();
         let last_tool = self.current.clone();
         cx.spawn_in(window, async move |view, cx| {
-            cx.background_spawn(async move {
-                if let Err(error) =
-                    service.request("ui.navigation.save", json!({"tool_id": last_tool}))
-                {
-                    eprintln!("无法保存上次使用的工具：{error}");
-                }
-                while !service.is_disconnected() {
-                    if service.request("shutdown", json!({"cancel": true})).is_ok() {
-                        break;
+            let outcome: Result<(), String> = cx
+                .background_spawn(async move {
+                    if !service.is_disconnected() {
+                        if let Err(error) =
+                            service.request("ui.navigation.save", json!({"tool_id": last_tool}))
+                        {
+                            eprintln!("无法保存上次使用的工具：{}", crate::redaction::redact(&error));
+                        }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    while !service.is_disconnected() {
+                        match service.request("shutdown", json!({"cancel": true})) {
+                            Ok(_) => break,
+                            Err(_) if service.is_disconnected() => break,
+                            Err(err) if err == "后台任务尚未退出，请稍后重试"
+                                && std::time::Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    service.wait_for_exit(std::time::Duration::from_secs(5))
+                        .map(|_| ())
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| match outcome {
+                Ok(()) => {
+                    window.remove_window();
+                    cx.quit();
                 }
-                let _ = service.wait();
-            })
-            .await;
-            let _ = view.update_in(cx, |_, window, cx| {
-                window.remove_window();
-                cx.quit();
+                Err(err) => {
+                    view.closing = false;
+                    view.error = err;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -870,12 +936,40 @@ impl Pilot {
             self.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
             return;
         }
+        if self.backend.is_disconnected() {
+            self.shutdown(window, cx);
+            return;
+        }
         if self.wps_dirty(cx) {
             self.leave_wps_for(wps::WpsExit::Close, window, cx);
             return;
         }
         if self.editor.is_some() {
             self.close_editor(window, cx);
+            return;
+        }
+        let has_protected = self.wps.saving
+            || rows(&self.tasks).iter().any(|task| {
+                active(task)
+                    && task["cancellable"] != true
+                    && task["queue_position"].as_u64().unwrap_or(0) == 0
+            });
+        if has_protected {
+            self.close_prompt = true;
+            let notice = window.prompt(
+                PromptLevel::Warning,
+                "存在不可安全中断的任务",
+                Some("当前有受保护的写入或上传任务正在执行，请等待完成后再退出。"),
+                &["知道了"],
+                cx,
+            );
+            cx.spawn_in(window, async move |view, cx| {
+                let _ = notice.await;
+                let _ = view.update_in(cx, |view, _, _| {
+                    view.close_prompt = false;
+                });
+            })
+            .detach();
             return;
         }
         if !rows(&self.tasks).iter().any(active) && !self.submitting {
@@ -1177,8 +1271,11 @@ fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
             cx.spawn(async move |cx| {
                 if let Err(error) = result.await {
                     eprintln!("无法打开 GPUI 窗口：{error}");
-                    let _ = backend.request("shutdown", json!({"cancel": true}));
-                    let _ = backend.wait();
+                    cx.background_spawn(async move {
+                        let _ = backend.request("shutdown", json!({"cancel": true}));
+                        let _ = backend.wait();
+                    })
+                    .await;
                     cx.update(|cx| cx.quit());
                 } else {
                     cx.update(|cx| cx.activate(true));

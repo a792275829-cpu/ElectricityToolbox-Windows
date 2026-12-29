@@ -81,7 +81,7 @@ def default_map() -> dict | None:
     path = model.catalog_path().with_name('basemap-default.json')
     if not path.exists():
         return None
-    metadata = json.loads(path.read_text())
+    metadata = json.loads(path.read_text(encoding='utf-8'))
     return metadata if asset_path(metadata['id']).exists() else None
 
 
