@@ -21,6 +21,8 @@ from toolbox_platform import hidden_process_options
 ROOT = Path(__file__).resolve().parent
 _prefetched = ContextVar("native_excel_prefetched", default=None)
 _excel_session = ContextVar("native_excel_session", default=None)
+_STREAM_CAPABILITY_CACHE: dict[tuple[str, int, int], bool] = {}
+_STREAM_CAPABILITY_LOCK = threading.Lock()
 
 
 def native_session_ready():
@@ -63,6 +65,9 @@ def _oneshot_call(binary, operation, path, **params):
     return response
 
 
+_DEFAULT_ONESHOT_CALL = _oneshot_call
+
+
 class _ExcelSession:
     def __init__(self, cache):
         self.process = None
@@ -76,11 +81,29 @@ class _ExcelSession:
     def request(self, binary, operation, path, params):
         with self.lock:
             if self.supported is None:
-                try:
-                    response = _oneshot_call(binary, "capabilities", "")
-                    self.supported = response.get("stream") is True
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    self.supported = False
+                use_cache = _oneshot_call is _DEFAULT_ONESHOT_CALL
+                cache_key = None
+                if use_cache:
+                    try:
+                        stat = Path(binary).stat()
+                        cache_key = (str(binary), stat.st_size, stat.st_mtime_ns)
+                    except OSError:
+                        pass
+                cached = None
+                if cache_key is not None:
+                    with _STREAM_CAPABILITY_LOCK:
+                        cached = _STREAM_CAPABILITY_CACHE.get(cache_key)
+                if cached is not None:
+                    self.supported = cached
+                else:
+                    try:
+                        response = _oneshot_call(binary, "capabilities", "")
+                        self.supported = response.get("stream") is True
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        self.supported = False
+                    if cache_key is not None:
+                        with _STREAM_CAPABILITY_LOCK:
+                            _STREAM_CAPABILITY_CACHE[cache_key] = self.supported
             if not self.supported:
                 return _oneshot_call(binary, operation, path, **params)
             if self.process is None:
@@ -103,32 +126,42 @@ class _ExcelSession:
                 self.cache.move_to_end(key)
                 return json.loads(self.cache[key][0])
             request = dict(protocol=1, operation=operation, path=str(path), **params)
-            self.process.stdin.write(json.dumps(request, ensure_ascii=False, allow_nan=False) + "\n")
-            self.process.stdin.flush()
-            line = self.process.stdout.readline()
+            try:
+                self.process.stdin.write(json.dumps(request, ensure_ascii=False, allow_nan=False) + "\n")
+                self.process.stdin.flush()
+                line = self.process.stdout.readline()
+            except OSError:
+                self._reset_process()
+                raise ValueError("Rust Excel 会话通信中断") from None
             if not line:
+                self._reset_process()
                 raise ValueError("Rust Excel 会话意外退出")
             response = json.loads(line)
             if not isinstance(response, dict):
+                self._reset_process()
                 raise ValueError("Rust Excel 会话协议不匹配")
             if response.get("protocol") != 1 or "error" in response:
                 raise ValueError(response.get("error", "Rust Excel 会话协议不匹配"))
             if key is not None:
-                stat = source.stat()
-                after = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-                size = len(line.encode("utf-8"))
-                if identity == after and size <= 16 * 1024 * 1024:
-                    while self.cache and (len(self.cache) >= 4 or self.cache_bytes + size > 16 * 1024 * 1024):
-                        _, (_, removed) = self.cache.popitem(last=False)
-                        self.cache_bytes -= removed
-                    self.cache[key] = (line, size)
-                    self.cache_bytes += size
+                try:
+                    stat = source.stat()
+                except OSError:
+                    stat = None
+                if stat is not None:
+                    after = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                    size = len(line.encode("utf-8"))
+                    if identity == after and size <= 16 * 1024 * 1024:
+                        while self.cache and (len(self.cache) >= 4 or self.cache_bytes + size > 16 * 1024 * 1024):
+                            _, (_, removed) = self.cache.popitem(last=False)
+                            self.cache_bytes -= removed
+                        self.cache[key] = (line, size)
+                        self.cache_bytes += size
             return response
 
-    def close(self):
-        self.cache.clear()
-        if self.process is not None:
-            process = self.process
+    def _reset_process(self):
+        process = self.process
+        self.process = None
+        if process is not None:
             try:
                 process.stdin.close()
             except OSError:
@@ -138,7 +171,15 @@ class _ExcelSession:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-            process.stdout.close()
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self.cache.clear()
+        self.cache_bytes = 0
+        self._reset_process()
 
 
 @contextmanager
@@ -206,6 +247,7 @@ class ValueSheet:
         self._from_ISO8601 = from_ISO8601
         self._cast_number = _cast_number
         self.title = data["name"]
+        self.parent = book
         self._data = data
         self._formats = book.formats
         self._date_formats = book.date_formats
@@ -214,6 +256,17 @@ class ValueSheet:
         self._styles = data["styles"]
         self._read_only = read_only
         self._merges = [range_boundaries(ref) for ref in data["merges"]] if not read_only else []
+        merge_cells = sum((r - l + 1) * (b - t + 1) for l, t, r, b in self._merges)
+        if self._merges and merge_cells <= 10_000:
+            self._merge_children = {
+                (row, col)
+                for left, top, right, bottom in self._merges
+                for row in range(top, bottom + 1)
+                for col in range(left, right + 1)
+                if (row, col) != (top, left)
+            }
+        else:
+            self._merge_children = None
         self.max_row = data["max_row"]
         self.max_column = data["max_column"]
         if not read_only:
@@ -256,10 +309,14 @@ class ValueSheet:
             kind = "b"
         elif isinstance(value, str) and kind != "e":
             kind = "s"
-        for left, top, right, bottom in self._merges:
-            if left <= column <= right and top <= row <= bottom and (row, column) != (top, left):
+        if self._merge_children is not None:
+            if (row, column) in self._merge_children:
                 value, fmt, kind = None, "General", "n"
-                break
+        elif self._merges:
+            for left, top, right, bottom in self._merges:
+                if left <= column <= right and top <= row <= bottom and (row, column) != (top, left):
+                    value, fmt, kind = None, "General", "n"
+                    break
         return ValueCell(value, fmt, coordinate, kind)
 
     def __getitem__(self, coordinate):
@@ -311,6 +368,56 @@ class ValueWorkbook:
         pass
 
 
+def read_value_snapshot(path, name, *, max_width):
+    """Return plain rows, bounded width and overflow flag for a read-only sheet.
+
+    Keep the reduced protocol private. It cannot supply styles for cell APIs.
+    Older helpers ignore the flag and are handled by the regular workbook path.
+    """
+    mode = backend_mode()
+    if mode == "python":
+        return None
+    binary = native_binary()
+    if binary is None:
+        if mode == "rust":
+            raise RuntimeError("未安装 Rust Excel 后端，请运行 native/price-xlsx/build.py")
+        return None
+    try:
+        response = call(binary, "read_cells", path, selected=[name], payload={"values_only": True})
+        sheet = ValueWorkbook(response)[name]
+        data = sheet._data
+        if not data.get("values_only") or sheet._date_formats[0]:
+            return None
+        sheet.reset_dimensions()
+        width = min(max_width, sheet.max_column)
+        if not width or not sheet.max_row:
+            return [], 0, False
+        # Only dates, errors, ISO values and exceptional numbers still need
+        # Python conversions. All ordinary values are already typed in Rust.
+        special = set(map(tuple, data["object_cells"]))
+        for mapping in (data["styles"], data["raw_numbers"]):
+            special.update(map(sheet._coordinate_to_tuple, mapping))
+        for row, col in special:
+            rr = row - 1 - data["row_offset"]
+            cc = col - 1 - data["col_offset"]
+            if 0 <= rr < len(data["rows"]) and 0 <= cc < len(data["rows"][rr]):
+                data["rows"][rr][cc] = sheet.cell(row, col).value
+        left = min(width, data["col_offset"])
+        blank = (None,) * width
+        rows = [blank] * sheet.max_row
+        for index, values in enumerate(data["rows"], data["row_offset"]):
+            if any(v is not None for v in values[width - left:]):
+                return [], width, True
+            count = min(len(values), width - left)
+            rows[index] = blank[:left] + tuple(values[:count]) + blank[left + count:]
+        return rows, width, False
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
+        if mode == "rust":
+            raise
+        fallback_warning(exc)
+        return None
+
+
 def read_model_frame(path, preferred="整合数据"):
     """Retain pandas' own Excel header/NA/dtype inference with native values."""
     import pandas as pd
@@ -319,13 +426,16 @@ def read_model_frame(path, preferred="整合数据"):
     if backend_mode() == "python" or (backend_mode() == "auto" and native_binary() is None):
         with pd.ExcelFile(path) as excel:
             return pd.read_excel(excel, sheet_name=preferred if preferred in excel.sheet_names else excel.sheet_names[0])
+    if backend_mode() == "rust" and native_binary() is None:
+        raise RuntimeError("未安装 Rust Excel 后端（toolbox-price-xlsx），无法在 rust 模式下读取工作簿。")
     from pandas.io.excel._openpyxl import OpenpyxlReader
     from pandas.io.common import IOHandles
     class NativeReader(OpenpyxlReader):
         def __init__(self, source):
             binary = native_binary()
             try:
-                self.book = ValueWorkbook(call(binary, "read_frame", source, selected=[preferred]))
+                self.book = ValueWorkbook(call(binary, "read_frame", source, selected=[preferred],
+                                               payload={"model": True}))
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                 if backend_mode() == "rust":
                     raise
@@ -337,6 +447,16 @@ def read_model_frame(path, preferred="整合数据"):
                 return super().get_sheet_data(sheet, file_rows_needed)
             import numpy as np
             data = sheet._data
+            if "model_date_column" in data:
+                column = data["model_date_column"]
+                rows = data["rows"][:file_rows_needed]
+                dates = {}
+                for row in rows[1:]:
+                    serial = row[column]
+                    if serial not in dates:
+                        dates[serial] = sheet._from_excel(serial, epoch=sheet._epoch)
+                    row[column] = dates[serial]
+                return rows
             special = {}
             for coordinate, style in data["styles"].items():
                 if sheet._date_formats[style]:

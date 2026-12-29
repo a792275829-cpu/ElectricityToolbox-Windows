@@ -17,6 +17,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from generate_electricity_report import ReportBuilder, THERMAL_COMPANIES, HAIMEN_UNIT_NAMES, fmt, load_value_workbook, invoke_domain
+from toolbox_native_domain import backend_mode, with_native_session
+from toolbox_native_excel import excel_session
 from toolbox_storage import save_office_atomic
 
 
@@ -160,7 +162,25 @@ def load_report_builder(path: Path) -> ReportBuilder:
         raise
 
 
+_DEFAULT_LOAD_REPORT_BUILDER = load_report_builder
+
+
+@with_native_session
 def workbook_hour_deviations(path: Path, unit_filters: list[str] | None = None) -> list[HourDeviation]:
+    if backend_mode() != "python" and load_report_builder is _DEFAULT_LOAD_REPORT_BUILDER:
+        report_date = ReportBuilder(path)._report_date_text()
+        direct = invoke_domain("trading", "deviations_file", {
+            "path": str(path),
+            "date": report_date,
+            "source_file": str(path),
+            "unit_filters": unit_filters or [],
+        })
+        if isinstance(direct, dict) and "error" in direct:
+            if direct.get("error_type") == "KeyError":
+                raise KeyError(direct["error"])
+            raise ValueError(direct["error"])
+        if isinstance(direct, dict) and "rows" in direct:
+            return [HourDeviation(**row) for row in direct["rows"]]
     builder = load_report_builder(path)
     try:
         report_date = builder._report_date_text()
@@ -377,12 +397,13 @@ def main() -> None:
 
     unit_filters = args.unit or DEFAULT_UNIT_FILTERS
     rows: list[HourDeviation] = []
-    for workbook in workbooks:
-        rows.extend(workbook_hour_deviations(workbook, unit_filters=unit_filters))
-    if not rows:
-        raise SystemExit("没有生成可计算的火电机组逐小时偏差，请检查机组筛选或工作簿报价段。")
+    with excel_session():
+        for workbook in workbooks:
+            rows.extend(workbook_hour_deviations(workbook, unit_filters=unit_filters))
+        if not rows:
+            raise SystemExit("没有生成可计算的火电机组逐小时偏差，请检查机组筛选或工作簿报价段。")
 
-    scores, excluded = rank_plant_days_with_exclusions(rows, args.top)
+        scores, excluded = rank_plant_days_with_exclusions(rows, args.top)
     if args.output:
         output_path = Path(args.output).expanduser()
     else:

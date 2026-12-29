@@ -81,10 +81,35 @@ class NativeReadParityTests(unittest.TestCase):
                             if read_only:
                                 reference.active.reset_dimensions()
                                 actual.active.reset_dimensions()
+                                with patch.dict(os.environ, TOOLBOX_XLSX_BACKEND="rust"):
+                                    rows, width, overflow = native.read_value_snapshot(
+                                        path, sheet.title, max_width=256)
+                                self.assertEqual((width, overflow), (3, False))
+                                values = list(actual.active.iter_rows(values_only=True))
+                                self.assertEqual(rows, values)
+                                self.assertEqual([[type(v) for v in row] for row in rows],
+                                                 [[type(v) for v in row] for row in values])
                             self.assertEqual(snapshot(reference), snapshot(actual))
                         finally:
                             reference.close()
                             actual.close()
+
+    def test_snapshot_padding_and_overflow(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TOOLBOX_XLSX_BACKEND="rust"):
+            path = Path(tmp) / "offset.xlsx"
+            book = Workbook()
+            sheet = book.active
+            sheet["C3"] = "start"
+            sheet["D4"] = False
+            sheet["G6"].number_format = "0.00"
+            book.save(path)
+            rows, width, overflow = native.read_value_snapshot(path, sheet.title, max_width=4)
+            self.assertEqual((len(rows), width, overflow), (6, 4, False))
+            self.assertEqual(rows[0], (None,) * 4)
+            self.assertEqual(rows[2], (None, None, "start", None))
+            self.assertIs(rows[3][3], False)
+            self.assertTrue(native.read_value_snapshot(path, sheet.title, max_width=3)[2])
+            self.assertTrue(native.read_value_snapshot(path, sheet.title, max_width=1)[2])
 
     def test_batch_uses_one_process_and_scope_does_not_leak(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TOOLBOX_XLSX_BACKEND="rust"):

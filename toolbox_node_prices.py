@@ -7,7 +7,8 @@ from datetime import date
 from pathlib import Path
 
 from toolbox_dates import clearing_file_date
-from toolbox_native_excel import load_value_workbook
+from toolbox_native_domain import invoke as invoke_domain
+from toolbox_native_excel import excel_session, load_value_workbook
 
 NODE_TIME_SLOTS = [f"{hour:02d}:{minute:02d}" for hour in range(24) for minute in (0, 15, 30, 45)]
 
@@ -30,6 +31,29 @@ def parse_node_prices(path: Path) -> NodePriceSummary:
     markets = [name for name in ("日前", "实时") if name in path.stem]
     if len(markets) != 1:
         raise ValueError(f"{path.name}：节点电价文件需明确日前或实时类型")
+    native = invoke_domain("trading", "node_prices", {"path": str(path), "filename": path.name})
+    if native is not None:
+        if "error" in native:
+            raise ValueError(native["error"])
+        days: set[date] = set()
+        for title in native["matched_sheets"]:
+            day = clearing_file_date(Path(title))
+            if day is None:
+                raise ValueError(f"{path.name} / {title}：无法识别表格日期")
+            days.add(day)
+        if len(days) != 1:
+            raise ValueError(f"{path.name}：节点数据涉及多个表格日期")
+        day = days.pop()
+        filename_day = clearing_file_date(path)
+        if filename_day is not None and filename_day != day:
+            raise ValueError(f"{path.name}：文件名日期与表格日期不一致")
+        return NodePriceSummary(
+            markets[0],
+            day,
+            [float(v) for v in native["prices"]],
+            int(native["count"]),
+            [float(v) for v in native["province_prices"]],
+        )
     workbook = load_value_workbook(path, read_only=True, data_only=True)
     nodes: dict[str, list[float]] = {}
     province_prices = None
@@ -103,15 +127,16 @@ def collect_node_prices(folder: Path, logger) -> dict[str, NodePriceSummary]:
     results = {}
     sources = {}
     folders = [folder, *sorted(path for path in folder.iterdir() if path.is_dir() and not path.is_symlink())]
-    for directory in folders:
-        for path in sorted(directory.iterdir()):
-            if not path.is_file() or not is_node_price_file(path):
-                continue
-            result = parse_node_prices(path)
-            if result.market in results:
-                raise ValueError(f"海风{result.market}节点电价来源冲突：{sources[result.market]} 与 {path}，请仅保留一份来源")
-            results[result.market] = result
-            sources[result.market] = path
-            logger(f"节点电价：{path.name}，{result.day}，筛选 {result.count} 个节点，按 96 点分别求平均")
-            logger(f"全省电价：{path.name}，{result.day}，直接读取第二个工作表的 96 点电价")
+    with excel_session():
+        for directory in folders:
+            for path in sorted(directory.iterdir()):
+                if not path.is_file() or not is_node_price_file(path):
+                    continue
+                result = parse_node_prices(path)
+                if result.market in results:
+                    raise ValueError(f"海风{result.market}节点电价来源冲突：{sources[result.market]} 与 {path}，请仅保留一份来源")
+                results[result.market] = result
+                sources[result.market] = path
+                logger(f"节点电价：{path.name}，{result.day}，筛选 {result.count} 个节点，按 96 点分别求平均")
+                logger(f"全省电价：{path.name}，{result.day}，直接读取第二个工作表的 96 点电价")
     return results

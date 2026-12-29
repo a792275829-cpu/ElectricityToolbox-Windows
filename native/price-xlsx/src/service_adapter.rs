@@ -146,12 +146,7 @@ impl Client {
                 super::service_diagnostics::run(config, method, params)
             }
             "ui.logs.save" => prefs::export_log(config, params),
-            "tasks.maintenance" => self.python(
-                config,
-                method,
-                &json!({"action":params.get("action").cloned().unwrap_or(json!("status")),
-                    "policy":params["policy"],"data_root":config.data_root()}),
-            ),
+            "ui.updates.page" => open_releases_page(params),
             "ui.market.fields" => {
                 Ok(super::market::execute(&json!({"action":"fields"}))?["fields"].take())
             }
@@ -162,6 +157,7 @@ impl Client {
             "wps.get" | "wps.save" | "wps.import" | "wps.export" => {
                 service_wps::config(config, method, params)
             }
+            "wps.recovery" => service_wps::recovery(config, params),
             "ui.wps.login_status" => match service_wps::local_status(config, params)? {
                 Some(status) => Ok(status),
                 None => self.python(config, method, params),
@@ -221,6 +217,79 @@ fn result(mut reply: Value) -> Result<Value, String> {
     }
 }
 
+const WINDOWS_RELEASES_PREFIXES: [&str; 2] = [
+    "https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases",
+    "https://github.com/a792275829-cpu/electricity_toolbox-Windows/releases",
+];
+
+fn valid_releases_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.contains('\\')
+        || url.contains('?')
+        || url.contains('#')
+    {
+        return false;
+    }
+    let Some(rest) = WINDOWS_RELEASES_PREFIXES
+        .iter()
+        .find_map(|prefix| url.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return false;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    !rest
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+}
+
+fn open_releases_page(params: &Value) -> Result<Value, String> {
+    let url = params
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !valid_releases_url(url) {
+        return Err("发布页面地址无效".into());
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        Ok(json!(rc > 32))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows 浏览器打开".into())
+    }
+}
+
 pub fn read_only(method: &str) -> bool {
     matches!(
         method,
@@ -234,7 +303,6 @@ pub fn read_only(method: &str) -> bool {
             | "ui.group.inspect"
             | "ui.daily.date"
             | "ui.daily.context"
-            | "ui.wps.login_status"
     )
 }
 

@@ -366,6 +366,89 @@ def _read_workbook_groups(path: Path) -> dict[date, WorkbookGroup]:
         raise FileNotFoundError(f"Excel 文件不存在：{path}")
     if path.suffix.lower() != ".xlsx":
         raise ValueError(f"仅支持 .xlsx 工作簿：{path}")
+    native_scan = native_workbook.scan_transaction(path, SHEET_NAME)
+    if native_scan is not None and any(
+        entry[2] == "f_complex"
+        for _, raw_cells in (native_scan.get("rows") or ())
+        for entry in raw_cells
+    ):
+        native_scan = None
+    if native_scan is not None:
+        if native_scan.get("sheet_missing"):
+            raise RuntimeError(f"工作簿中没有工作表 {SHEET_NAME}。")
+        epoch, formats, date_flags, td_flags = native_workbook.resolve_formats(native_scan)
+        groups = {}
+        tail = None
+        cells, formulas, labels, right_labels = {}, {}, [], []
+
+        def finish_group():
+            if tail is None:
+                return
+            if (len(labels) != len(CATEGORY_ORDER) or set(labels) != set(CATEGORY_ORDER)
+                    or right_labels != labels):
+                raise RuntimeError(f"最后一组字段顺序异常或历史组不完整：第 {tail.start_row} 行。")
+            if tail.day_ahead_date - tail.actual_date != timedelta(days=DATE_OFFSET_DAYS):
+                raise RuntimeError(f"第 {tail.start_row} 行日期不符合 D / D-{DATE_OFFSET_DAYS}。")
+            if tail.day_ahead_date in groups:
+                raise ValueError(f"工作簿存在重复日前日期：{tail.day_ahead_date}")
+            groups[tail.day_ahead_date] = WorkbookGroup(tail, dict(cells), dict(formulas), tuple(labels))
+
+        def decode_entry(entry, *, cached: bool = False):
+            if entry is None:
+                return None, "General", False
+            is_formula = entry[2] == "f"
+            style = int(entry[3])
+            if is_formula:
+                if cached:
+                    c_val, c_kind = (entry[4], entry[5]) if len(entry) >= 6 else (None, "")
+                    val, fmt = native_workbook.decode_cell(
+                        c_val, c_kind, style,
+                        epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+                    )
+                    return val, fmt or "General", True
+                fmt = (formats[style] if style < len(formats) else None) or "General"
+                return entry[1], fmt, True
+            val, fmt = native_workbook.decode_cell(
+                entry[1], entry[2], style,
+                epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+            )
+            return val, fmt or "General", False
+
+        for row, raw_cells in native_scan.get("rows") or ():
+            row = int(row)
+            row_map = {int(entry[0]): entry for entry in raw_cells}
+            col4_val, _, _ = decode_entry(row_map.get(4))
+            col11_val, _, _ = decode_entry(row_map.get(11))
+            if col4_val == "统调" and col11_val == "统调":
+                reference = tail.day_ahead_date + timedelta(days=1) if tail else None
+                c_date_val, _, _ = decode_entry(row_map.get(3), cached=True)
+                j_date_val, _, _ = decode_entry(row_map.get(10), cached=True)
+                day = _as_date(c_date_val, epoch=epoch, reference=reference)
+                actual = _as_date(j_date_val, epoch=epoch,
+                                  reference=day - timedelta(days=DATE_OFFSET_DAYS) if day else None)
+                if day is None or actual is None:
+                    raise RuntimeError(f"第 {row} 行日期无法识别；简写日期需要前一组完整日期，日期公式需要有效缓存。")
+                finish_group()
+                tail = WorkbookTail(row, day, actual)
+                cells, formulas, labels, right_labels = {}, {}, [], []
+            if tail is not None and row < tail.start_row + len(CATEGORY_ORDER):
+                category = col4_val
+                labels.append(col4_val)
+                right_labels.append(col11_val)
+                columns = (() if category == "西电" else (5, 6, 7, 8)) + (12, 13, 14, 15)
+                for column in columns:
+                    val, fmt, is_formula = decode_entry(row_map.get(column))
+                    reference = f"{get_column_letter(column)}{row}"
+                    if is_formula:
+                        formulas[reference] = (val, fmt)
+                    else:
+                        cells[reference] = (val, fmt)
+        finish_group()
+        if not groups:
+            raise RuntimeError(f"{SHEET_NAME} 中未找到可接续的日前/实际数据组。")
+        if list(groups) != sorted(groups):
+            raise ValueError("工作簿日期组未按日期递增，停止写入。")
+        return groups
     workbook = openpyxl.load_workbook(path, data_only=False, read_only=True)
     cached = openpyxl.load_workbook(path, data_only=True, read_only=True)
     try:
@@ -715,14 +798,43 @@ def _write_patched_workbook(
     sheet_part = xlsx_sheet_paths(original).get(SHEET_NAME)
     if not sheet_part:
         raise RuntimeError(f"XLSX 包内未找到工作表：{SHEET_NAME}")
-    workbook = openpyxl.load_workbook(original, data_only=False, read_only=True)
-    try:
-        epoch = workbook.epoch
-        date_cells = (workbook[SHEET_NAME][f"C{template_start}"], workbook[SHEET_NAME][f"J{template_start}"])
-        date_encodings = tuple(_date_encoding(cell) for cell in date_cells)
-        date_formats = tuple(cell.number_format for cell in date_cells)
-    finally:
-        workbook.close()
+    snap = native_workbook.read_snapshots(original, {SHEET_NAME: [template_start]}, max_col=10)
+    if snap is not None:
+        epoch, formats, date_flags, td_flags = native_workbook.resolve_formats(snap)
+        row_cells = {
+            int(col): (val, kind, int(style))
+            for col, val, kind, style in (snap.get("sheets", {}).get(SHEET_NAME, {}).get(str(template_start)) or ())
+        }
+        date_encodings_list = []
+        date_formats_list = []
+        for col in (3, 10):
+            entry = row_cells.get(col)
+            if entry is None:
+                val, fmt = None, "General"
+            else:
+                val, fmt = native_workbook.decode_cell(
+                    entry[0], entry[1], entry[2],
+                    epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+                )
+            if openpyxl.styles.numbers.is_date_format(fmt):
+                enc = "serial"
+            elif isinstance(val, (int, float)) and not isinstance(val, bool) and 101 <= val <= 1231:
+                enc = "md"
+            else:
+                enc = "ymd"
+            date_encodings_list.append(enc)
+            date_formats_list.append(fmt)
+        date_encodings = tuple(date_encodings_list)
+        date_formats = tuple(date_formats_list)
+    else:
+        workbook = openpyxl.load_workbook(original, data_only=False, read_only=True)
+        try:
+            epoch = workbook.epoch
+            date_cells = (workbook[SHEET_NAME][f"C{template_start}"], workbook[SHEET_NAME][f"J{template_start}"])
+            date_encodings = tuple(_date_encoding(cell) for cell in date_cells)
+            date_formats = tuple(cell.number_format for cell in date_cells)
+        finally:
+            workbook.close()
     if native_workbook.patch_package(original, temporary, {SHEET_NAME: changes},
             append={SHEET_NAME: _native_append_rows(template_start, pairs, epoch, categories, date_encodings)} if pairs else {}) is not None:
         verify_package_preservation(original, temporary, sheet_part)
@@ -778,38 +890,50 @@ def _values_equal(actual: Any, expected: int | float) -> bool:
 
 
 def verify_workbook(path: Path, prepared: PreparedWorkbook) -> None:
-    workbook = load_value_workbook(path, data_only=True, read_only=True, native_in_auto=False)
-    try:
-        columns = (3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15)
-        snapshots = read_cell_snapshots(workbook, [
-            (SHEET_NAME, f"{get_column_letter(column)}{row}")
-            for row in range(prepared.first_row, prepared.first_row + len(prepared.pairs) * GROUP_HEIGHT)
-            for column in columns
-        ] + [(SHEET_NAME, reference) for reference, _, _ in prepared.cell_expectations])
+    columns = (3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15)
+    target_rows = set(range(prepared.first_row, prepared.first_row + len(prepared.pairs) * GROUP_HEIGHT))
+    for reference, _, _ in prepared.cell_expectations:
+        target_rows.add(int(re.search(r"\d+$", reference)[0]))
+    snap = (
+        native_workbook.read_snapshots(path, {SHEET_NAME: sorted(target_rows)}, data_only=True, max_col=15)
+        if target_rows
+        else None
+    )
+    if snap is not None:
+        epoch, formats, date_flags, td_flags = native_workbook.resolve_formats(snap)
+        decoded: dict[tuple[int, int], tuple[Any, str | None]] = {}
+        for row_str, cells in (snap.get("sheets", {}).get(SHEET_NAME) or {}).items():
+            row_num = int(row_str)
+            for col, val, kind, style in cells:
+                decoded[(row_num, int(col))] = native_workbook.decode_cell(
+                    val, kind, int(style),
+                    epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+                )
         for reference, expected, expected_format in prepared.cell_expectations:
-            actual, number_format = snapshots[(SHEET_NAME, reference)]
+            row_num, col_num = openpyxl.utils.cell.coordinate_to_tuple(reference)
+            actual, number_format = decoded.get((row_num, col_num), (None, None))
             if not _values_equal(actual, expected) or number_format != expected_format:
                 raise RuntimeError(f"历史补录数值或格式回读失败：{SHEET_NAME}!{reference}")
 
         def value(row, column):
-            return snapshots[(SHEET_NAME, f"{get_column_letter(column)}{row}")][0]
+            return decoded.get((row, column), (None, None))[0]
 
         for index, pair in enumerate(prepared.pairs):
             start = prepared.first_row + index * GROUP_HEIGHT
-            day_date = _as_date(value(start, 3), epoch=workbook.epoch, reference=pair.day_ahead_date)
-            actual_date = _as_date(value(start, 10), epoch=workbook.epoch, reference=pair.actual_date)
+            day_date = _as_date(value(start, 3), epoch=epoch, reference=pair.day_ahead_date)
+            actual_date = _as_date(value(start, 10), epoch=epoch, reference=pair.actual_date)
             if day_date != pair.day_ahead_date or actual_date != pair.actual_date:
                 raise RuntimeError(
                     f"日期回读失败：第 {start} 行，"
                     f"日前 {day_date} / 实际 {actual_date}"
                 )
             if prepared.date_number_formats is not None:
-                for column, encoding, expected_format, day in zip(
-                        ("C", "J"), prepared.date_encodings, prepared.date_number_formats,
+                for col_idx, column, encoding, expected_format, day in zip(
+                        (3, 10), ("C", "J"), prepared.date_encodings, prepared.date_number_formats,
                         (pair.day_ahead_date, pair.actual_date)):
-                    actual, number_format = snapshots[(SHEET_NAME, f"{column}{start}")]
+                    actual, number_format = decoded.get((start, col_idx), (None, None))
                     if number_format != expected_format or (encoding != "serial" and
-                            actual != _encoded_date(day, workbook.epoch, encoding)):
+                            actual != _encoded_date(day, epoch, encoding)):
                         raise RuntimeError(f"日期显示格式或编码回读失败：{column}{start}")
             for offset, category in enumerate(prepared.categories):
                 row = start + offset
@@ -817,7 +941,7 @@ def verify_workbook(path: Path, prepared: PreparedWorkbook) -> None:
                     raise RuntimeError(f"字段顺序回读失败：第 {row} 行。")
                 left = tuple(value(row, column) for column in range(5, 9))
                 if category == "西电":
-                    if any(value not in (None, "") for value in left):
+                    if any(v not in (None, "") for v in left):
                         raise RuntimeError(f"日前西电应留空：第 {row} 行。")
                 elif not all(
                     _values_equal(actual, expected)
@@ -830,17 +954,100 @@ def verify_workbook(path: Path, prepared: PreparedWorkbook) -> None:
                     for actual, expected in zip(right, pair.actual[category])
                 ):
                     raise RuntimeError(f"实际数值回读失败：第 {row} 行。")
-    finally:
-        workbook.close()
-    if prepared.preserved_cells:
-        raw = openpyxl.load_workbook(path, data_only=False, read_only=True)
+    else:
+        workbook = load_value_workbook(path, data_only=True, read_only=True, native_in_auto=False)
         try:
-            actual = read_cell_snapshots(raw, ((SHEET_NAME, coordinate) for coordinate in prepared.preserved_cells))
-            for coordinate, expected in prepared.preserved_cells.items():
-                if actual[(SHEET_NAME, coordinate)] != expected:
-                    raise RuntimeError(f"已有单元格回读失败：{coordinate}")
+            snapshots = read_cell_snapshots(workbook, [
+                (SHEET_NAME, f"{get_column_letter(column)}{row}")
+                for row in range(prepared.first_row, prepared.first_row + len(prepared.pairs) * GROUP_HEIGHT)
+                for column in columns
+            ] + [(SHEET_NAME, reference) for reference, _, _ in prepared.cell_expectations])
+            for reference, expected, expected_format in prepared.cell_expectations:
+                actual, number_format = snapshots[(SHEET_NAME, reference)]
+                if not _values_equal(actual, expected) or number_format != expected_format:
+                    raise RuntimeError(f"历史补录数值或格式回读失败：{SHEET_NAME}!{reference}")
+
+            def value(row, column):
+                return snapshots[(SHEET_NAME, f"{get_column_letter(column)}{row}")][0]
+
+            for index, pair in enumerate(prepared.pairs):
+                start = prepared.first_row + index * GROUP_HEIGHT
+                day_date = _as_date(value(start, 3), epoch=workbook.epoch, reference=pair.day_ahead_date)
+                actual_date = _as_date(value(start, 10), epoch=workbook.epoch, reference=pair.actual_date)
+                if day_date != pair.day_ahead_date or actual_date != pair.actual_date:
+                    raise RuntimeError(
+                        f"日期回读失败：第 {start} 行，"
+                        f"日前 {day_date} / 实际 {actual_date}"
+                    )
+                if prepared.date_number_formats is not None:
+                    for column, encoding, expected_format, day in zip(
+                            ("C", "J"), prepared.date_encodings, prepared.date_number_formats,
+                            (pair.day_ahead_date, pair.actual_date)):
+                        actual, number_format = snapshots[(SHEET_NAME, f"{column}{start}")]
+                        if number_format != expected_format or (encoding != "serial" and
+                                actual != _encoded_date(day, workbook.epoch, encoding)):
+                            raise RuntimeError(f"日期显示格式或编码回读失败：{column}{start}")
+                for offset, category in enumerate(prepared.categories):
+                    row = start + offset
+                    if value(row, 4) != category or value(row, 11) != category:
+                        raise RuntimeError(f"字段顺序回读失败：第 {row} 行。")
+                    left = tuple(value(row, column) for column in range(5, 9))
+                    if category == "西电":
+                        if any(value not in (None, "") for value in left):
+                            raise RuntimeError(f"日前西电应留空：第 {row} 行。")
+                    elif not all(
+                        _values_equal(actual, expected)
+                        for actual, expected in zip(left, pair.day_ahead[category])
+                    ):
+                        raise RuntimeError(f"日前数值回读失败：第 {row} 行。")
+                    right = tuple(value(row, column) for column in range(12, 16))
+                    if not all(
+                        _values_equal(actual, expected)
+                        for actual, expected in zip(right, pair.actual[category])
+                    ):
+                        raise RuntimeError(f"实际数值回读失败：第 {row} 行。")
         finally:
-            raw.close()
+            workbook.close()
+    if prepared.preserved_cells:
+        preserved_coords = {
+            coordinate: openpyxl.utils.cell.coordinate_to_tuple(coordinate)
+            for coordinate in prepared.preserved_cells
+        }
+        preserved_rows = sorted({row for row, _ in preserved_coords.values()})
+        psnap = native_workbook.read_snapshots(
+            path, {SHEET_NAME: preserved_rows}, data_only=False, max_col=15
+        )
+        if psnap is not None:
+            epoch, formats, date_flags, td_flags = native_workbook.resolve_formats(psnap)
+            pdecoded: dict[tuple[int, int], tuple[Any, str | None]] = {}
+            pcomplex: set[tuple[int, int]] = set()
+            for row_str, cells in (psnap.get("sheets", {}).get(SHEET_NAME) or {}).items():
+                row_num = int(row_str)
+                for col, val, kind, style in cells:
+                    if kind == "f_complex":
+                        pcomplex.add((row_num, int(col)))
+                        continue
+                    pdecoded[(row_num, int(col))] = native_workbook.decode_cell(
+                        val, kind, int(style),
+                        epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+                    )
+            if not any(pos in pcomplex for pos in preserved_coords.values()):
+                for coordinate, expected in prepared.preserved_cells.items():
+                    actual_pair = pdecoded.get(preserved_coords[coordinate], (None, None))
+                    if actual_pair != expected:
+                        raise RuntimeError(f"已有单元格回读失败：{coordinate}")
+                psnap = True
+            else:
+                psnap = None
+        if psnap is None:
+            raw = openpyxl.load_workbook(path, data_only=False, read_only=True)
+            try:
+                actual = read_cell_snapshots(raw, ((SHEET_NAME, coordinate) for coordinate in prepared.preserved_cells))
+                for coordinate, expected in prepared.preserved_cells.items():
+                    if actual[(SHEET_NAME, coordinate)] != expected:
+                        raise RuntimeError(f"已有单元格回读失败：{coordinate}")
+            finally:
+                raw.close()
 
 
 def prepare_workbook(path: Path, pairs: Iterable[DailyLoadPair], *, overwrite: bool = False,

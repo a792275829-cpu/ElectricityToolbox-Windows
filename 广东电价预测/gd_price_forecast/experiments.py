@@ -22,6 +22,7 @@ from .data import TARGET, load_model_data, split_labeled_prediction_dates
 from .features import build_features, FORECAST_COLUMNS, WEATHER_COLUMNS
 from .modeling import fit_model, predict_model
 from .reporting import write_d1_price_workbook
+from toolbox_native_domain import with_native_session
 
 MODEL_CONFIG = dict(name="hist_l15_experiment", kind="hist_gradient_boosting", params=dict(
     max_iter=200, learning_rate=.05, max_leaf_nodes=15, min_samples_leaf=40,
@@ -53,7 +54,7 @@ def candidate_specs():
 
 def prepare_data(input_path, as_of):
     frame = load_model_data(input_path)
-    labeled, _ = split_labeled_prediction_dates(frame)
+    labeled, _ = split_labeled_prediction_dates(frame, _normalized=frame)
     if labeled.empty:
         raise ValueError('没有完整96点日前电价标签')
     as_of = pd.Timestamp(as_of).normalize()
@@ -121,6 +122,7 @@ def _write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
 
 
+@with_native_session
 def run_comparison(input_path, output_dir, *, as_of, specs=None, development_starts=None, holdout_days=14,
                    future_snapshot=None):
     started = perf_counter()

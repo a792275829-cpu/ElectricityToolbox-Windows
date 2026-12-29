@@ -1,7 +1,12 @@
 //! Bulk trading parsing and analysis. Python retains the document rendering layer.
+use calamine::{open_workbook, Data, Reader as CalamineReader, Xlsx};
+use quick_xml::{events::Event, Reader as XmlReader};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
+use std::fs::File;
+use std::io::Read;
+use zip::ZipArchive;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const THERMAL: [&str; 3] = ["汕头", "海门", "东莞"];
 const RENEWABLE: [&str; 3] = ["海风", "鮀莲", "归湖"];
@@ -107,8 +112,13 @@ fn classify(item: &Value, mode: &str) -> Value {
     })
 }
 fn fmt(x: f64) -> String {
+    if !x.is_finite() {
+        return x.to_string();
+    }
     let raw = format!("{:.2}", x);
-    let (a, b) = raw.split_once('.').unwrap();
+    let Some((a, b)) = raw.split_once('.') else {
+        return raw;
+    };
     let (sign, digits) = if a.starts_with('-') {
         ("-", &a[1..])
     } else {
@@ -813,6 +823,8 @@ pub fn execute(payload: &Value) -> Result<Value> {
             field(payload, "clearing_price"),
         ),
         "report" => report(payload),
+        "report_file" => report_file(payload),
+        "deviations_file" => deviations_file(payload),
         "report_summary" => summary_parse_report(&payload["sheets"]).map_err(|error| {
             if let Some((prefix, _)) = error.to_string().split_once("当前工作表：") {
                 if let Some(names) = payload["available_sheets"].as_array() {
@@ -837,6 +849,8 @@ pub fn execute(payload: &Value) -> Result<Value> {
         }
         "aggregate" => Ok(aggregate(&payload["points"])),
         "summary_parse" => summary_parse(payload),
+        "summary_parse_file" => summary_parse_file(payload),
+        "node_prices" => node_prices(payload),
         other => Err(format!("unknown trading action: {}", other).into()),
     }
 }
@@ -1133,4 +1147,940 @@ fn deviations(payload: &Value) -> Result<Value> {
         }
     }
     Ok(json!(rows))
+}
+
+fn exact_fsum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut partials: Vec<f64> = Vec::new();
+    for mut x in values {
+        let mut i = 0;
+        for j in 0..partials.len() {
+            let mut y = partials[j];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                partials[i] = lo;
+                i += 1;
+            }
+            x = hi;
+        }
+        partials.truncate(i);
+        partials.push(x);
+    }
+    let mut total = 0.0;
+    for p in partials.into_iter().rev() {
+        total += p;
+    }
+    total
+}
+
+fn data_trimmed_text(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(s) => s.trim().to_string(),
+        Data::Int(0) => String::new(),
+        Data::Int(v) => v.to_string(),
+        Data::Float(v) if *v == 0.0 => String::new(),
+        Data::Float(v) => v.to_string(),
+        Data::Bool(false) => String::new(),
+        Data::Bool(true) => "True".to_string(),
+        Data::DateTime(v) => v.as_f64().to_string(),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.trim().to_string(),
+        Data::Error(e) => e.to_string().trim().to_string(),
+    }
+}
+
+fn data_price_float(cell: &Data) -> Option<f64> {
+    match cell {
+        Data::Int(v) => Some(*v as f64),
+        Data::Float(v) if v.is_finite() => Some(*v),
+        Data::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn node_prices(payload: &Value) -> Result<Value> {
+    let path = payload["path"].as_str().ok_or("missing path")?;
+    let filename = payload["filename"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path)
+                .to_string()
+        });
+    let slots: Vec<String> = (0..24)
+        .flat_map(|h| [0, 15, 30, 45].into_iter().map(move |m| format!("{h:02}:{m:02}")))
+        .collect();
+    let mut book: Xlsx<_> = open_workbook(path)?;
+    let sheet_names = book.sheet_names().to_vec();
+    let mut nodes: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut node_index: HashMap<String, usize> = HashMap::new();
+    let mut province_prices: Option<Vec<f64>> = None;
+    let mut matched_sheets: Vec<String> = Vec::new();
+    for (sheet_index, sheet_title) in sheet_names.iter().enumerate() {
+        let range = book.worksheet_range(sheet_title)?;
+        let Some((row_offset, col_offset)) = range.start() else {
+            continue;
+        };
+        if row_offset > 0 {
+            continue;
+        }
+        let col_offset = col_offset as usize;
+        let mut rows_iter = range.rows();
+        let Some(header_row) = rows_iter.next() else {
+            continue;
+        };
+        let mut headers = vec![String::new(); col_offset];
+        headers.extend(header_row.iter().map(data_trimmed_text));
+        let Some(node_col) = headers.iter().position(|h| h == "节点名称") else {
+            continue;
+        };
+        let Some(item_col) = headers.iter().position(|h| h == "数据项") else {
+            continue;
+        };
+        let mut columns = Vec::with_capacity(96);
+        for slot in &slots {
+            let mut found = None;
+            let mut count = 0usize;
+            for (idx, h) in headers.iter().enumerate() {
+                if h == slot {
+                    if found.is_none() {
+                        found = Some(idx);
+                    }
+                    count += 1;
+                }
+            }
+            if count != 1 {
+                return Ok(json!({
+                    "error": format!("{filename} / {sheet_title}：96 点表头缺失或重复 {slot}")
+                }));
+            }
+            columns.push(found.unwrap());
+        }
+        let mut sheet_matched = false;
+        fn get_cell(row: &[Data], col: usize, offset: usize) -> Option<&Data> {
+            col.checked_sub(offset).and_then(|i| row.get(i))
+        }
+        for row in rows_iter {
+            let node = get_cell(row, node_col, col_offset)
+                .map(data_trimmed_text)
+                .unwrap_or_default();
+            let province = sheet_index == 1 && node == "全省";
+            if !province && !node.contains("海风") && !node.contains("升压站") {
+                continue;
+            }
+            let item_ok = matches!(get_cell(row, item_col, col_offset), Some(Data::String(s)) if s.contains("电价"));
+            if !item_ok {
+                return Ok(json!({
+                    "error": format!("{filename} / {node}：数据项不是电价")
+                }));
+            }
+            let mut values = Vec::with_capacity(96);
+            for (slot, &col) in slots.iter().zip(&columns) {
+                let Some(val) = get_cell(row, col, col_offset).and_then(data_price_float) else {
+                    return Ok(json!({
+                        "error": format!("{filename} / {node} / {slot}：电价缺失或无效")
+                    }));
+                };
+                values.push(val);
+            }
+            sheet_matched = true;
+            if province {
+                if let Some(prev) = &province_prices {
+                    if prev != &values {
+                        return Ok(json!({
+                            "error": format!("{filename}：节点重复 {node}，96 点电价不一致，停止汇总")
+                        }));
+                    }
+                    continue;
+                }
+                province_prices = Some(values);
+            } else if let Some(&idx) = node_index.get(&node) {
+                if nodes[idx].1 != values {
+                    return Ok(json!({
+                        "error": format!("{filename}：节点重复 {node}，96 点电价不一致，停止汇总")
+                    }));
+                }
+                continue;
+            } else {
+                node_index.insert(node.clone(), nodes.len());
+                nodes.push((node, values));
+            }
+        }
+        if sheet_matched {
+            matched_sheets.push(sheet_title.clone());
+        }
+    }
+    if nodes.is_empty() {
+        return Ok(json!({"error": format!("{filename}：没有找到名称含海风或升压站的节点")}));
+    }
+    let Some(province_prices) = province_prices else {
+        return Ok(json!({"error": format!("{filename}：第二个工作表中没有找到全省 96 点电价")}));
+    };
+    let count = nodes.len();
+    let prices: Vec<f64> = (0..96)
+        .map(|i| exact_fsum(nodes.iter().map(|(_, vals)| vals[i])) / count as f64)
+        .collect();
+    Ok(json!({
+        "prices": prices,
+        "count": count,
+        "province_prices": province_prices,
+        "matched_sheets": matched_sheets,
+    }))
+}
+
+fn calamine_to_domain_value(cell: &Data) -> Value {
+    match cell {
+        Data::Empty => Value::Null,
+        Data::String(s) => Value::String(s.clone()),
+        Data::Bool(b) => Value::Bool(*b),
+        Data::Int(v) => json!(v),
+        Data::Float(v) if v.is_finite() => json!(v),
+        Data::Float(_) => Value::Null,
+        Data::DateTime(dt) => {
+            let serial = dt.as_f64();
+            if (0.0..1.0).contains(&serial) {
+                let total_secs = (serial * 86400.0).round() as u64;
+                let hour = (total_secs / 3600) % 24;
+                json!({"__toolbox_cell_type": "time", "hour": hour})
+            } else if (1.0..=2_958_465.0).contains(&serial) {
+                let days = serial.floor() as i64;
+                let secs = ((serial - serial.floor()) * 86400.0).round() as i64;
+                let adj_days = if days > 0 && days < 60 { days + 1 } else { days };
+                if let Some(base) = chrono::NaiveDate::from_ymd_opt(1899, 12, 30) {
+                    if let (Some(day_delta), Some(sec_delta)) = (
+                        chrono::Duration::try_days(adj_days),
+                        chrono::Duration::try_seconds(secs),
+                    ) {
+                        if let Some(dt_val) = base
+                            .and_hms_opt(0, 0, 0)
+                            .and_then(|d| d.checked_add_signed(day_delta))
+                            .and_then(|d| d.checked_add_signed(sec_delta))
+                        {
+                            return Value::String(dt_val.format("%Y-%m-%d %H:%M:%S").to_string());
+                        }
+                    }
+                }
+                json!(serial)
+            } else if serial.is_finite() {
+                json!(serial)
+            } else {
+                Value::Null
+            }
+        }
+        Data::DateTimeIso(s) | Data::DurationIso(s) => Value::String(s.clone()),
+        Data::Error(e) => Value::String(e.to_string()),
+    }
+}
+
+fn read_declared_max_row(zip: &mut ZipArchive<File>, entry_path: &str) -> Result<usize> {
+    let xml = read_zip_text(zip, entry_path)?;
+    let mut reader = XmlReader::from_str(&xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut declared = 0usize;
+    let mut max_row_attr = 0usize;
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                b"dimension" => {
+                    for attr in e.attributes() {
+                        let attr = attr?;
+                        if attr.key.as_ref() == b"ref" {
+                            let val = attr.decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                reader.decoder(),
+                            )?;
+                            let end = val.split(':').last().unwrap_or(&val);
+                            if let Ok((r, _)) = crate::cells::coordinate(end) {
+                                declared = r as usize;
+                            }
+                        }
+                    }
+                    if declared > 0 {
+                        return Ok(declared);
+                    }
+                }
+                b"row" => {
+                    for attr in e.attributes() {
+                        let attr = attr?;
+                        if attr.key.as_ref() == b"r" {
+                            let val = attr.decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                reader.decoder(),
+                            )?;
+                            if let Ok(r) = val.parse::<usize>() {
+                                max_row_attr = max_row_attr.max(r);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(declared.max(max_row_attr))
+}
+
+fn load_domain_sheets(path: &str, selected: &[&str]) -> Result<(Value, Vec<String>)> {
+    let mut book: Xlsx<_> = open_workbook(path)?;
+    let available = book.sheet_names().to_vec();
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let (sheet_paths, _) = load_sheet_paths_and_formats(&mut zip)?;
+    let mut sheets = Map::new();
+    for name in &available {
+        if !selected.contains(&name.as_str()) {
+            continue;
+        }
+        let range = book.worksheet_range(name)?;
+        let mut rows = if let Some((row_offset, col_offset)) = range.start() {
+            let mut out = Vec::with_capacity(row_offset as usize + range.height());
+            for _ in 0..row_offset {
+                out.push(Value::Array(Vec::new()));
+            }
+            for row in range.rows() {
+                let mut vals = vec![Value::Null; col_offset as usize];
+                vals.extend(row.iter().map(calamine_to_domain_value));
+                out.push(Value::Array(vals));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        if THERMAL.contains(&name.as_str()) {
+            if let Some(entry_path) = sheet_paths.get(name) {
+                if let Ok(declared_rows) = read_declared_max_row(&mut zip, entry_path) {
+                    // parse_blocks scans at most 30 rows past the last non-empty row;
+                    // cap trailing empty padding to avoid 1M-row OOM on whole-column styles.
+                    let target_len = declared_rows.min(rows.len().saturating_add(64));
+                    while rows.len() < target_len {
+                        rows.push(Value::Array(Vec::new()));
+                    }
+                }
+            }
+        }
+        sheets.insert(name.clone(), Value::Array(rows));
+    }
+    Ok((Value::Object(sheets), available))
+}
+
+fn report_file(payload: &Value) -> Result<Value> {
+    let path = payload["path"].as_str().ok_or("missing path")?;
+    const REPORT_SHEETS: [&str; 10] = [
+        "日前",
+        "新",
+        "快报",
+        "运行补偿",
+        "汕头",
+        "海门",
+        "东莞",
+        "海风",
+        "鮀莲",
+        "归湖",
+    ];
+    let (sheets, available) = load_domain_sheets(path, &REPORT_SHEETS)?;
+    let input = json!({
+        "sheets": sheets,
+        "companies": payload["companies"],
+    });
+    match report(&input) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let mut message = error.to_string();
+            if let Some((prefix, _)) = message.split_once("当前工作表：") {
+                message = format!("{}当前工作表：{}", prefix, available.join("、"));
+            }
+            let error_type = if message.starts_with("Worksheet ")
+                && message.ends_with(" does not exist.")
+            {
+                "KeyError"
+            } else {
+                "ValueError"
+            };
+            Ok(json!({"error": message, "error_type": error_type}))
+        }
+    }
+}
+
+fn deviations_file(payload: &Value) -> Result<Value> {
+    let path = payload["path"].as_str().ok_or("missing path")?;
+    const DEV_SHEETS: [&str; 4] = ["运行补偿", "汕头", "海门", "东莞"];
+    let (sheets, _) = load_domain_sheets(path, &DEV_SHEETS)?;
+    if sheets.get("运行补偿").is_none() {
+        return Ok(json!({
+            "error": "Worksheet 运行补偿 does not exist.",
+            "error_type": "KeyError",
+        }));
+    }
+    let cards = parse_offers(&sheets["运行补偿"]);
+    let mut hourly = Map::new();
+    let mut unit_order = Vec::new();
+    for plant in THERMAL {
+        if let Some(rows) = sheets.get(plant) {
+            let blocks = parse_blocks(rows, plant);
+            hourly.extend(blocks["hourly"].as_object().unwrap().clone());
+            unit_order.extend(list(&blocks["unit_order"]).iter().cloned());
+        }
+    }
+    let rows = deviations(&json!({
+        "date": payload["date"],
+        "source_file": payload["source_file"],
+        "unit_order": unit_order,
+        "hourly": hourly,
+        "offer_cards": cards,
+        "unit_filters": payload["unit_filters"],
+    }))?;
+    Ok(json!({"rows": rows}))
+}
+
+fn builtin_number_format(id: u32) -> &'static str {
+    match id {
+        0 => "General",
+        1 => "0",
+        2 => "0.00",
+        3 => "#,##0",
+        4 => "#,##0.00",
+        5 => "\"$\"#,##0_);(\"$\"#,##0)",
+        6 => "\"$\"#,##0_);[Red](\"$\"#,##0)",
+        7 => "\"$\"#,##0.00_);(\"$\"#,##0.00)",
+        8 => "\"$\"#,##0.00_);[Red](\"$\"#,##0.00)",
+        9 => "0%",
+        10 => "0.00%",
+        11 => "0.00E+00",
+        12 => "# ?/?",
+        13 => "# ??/??",
+        14 => "mm-dd-yy",
+        15 => "d-mmm-yy",
+        16 => "d-mmm",
+        17 => "mmm-yy",
+        18 => "h:mm AM/PM",
+        19 => "h:mm:ss AM/PM",
+        20 => "h:mm",
+        21 => "h:mm:ss",
+        22 => "m/d/yy h:mm",
+        37 => "#,##0_);(#,##0)",
+        38 => "#,##0_);[Red](#,##0)",
+        39 => "#,##0.00_);(#,##0.00)",
+        40 => "#,##0.00_);[Red](#,##0.00)",
+        41 => "_(* #,##0_);_(* \\(#,##0\\);_(* \"-\"_);_(@_)",
+        42 => "_(\"$\"* #,##0_);_(\"$\"* \\(#,##0\\);_(\"$\"* \"-\"_);_(@_)",
+        43 => "_(* #,##0.00_);_(* \\(#,##0.00\\);_(* \"-\"??_);_(@_)",
+        44 => "_(\"$\"* #,##0.00_)_(\"$\"* \\(#,##0.00\\)_(\"$\"* \"-\"??_)_(@_)",
+        45 => "mm:ss",
+        46 => "[h]:mm:ss",
+        47 => "mmss.0",
+        48 => "##0.0E+0",
+        49 => "@",
+        _ => "General",
+    }
+}
+
+fn resolve_zip_target(target: &str) -> Result<String> {
+    let full = if target.starts_with('/') {
+        target[1..].to_string()
+    } else {
+        format!("xl/{target}")
+    };
+    let mut parts = Vec::new();
+    for part in full.split('/') {
+        match part {
+            "" | "." => (),
+            ".." => {
+                parts.pop().ok_or("invalid worksheet relationship")?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn read_zip_text(zip: &mut ZipArchive<File>, entry: &str) -> Result<String> {
+    let mut text = String::new();
+    zip.by_name(entry)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn load_sheet_paths_and_formats(
+    zip: &mut ZipArchive<File>,
+) -> Result<(HashMap<String, String>, Vec<String>)> {
+    let mut sheet_rids = Vec::new();
+    {
+        let wb_xml = read_zip_text(zip, "xl/workbook.xml")?;
+        let mut reader = XmlReader::from_str(&wb_xml);
+        reader.config_mut().expand_empty_elements = true;
+        loop {
+            match reader.read_event()? {
+                Event::Start(e) if e.local_name().as_ref() == b"sheet" => {
+                    let mut name = None;
+                    let mut rid = None;
+                    for attr in e.attributes() {
+                        let attr = attr?;
+                        let key = attr.key.as_ref();
+                        let val = attr
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                reader.decoder(),
+                            )?
+                            .into_owned();
+                        if key == b"name" {
+                            name = Some(val);
+                        } else if key.ends_with(b":id") {
+                            rid = Some(val);
+                        }
+                    }
+                    if let (Some(n), Some(r)) = (name, rid) {
+                        sheet_rids.push((n, r));
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    let mut rels = HashMap::new();
+    {
+        let rels_xml = read_zip_text(zip, "xl/_rels/workbook.xml.rels")?;
+        let mut reader = XmlReader::from_str(&rels_xml);
+        reader.config_mut().expand_empty_elements = true;
+        loop {
+            match reader.read_event()? {
+                Event::Start(e) if e.local_name().as_ref() == b"Relationship" => {
+                    let mut id = None;
+                    let mut target = None;
+                    for attr in e.attributes() {
+                        let attr = attr?;
+                        let val = attr
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                reader.decoder(),
+                            )?
+                            .into_owned();
+                        match attr.key.as_ref() {
+                            b"Id" => id = Some(val),
+                            b"Target" => target = Some(val),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(i), Some(t)) = (id, target) {
+                        rels.insert(i, t);
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    let mut sheet_paths = HashMap::new();
+    for (name, rid) in sheet_rids {
+        if let Some(target) = rels.get(&rid) {
+            sheet_paths.insert(name, resolve_zip_target(target)?);
+        }
+    }
+
+    let mut custom_formats: HashMap<u32, String> = HashMap::new();
+    let mut format_ids: Vec<u32> = Vec::new();
+    if let Ok(styles_xml) = read_zip_text(zip, "xl/styles.xml") {
+        let mut reader = XmlReader::from_str(&styles_xml);
+        reader.config_mut().expand_empty_elements = true;
+        let mut in_cell_xfs = false;
+        loop {
+            match reader.read_event()? {
+                Event::Start(e) => match e.local_name().as_ref() {
+                    b"numFmt" => {
+                        let mut id = None;
+                        let mut code = None;
+                        for attr in e.attributes() {
+                            let attr = attr?;
+                            let val = attr
+                                .decoded_and_normalized_value(
+                                    quick_xml::XmlVersion::Implicit1_0,
+                                    reader.decoder(),
+                                )?
+                                .into_owned();
+                            match attr.key.as_ref() {
+                                b"numFmtId" => id = val.parse::<u32>().ok(),
+                                b"formatCode" => code = Some(val),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(i), Some(c)) = (id, code) {
+                            custom_formats.insert(i, c);
+                        }
+                    }
+                    b"cellXfs" => in_cell_xfs = true,
+                    b"xf" if in_cell_xfs => {
+                        let mut num_fmt_id = 0u32;
+                        for attr in e.attributes() {
+                            let attr = attr?;
+                            if attr.key.as_ref() == b"numFmtId" {
+                                let val = attr.decoded_and_normalized_value(
+                                    quick_xml::XmlVersion::Implicit1_0,
+                                    reader.decoder(),
+                                )?;
+                                if let Ok(parsed) = val.parse::<u32>() {
+                                    num_fmt_id = parsed;
+                                }
+                            }
+                        }
+                        format_ids.push(num_fmt_id);
+                    }
+                    _ => {}
+                },
+                Event::End(e) if e.local_name().as_ref() == b"cellXfs" => {
+                    in_cell_xfs = false;
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    if format_ids.is_empty() {
+        format_ids.push(0);
+    }
+    let xf_formats = format_ids
+        .into_iter()
+        .map(|id| {
+            custom_formats
+                .get(&id)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| builtin_number_format(id).to_string())
+        })
+        .collect();
+    Ok((sheet_paths, xf_formats))
+}
+
+fn read_column_styles(
+    zip: &mut ZipArchive<File>,
+    entry_path: &str,
+    col_a: u32,
+    col_b: u32,
+) -> Result<HashMap<(u32, u32), u32>> {
+    let xml = read_zip_text(zip, entry_path)?;
+    let mut reader = XmlReader::from_str(&xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut styles = HashMap::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) if e.local_name().as_ref() == b"c" => {
+                let mut coord = None;
+                let mut style = None;
+                for attr in e.attributes() {
+                    let attr = attr?;
+                    match attr.key.as_ref() {
+                        b"r" => {
+                            coord = Some(
+                                attr.decoded_and_normalized_value(
+                                    quick_xml::XmlVersion::Implicit1_0,
+                                    reader.decoder(),
+                                )?
+                                .into_owned(),
+                            )
+                        }
+                        b"s" => {
+                            style = attr
+                                .decoded_and_normalized_value(
+                                    quick_xml::XmlVersion::Implicit1_0,
+                                    reader.decoder(),
+                                )?
+                                .parse::<u32>()
+                                .ok()
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(r), Some(s)) = (coord, style) {
+                    if let Ok((row, col)) = crate::cells::coordinate(&r) {
+                        if col == col_a || col == col_b {
+                            styles.insert((row, col), s);
+                        }
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(styles)
+}
+
+fn summary_data_numeric(cell: &Data, fmt: &str) -> Result<Value> {
+    let mut format = if fmt.is_empty() {
+        "General".to_string()
+    } else {
+        fmt.to_string()
+    };
+    let value = match cell {
+        Data::Int(v) => *v as f64,
+        Data::Float(v) if v.is_finite() => *v,
+        Data::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Data::String(raw) => {
+            let s = raw.replace(',', "").trim().to_string();
+            if s.is_empty() {
+                return Err("数值为空".into());
+            }
+            if format == "General" {
+                if let Some((_, decimal)) = s.split_once('.') {
+                    if !decimal.is_empty() && decimal.chars().all(|c| c.is_ascii_digit()) {
+                        format = format!("0.{}", "0".repeat(decimal.len()));
+                    }
+                }
+            }
+            s.parse::<f64>()?
+        }
+        _ => return Err("数值为空".into()),
+    };
+    if !value.is_finite() {
+        return Err("数值必须有限".into());
+    }
+    Ok(json!({"value": value, "number_format": format}))
+}
+
+fn summary_time_slot(cell: &Data) -> String {
+    if let Data::DateTime(dt) = cell {
+        let serial = dt.as_f64();
+        if (0.0..1.0).contains(&serial) {
+            let total_secs = (serial * 86400.0).round() as u64;
+            let hour = (total_secs / 3600) % 24;
+            let minute = (total_secs % 3600) / 60;
+            return format!("{hour:02}:{minute:02}");
+        }
+    }
+    let raw = data_trimmed_text(cell);
+    if let Some((h, m)) = raw.split_once(':') {
+        if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(parsed) = h.parse::<u32>() {
+                return format!("{:02}:{}", parsed, m.chars().take(2).collect::<String>());
+            }
+        }
+    }
+    raw
+}
+
+fn summary_parse_file(payload: &Value) -> Result<Value> {
+    let path = payload["path"].as_str().ok_or("missing path")?;
+    let filename = payload["filename"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path)
+                .to_string()
+        });
+    let mut book: Xlsx<_> = open_workbook(path)?;
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let (sheet_paths, xf_formats) = load_sheet_paths_and_formats(&mut zip)?;
+    let mut out = Vec::new();
+    for sheet_name in book.sheet_names().to_vec() {
+        let range = book.worksheet_range(&sheet_name)?;
+        let Some((row_offset, col_offset)) = range.start() else {
+            continue;
+        };
+        if row_offset > 0 {
+            continue;
+        }
+        let col_offset = col_offset as usize;
+        let mut rows_iter = range.rows();
+        let Some(header_row) = rows_iter.next() else {
+            continue;
+        };
+        let mut headers = vec![String::new(); col_offset];
+        headers.extend(header_row.iter().map(data_trimmed_text));
+        let find = |keyword: &str| headers.iter().position(|h| h.contains(keyword));
+        let (Some(tc), Some(ec), Some(pc)) = (
+            find("时刻"),
+            find("电量"),
+            find("结算电价").or_else(|| find("出清电价")),
+        ) else {
+            continue;
+        };
+        let col_styles = if let Some(entry_path) = sheet_paths.get(&sheet_name) {
+            read_column_styles(&mut zip, entry_path, (ec + 1) as u32, (pc + 1) as u32)?
+        } else {
+            HashMap::new()
+        };
+        let format_at = |row: u32, col: u32| -> &str {
+            col_styles
+                .get(&(row, col))
+                .and_then(|&idx| xf_formats.get(idx as usize))
+                .map(String::as_str)
+                .unwrap_or("General")
+        };
+        fn get_cell(row: &[Data], col: usize, offset: usize) -> Option<&Data> {
+            col.checked_sub(offset).and_then(|i| row.get(i))
+        }
+        let mut by_hour: BTreeMap<String, (Value, Value)> = BTreeMap::new();
+        for (idx, row) in rows_iter.enumerate() {
+            let excel_row = (idx + 2) as u32;
+            let Some(time_cell) = get_cell(row, tc, col_offset) else {
+                continue;
+            };
+            let slot = summary_time_slot(time_cell);
+            if !(0..24).any(|h| slot == format!("{h:02}:00")) {
+                continue;
+            }
+            if by_hour.contains_key(&slot) {
+                return Ok(json!({
+                    "error": format!("{filename} / {sheet_name}：时段重复 {slot}，停止汇总")
+                }));
+            }
+            let e_cell = get_cell(row, ec, col_offset).unwrap_or(&Data::Empty);
+            let p_cell = get_cell(row, pc, col_offset).unwrap_or(&Data::Empty);
+            let energy = summary_data_numeric(e_cell, format_at(excel_row, (ec + 1) as u32));
+            let price = summary_data_numeric(p_cell, format_at(excel_row, (pc + 1) as u32));
+            match (energy, price) {
+                (Ok(e), Ok(p)) => {
+                    by_hour.insert(slot, (e, p));
+                }
+                _ => {
+                    return Ok(json!({
+                        "error": format!("{filename} / {sheet_name} / {slot}：电量或电价缺失或无效")
+                    }));
+                }
+            }
+        }
+        let missing: Vec<_> = (0..24)
+            .map(|h| format!("{h:02}:00"))
+            .filter(|h| !by_hour.contains_key(h))
+            .collect();
+        if !missing.is_empty() {
+            return Ok(json!({
+                "error": format!("{filename} / {sheet_name}：缺少时段 {}", missing.join(", "))
+            }));
+        }
+        let digits = sheet_name.split('#').skip(1).find_map(|tail| {
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                None
+            } else {
+                Some(digits)
+            }
+        });
+        let unit = if let Some(digits) = digits {
+            let normalized = digits.trim_start_matches('0');
+            format!(
+                "{}号机",
+                if normalized.is_empty() {
+                    "0"
+                } else {
+                    normalized
+                }
+            )
+        } else {
+            sheet_name.trim().to_string()
+        };
+        out.push(json!({
+            "unit_name": unit,
+            "energy": by_hour.values().map(|p| p.0.clone()).collect::<Vec<_>>(),
+            "price": by_hour.values().map(|p| p.1.clone()).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(json!({"units": out}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_xlsxwriter::{Format, Workbook};
+
+    #[test]
+    fn summary_parse_file_reads_units_and_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("日前交易结果查询.xlsx");
+        let mut book = Workbook::new();
+        let ws = book.add_worksheet();
+        ws.set_name("汕头#01机组").unwrap();
+        ws.write_string(0, 0, "时刻").unwrap();
+        ws.write_string(0, 1, "日前出清电量").unwrap();
+        ws.write_string(0, 2, "结算电价").unwrap();
+        let e_fmt = Format::new().set_num_format("0.000");
+        let p_fmt = Format::new().set_num_format("0.00");
+        for h in 0..24u32 {
+            ws.write_string(h + 1, 0, format!("{h}:00")).unwrap();
+            ws.write_number_with_format(h + 1, 1, 100.0 + h as f64, &e_fmt)
+                .unwrap();
+            ws.write_number_with_format(h + 1, 2, 300.5 + h as f64, &p_fmt)
+                .unwrap();
+        }
+        book.save(&file).unwrap();
+
+        let res = summary_parse_file(&json!({
+            "path": file.to_string_lossy(),
+            "filename": "日前交易结果查询.xlsx"
+        }))
+        .unwrap();
+        let units = res["units"].as_array().unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0]["unit_name"], "1号机");
+        assert_eq!(units[0]["energy"][0]["value"], 100.0);
+        assert_eq!(units[0]["energy"][0]["number_format"], "0.000");
+        assert_eq!(units[0]["price"][23]["value"], 323.5);
+        assert_eq!(units[0]["price"][23]["number_format"], "0.00");
+    }
+
+    #[test]
+    fn node_prices_reads_offshore_average_and_province() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("日前节点电价查询(2026-12-21).xlsx");
+        let mut book = Workbook::new();
+        let slots: Vec<String> = (0..24)
+            .flat_map(|h| [0, 15, 30, 45].into_iter().map(move |m| format!("{h:02}:{m:02}")))
+            .collect();
+        let ws1 = book.add_worksheet();
+        ws1.set_name("2026-12-21").unwrap();
+        ws1.write_string(0, 0, "节点名称").unwrap();
+        ws1.write_string(0, 1, "数据项").unwrap();
+        for (i, slot) in slots.iter().enumerate() {
+            ws1.write_string(0, (i + 2) as u16, slot).unwrap();
+        }
+        ws1.write_string(1, 0, "粤东海风1号").unwrap();
+        ws1.write_string(1, 1, "日前节点电价").unwrap();
+        ws1.write_string(2, 0, "阳江升压站").unwrap();
+        ws1.write_string(2, 1, "日前节点电价").unwrap();
+        ws1.write_string(3, 0, "普通220kV站").unwrap();
+        ws1.write_string(3, 1, "日前节点电价").unwrap();
+        for i in 0..96 {
+            ws1.write_number(1, (i + 2) as u16, 100.0 + i as f64).unwrap();
+            ws1.write_number(2, (i + 2) as u16, 200.0 + i as f64).unwrap();
+            ws1.write_number(3, (i + 2) as u16, 999.0).unwrap();
+        }
+        let ws2 = book.add_worksheet();
+        ws2.set_name("2026.12.21全省").unwrap();
+        ws2.write_string(0, 0, "节点名称").unwrap();
+        ws2.write_string(0, 1, "数据项").unwrap();
+        for (i, slot) in slots.iter().enumerate() {
+            ws2.write_string(0, (i + 2) as u16, slot).unwrap();
+        }
+        ws2.write_string(1, 0, "全省").unwrap();
+        ws2.write_string(1, 1, "日前电价").unwrap();
+        for i in 0..96 {
+            ws2.write_number(1, (i + 2) as u16, 350.0 + i as f64).unwrap();
+        }
+        book.save(&file).unwrap();
+
+        let res = node_prices(&json!({
+            "path": file.to_string_lossy(),
+            "filename": "日前节点电价查询(2026-12-21).xlsx"
+        }))
+        .unwrap();
+        assert_eq!(res["count"], 2);
+        assert_eq!(res["prices"][0], 150.0);
+        assert_eq!(res["prices"][95], 245.0);
+        assert_eq!(res["province_prices"][0], 350.0);
+        assert_eq!(res["matched_sheets"], json!(["2026-12-21", "2026.12.21全省"]));
+    }
 }

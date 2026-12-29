@@ -13,6 +13,7 @@ mod sections;
 mod trading;
 mod forecast;
 mod pdf_chart;
+mod winrt_ocr;
 mod http_client;
 mod market_payload;
 mod realtime_units;
@@ -58,7 +59,7 @@ fn execute(request: Request) -> Result<Value, Box<dyn std::error::Error>> {
     }
     match request.operation.as_str() {
         "capabilities" => Ok(
-            serde_json::json!({"protocol":1,"stream":true,"wps_ranges_decoded":true,"operations":["unmix","sheet_data","realtime_units","read_frame","write_frame","wps_url_choices","wps_ranges","market_manual","sections","trading","forecast","pdf_chart","market_payload","workbook"],"domains":["sections","trading","forecast","pdf_chart","market_payload","workbook"]}),
+            serde_json::json!({"protocol":1,"stream":true,"wps_ranges_decoded":true,"operations":["unmix","sheet_data","realtime_units","read_frame","write_frame","write_frame_bin","wps_url_choices","wps_ranges","market_manual","sections","trading","forecast","pdf_chart","market_payload","workbook"],"domains":["sections","trading","forecast","pdf_chart","market_payload","workbook"]}),
         ),
         "sections" => Ok(serde_json::json!({"protocol":1,"result":sections::execute(&request.payload)?})),
         "trading" => Ok(serde_json::json!({"protocol":1,"result":trading::execute(&request.payload)?})),
@@ -72,9 +73,13 @@ fn execute(request: Request) -> Result<Value, Box<dyn std::error::Error>> {
         "unmix" => compute::unmix(&request.payload),
         "sheet_data" => compute::sheet_data(&request.payload),
         "write_frame" => frame::write(&request.payload),
+        "write_frame_bin" => frame::write_bin(&request.payload),
         "realtime_units" => realtime_units::read(&request.path,request.payload),
+        "read_cells" if request.payload["values_only"] == true => {
+            cells::values(&request.path, &request.selected)
+        }
         "read_cells" => cells::read(&request.path, &request.selected),
-        "read_frame" => cells::frame(&request.path, &request.selected),
+        "read_frame" => cells::frame(&request.path, &request.selected, request.payload["model"] == true),
         "read_cells_many" => {
             let books: Vec<Value> = request
                 .paths

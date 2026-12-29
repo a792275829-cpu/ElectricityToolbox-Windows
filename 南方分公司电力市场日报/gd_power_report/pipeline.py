@@ -186,7 +186,7 @@ def _compare_previous_day(report, previous):
     previous_market = previous.get("market_cards") or []
     dates = [report["report_date_label"], previous["report_date_label"]]
     result = None
-    if backend_mode() != "python":
+    if backend_mode() == "rust":
         result = invoke("market_payload", "day_comparisons", dict(
             cards=_comparison_inputs(cards), previous_cards=_comparison_inputs(previous["cards"]),
             market=_comparison_inputs(market), previous_market=_comparison_inputs(previous_market),
@@ -276,7 +276,7 @@ def _adopt_realtime_detail_source(
 def _check_realtime_detail_totals(
     detail_report: dict[str, Any], unit_rows: list[dict[str, Any]],
 ) -> tuple[float, float]:
-    if backend_mode() != "python":
+    if backend_mode() == "rust":
         result = invoke("market_payload", "realtime_totals", {
             "cards": _comparison_inputs(detail_report.get("realtime", {}).get("cards", [])),
             "units": [row.get("realtime") for row in unit_rows],

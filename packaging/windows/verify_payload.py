@@ -85,12 +85,23 @@ def verify(root: Path = ROOT, *, development_build: bool = False, payload_dir: P
             raise RuntimeError(f"payload 文件与受管清单不一致：{name}；请重新运行 build.ps1")
         if build_support.sha256(assembled[name]) != files[name]:
             raise RuntimeError(f"payload 文件与受管清单哈希不一致：{name}；请重新运行 build.ps1")
-    sources = sorted((root / "native/price-xlsx/src").glob("*.rs"), key=lambda path: path.stat().st_mtime)
-    if sources and helper.stat().st_mtime < sources[-1].stat().st_mtime:
-        raise RuntimeError(
-            f"内置 toolbox-service.exe 早于 Rust 源码 {sources[-1].name}；"
-            "请重新运行 build.ps1 重编译"
-        )
+    rust_inputs = list((root / "native/price-xlsx/src").rglob("*.rs")) + [
+        p for p in (root / "native/price-xlsx/Cargo.toml", root / "native/price-xlsx/Cargo.lock") if p.is_file()
+    ]
+    sources = sorted(rust_inputs, key=lambda path: path.stat().st_mtime)
+    if sources:
+        newest = sources[-1]
+        if helper.stat().st_mtime < newest.stat().st_mtime:
+            raise RuntimeError(
+                f"内置 toolbox-service.exe 早于 Rust 源码 {newest.relative_to(root).as_posix()}；"
+                "请重新运行 build.ps1 重编译"
+            )
+        price_xlsx_bin = app / "500kV断面分析/bin/toolbox-price-xlsx.exe"
+        if price_xlsx_bin.is_file() and price_xlsx_bin.stat().st_mtime < newest.stat().st_mtime:
+            raise RuntimeError(
+                f"内置 toolbox-price-xlsx.exe 早于 Rust 源码 {newest.relative_to(root).as_posix()}；"
+                "请重新运行 build.ps1 重编译"
+            )
     pinned = (root / ".python-version").read_text(encoding="utf-8").strip()
     runtime = payload / "runtime/python/python.exe"
     if not runtime.is_file():

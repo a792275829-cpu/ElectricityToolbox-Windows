@@ -113,7 +113,7 @@ pub(super) fn candidates(p: &Value) -> Result<Value> {
         ranked.sort_unstable_by(|a, b| {
             let (ra, rb) = (&records[a.0], &records[b.0]);
             b.2.total_cmp(&a.2)
-                .then_with(|| rb.confidence.partial_cmp(&ra.confidence).unwrap())
+                .then_with(|| rb.confidence.total_cmp(&ra.confidence))
                 .then_with(|| ra.id.cmp(rb.id))
         });
         ranked.truncate(limit);

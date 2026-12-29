@@ -12,6 +12,7 @@ WORKSPACE = Path(__file__).resolve().parent.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from toolbox_dates import parse_date_input
+from toolbox_native_domain import with_native_session
 from toolbox_task_output import record_task_output
 
 from gd_power_report.company_clearing_xlsx import (
@@ -25,6 +26,7 @@ from gd_power_report.pipeline import run_pipeline
 from gd_power_report.workbook_reader import reuse_workbook_inputs
 
 
+@with_native_session
 @reuse_workbook_inputs
 def main() -> int:
     parser = argparse.ArgumentParser(description="生成南方分公司电力市场日报 PDF")

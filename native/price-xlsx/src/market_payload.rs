@@ -45,13 +45,16 @@ fn market_date(v: &Value) -> String {
 }
 fn trade_date(v: &Value) -> String {
     if let Some(n) = v.as_f64() {
-        if (0.0..1.0).contains(&n) {
+        if !n.is_finite() || !(1.0..=2_958_465.0).contains(&n) {
             return String::new();
         }
         let offset = if (1.0..60.0).contains(&n) { 1 } else { 0 };
-        return (NaiveDate::from_ymd_opt(1899, 12, 30).unwrap()
-            + Duration::days(n.floor() as i64 + offset))
-        .to_string();
+        if let Some(date) = NaiveDate::from_ymd_opt(1899, 12, 30)
+            .and_then(|base| base.checked_add_signed(Duration::days(n.floor() as i64 + offset)))
+        {
+            return date.to_string();
+        }
+        return String::new();
     }
     let text: String = txt(v).trim().chars().take(10).collect();
     for fmt in ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日", "%Y%m%d"] {
@@ -255,11 +258,10 @@ fn points(raw: &Value, scale: f64, label: &str) -> R {
         .collect();
     Ok(json!({"value":ns?}))
 }
-fn load_summary(p: &Value, transaction: bool) -> R {
+fn load_summary_one(p: &Value, kind: &str, transaction: bool) -> R {
     let data = &p["dataset"];
     let items = load_items(data);
-    let kind = txt(&p["load_type"]);
-    let s = series(items, &kind);
+    let s = series(items, kind);
     if s.is_null() {
         return Err(format!("缺少 loadType={kind}").into());
     }
@@ -307,6 +309,27 @@ fn load_summary(p: &Value, transaction: bool) -> R {
         ns[3] = rounded(ns[3] * 100000., 10)
     }
     Ok(json!(ns))
+}
+
+fn load_summary(p: &Value, transaction: bool) -> R {
+    let kind = txt(&p["load_type"]);
+    load_summary_one(p, &kind, transaction)
+}
+
+fn load_summary_batch(p: &Value) -> R {
+    let kinds = arr(&p["load_types"]);
+    let mut all = Vec::with_capacity(kinds.len() * 4);
+    for k in kinds {
+        let kind = txt(k);
+        let one = load_summary_one(p, &kind, false)?;
+        if one.is_object() && one.get("unavailable").is_some() {
+            return Ok(one);
+        }
+        if let Some(items) = one.as_array() {
+            all.extend(items.iter().cloned());
+        }
+    }
+    Ok(json!(all))
 }
 
 fn status(hours: &Value, realtime: Option<f64>, actual: Option<f64>) -> (String, String) {
@@ -478,6 +501,7 @@ pub fn execute(p: &Value) -> R {
         "day_comparisons" => reconcile::compare(p),
         "realtime_totals" => reconcile::totals(p),
         "online_energy_blocks" => daily_report::energy_blocks(p),
+        "online_energy_rows" => crate::frame::energy_rows(p),
         "classify_unit_status" => {
             let (a, b) = status(&p["hours"], num(&p["realtime"]), num(&p["actual"]));
             Ok(json!([a, b]))
@@ -766,6 +790,7 @@ pub fn execute(p: &Value) -> R {
             )
         }
         "market_load_summary" => load_summary(p, false),
+        "market_load_batch" => load_summary_batch(p),
         "transaction_load_summary" => load_summary(p, true),
         "points24" => points(&p["raw"], num(&p["scale"]).unwrap_or(1.), &txt(&p["label"])),
         "forecast_payload" => {

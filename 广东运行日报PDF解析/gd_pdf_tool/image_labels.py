@@ -1,18 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import tempfile
 from pathlib import Path
+from toolbox_native_domain import backend_mode, invoke
 from toolbox_platform import hidden_process_options, windows_powershell_executable, windows_system_environment
 
 
-def recognize_image_labels(image_path: Path) -> list[dict]:
-    """Use Windows OCR with normalized bottom-left bounding boxes."""
+def _recognize_image_labels_powershell(resolved: Path) -> list[dict]:
     helper = Path(__file__).with_name("recognize_image_labels.ps1")
     command = [str(windows_powershell_executable()), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-               "-File", str(helper), str(image_path.resolve())]
+               "-File", str(helper), str(resolved)]
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -23,6 +24,28 @@ def recognize_image_labels(image_path: Path) -> list[dict]:
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         detail = getattr(exc, "stderr", None) or str(exc)
         raise RuntimeError(f"图片标签识别失败：{detail.strip()}") from exc
+
+
+def recognize_image_labels(image_path: Path) -> list[dict]:
+    """Use Windows OCR with normalized bottom-left bounding boxes."""
+    resolved = image_path.resolve()
+    mode = backend_mode()
+    if os.name == "nt" and mode != "python":
+        try:
+            response = invoke("pdf_chart", "ocr_image_labels", {"path": str(resolved)})
+        except Exception as exc:
+            if mode == "rust":
+                raise RuntimeError(f"图片标签识别失败：{exc}") from exc
+            response = None
+        if isinstance(response, dict):
+            if "error" in response:
+                raise RuntimeError(f"图片标签识别失败：{str(response['error']).strip()}")
+            labels = response.get("labels")
+            if isinstance(labels, list):
+                return labels
+        if mode == "rust":
+            raise RuntimeError("图片标签识别失败：原生 OCR 未返回有效标签列表")
+    return _recognize_image_labels_powershell(resolved)
 
 
 def merge_image_labels(table, labels: list[dict], width: float, height: float) -> list[list]:

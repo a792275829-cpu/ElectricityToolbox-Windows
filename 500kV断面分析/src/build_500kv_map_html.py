@@ -202,6 +202,7 @@ def build_map_html(
     node_positions_path: Path | None = None,
     *,
     analysis_data: dict | None = None,
+    raw_stats: dict[str, int] | None = None,
     processed_stats: dict[str, int] | None = None,
     threshold: float = 80.0,
     maintenance_data: dict | None = None,
@@ -234,7 +235,8 @@ def build_map_html(
         if inferred_region:
             node_regions.setdefault(edge.a, inferred_region)
             node_regions.setdefault(edge.b, inferred_region)
-    raw_stats = _workbook_stats(original_price_path)
+    if raw_stats is None:
+        raw_stats = _workbook_stats(original_price_path)
     if processed_stats is None:
         processed_stats = _workbook_stats(processed_price_path)
 

@@ -12,8 +12,10 @@ if __package__ in (None, ""):
 
 from src.analyze_500kv_section_gaps import normalize_price_node_name, _native_invoke, price_node_voltage
 
-from src.price_xlsx_backend import PriceWorkbook, open_price_workbooks
+from src.price_xlsx_backend import PriceWorkbook, backend_mode as xlsx_backend_mode, open_price_workbooks
 from src.classify_500kv_nodes import topology_inventory
+from toolbox_native_domain import with_native_session
+from toolbox_native_excel import native_binary
 from toolbox_storage import save_office_atomic
 
 
@@ -32,6 +34,7 @@ class ProcessResult:
     removed_rows: int
     processed_sheets: int
     cleaned: object | None = field(default=None, repr=False, compare=False)
+    raw_stats: dict[str, int] | None = field(default=None, repr=False, compare=False)
 
 
 def normalize_node_name(name: object) -> str:
@@ -102,6 +105,7 @@ def _indexed_topology_matcher(nodes):
     return match
 
 
+@with_native_session
 def process_workbook(
     input_path: Path,
     output_path: Path | None = None,
@@ -112,12 +116,42 @@ def process_workbook(
     output_path = Path(output_path) if output_path is not None else default_output_path(input_path)
     topology_nodes = load_topology_nodes(topology_path) if topology_path is not None else None
 
+    if xlsx_backend_mode() != "python":
+        native = _native_invoke(
+            "sections", "dedupe_workbook", dict(path=str(input_path), nodes=topology_nodes)
+        )
+        if native is not None:
+            if native["kept"] == 0:
+                raise ValueError(f"没有找到可输出的500kV节点行: {input_path}")
+            binary = native_binary() if export_workbook else None
+            output = PriceWorkbook(binary)
+            try:
+                for sheet in native["sheets"]:
+                    target = output.create_sheet(_safe_sheet_title(sheet["name"], output.sheetnames))
+                    target.append(["节点名称", "数据项", *sheet["headers"]])
+                    for row in sheet["rows"]:
+                        target.append(row)
+                if export_workbook:
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    output.save(output_path)
+                return ProcessResult(
+                    input_path,
+                    output_path,
+                    native["kept"],
+                    native["removed"],
+                    native["processed_sheets"],
+                    output if return_cleaned else None,
+                    native.get("raw_stats"),
+                )
+            finally:
+                output.close()
+
     source, output = open_price_workbooks(input_path)
     if not export_workbook:
         output.close()
         output = PriceWorkbook(None)
 
-    def finish(kept, removed, count):
+    def finish(kept, removed, count, raw_stats=None):
         if export_workbook:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(output, PriceWorkbook):
@@ -125,7 +159,7 @@ def process_workbook(
             else:
                 save_office_atomic(output, output_path)
         return ProcessResult(input_path, output_path, kept, removed, count,
-                             output if return_cleaned else None)
+                             output if return_cleaned else None, raw_stats)
 
     try:
         sheets = []
@@ -139,16 +173,7 @@ def process_workbook(
                 [_cell(row, columns["node"]), _cell(row, columns["data_item"]),
                  *[_cell(row, i) for i in columns["time_columns"]]]
                 for row in rows if not _is_empty_row(row)]))
-        # v0.1.31 的母线电压筛选与「明确 500kV 优先于未标注别名」只在 Python
-        # 侧实现；Rust dedupe 尚未同步，遇到混合电压标注会算出错误的均价。
-        # 数据干净时仍交给 Rust 加速，边界数据回退到下面的 Python 完整逻辑。
-        voltages = {
-            price_node_voltage(row[0])
-            for sheet in sheets for row in sheet["rows"]
-        }
-        needs_python = (any(v not in (None, 500) for v in voltages)
-                        or (500 in voltages and None in voltages))
-        native = None if needs_python else _native_invoke(
+        native = _native_invoke(
             "sections", "dedupe", dict(sheets=sheets, nodes=topology_nodes))
         if native is not None:
             if native["kept"] == 0:

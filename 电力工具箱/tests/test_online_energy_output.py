@@ -23,6 +23,31 @@ class OnlineEnergyOutputTests(unittest.TestCase):
     def setUp(self):
         self.module = load_module("test_online_energy_output", ToolPaths(ROOT).online_energy)
 
+    def test_hourly_native_rows_match_styles_blanks_plans_and_merges(self):
+        import openpyxl
+        rows = [dict(company="汕头", unit="#1", time="00:00", onlineEle=12.3)]
+        for unit in ("#1", "#2"):
+            rows.append(dict(company="清远", unit=unit, time="03:00", onlineEle=None,
+                             planDate="2026-10-26", planEle=1/7))
+        variants = []
+        with tempfile.TemporaryDirectory() as directory:
+            for backend in ("python", "rust"):
+                with patch.dict(os.environ, TOOLBOX_XLSX_BACKEND=backend, TOOLBOX_DOMAIN_BACKEND=backend):
+                    path = self.module.save_excel("2026-10-25", rows, Path(directory))
+                book = openpyxl.load_workbook(path)
+                try:
+                    sheet = book["汇总"]
+                    variants.append((sorted(map(str, sheet.merged_cells.ranges)),
+                                     [[(c.value, c.number_format, c.border.bottom.style, c.alignment.horizontal)
+                                       for c in row] for row in sheet.rows]))
+                    self.assertIsNone(sheet["A33"].value)
+                    self.assertAlmostEqual(sheet["D33"].value, 1/7)
+                    self.assertIsNone(sheet["D34"].value)
+                    self.assertEqual(sheet["A34"].value, 0)
+                finally:
+                    book.close()
+        self.assertEqual(variants[0], variants[1])
+
     def test_decimal_unit_conversion_survives_workbook_readback(self):
         import openpyxl
 

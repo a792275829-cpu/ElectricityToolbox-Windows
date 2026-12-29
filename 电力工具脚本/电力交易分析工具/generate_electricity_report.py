@@ -15,6 +15,7 @@ WORKSPACE = pathlib.Path(__file__).resolve().parents[2]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from toolbox_native_excel import load_value_workbook
+_DEFAULT_LOAD_VALUE_WORKBOOK = load_value_workbook
 from toolbox_platform import open_path
 from toolbox_native_domain import invoke as _invoke_domain, backend_mode, with_native_session
 from toolbox_clearing_layout import brief_row_index
@@ -79,9 +80,10 @@ def normalize_pair_label(unit):
 
 
 def merge_offer_segments(segments):
-    result = invoke_domain("trading", "offer_merge", {"segments": segments})
-    if result is not None:
-        return result
+    if backend_mode() == "rust":
+        result = invoke_domain("trading", "offer_merge", {"segments": segments})
+        if result is not None:
+            return result
     merged = []
     for segment in segments:
         if (
@@ -103,9 +105,10 @@ def to_hour_number(time_text):
 
 
 def classify_point(item, compare_mode):
-    result = invoke_domain("trading", "classify", {"item": item, "compare_mode": compare_mode})
-    if result is not None:
-        return result
+    if backend_mode() == "rust":
+        result = invoke_domain("trading", "classify", {"item": item, "compare_mode": compare_mode})
+        if result is not None:
+            return result
     if compare_mode == "dayahead_vs_ml" and item.get("cost") not in (None, 0):
         high_or_low = item["da_price"] - item["cost"]
     else:
@@ -191,10 +194,31 @@ class ReportBuilder:
 
     @with_native_session
     def build(self):
+        domain = None
+        if backend_mode() != "python" and load_value_workbook is _DEFAULT_LOAD_VALUE_WORKBOOK:
+            direct = invoke_domain("trading", "report_file", {
+                "path": str(self.xlsx_path), "companies": self.companies,
+            })
+            if isinstance(direct, dict) and "error" in direct:
+                if direct.get("error_type") == "KeyError":
+                    raise KeyError(direct["error"])
+                raise ValueError(direct["error"])
+            if direct is not None:
+                domain = direct
+        if domain is not None:
+            self.summary = domain["summary"]
+            self.hourly = {unit: domain["hourly"][unit] for unit in domain["unit_order"]}
+            self.offer_cards = domain["offer_cards"]
+            self.compare_mode = domain["compare_mode"]
+            for unit in OPTIONAL_HAIMEN_UNITS:
+                if unit in self.hourly and unit not in self.companies["海门"]:
+                    self.companies["海门"].append(unit)
+            html_doc = self._render()
+            self.out_path.write_text(html_doc, encoding="utf-8")
+            return self.out_path
         self.wb = load_value_workbook(self.xlsx_path, data_only=True, read_only=True,
                                       selected=("日前", "新", "快报", "运行补偿", *THERMAL_COMPANIES, *RENEWABLE_UNITS))
         try:
-            domain = None
             if backend_mode() != "python":
                 # 一次性物化并缓存全部工作表；native 未命中时各 _parse_*
                 # 从缓存取子集，避免对相同 sheet 重复 iter_rows。
@@ -586,7 +610,7 @@ class ReportBuilder:
         }
 
     def _fill_dongguan_summary(self):
-        if backend_mode() != "python":
+        if backend_mode() == "rust":
             result = invoke_domain("trading", "fill_summary", {"summary": self.summary, "hourly": self.hourly, "companies": self.companies})
             if result is not None:
                 self.summary = result
@@ -619,7 +643,7 @@ class ReportBuilder:
                 self.summary[unit] = base
 
     def _native_offer(self, unit, clearing_mwh, clearing_price):
-        if backend_mode() == "python":
+        if backend_mode() != "rust":
             return None
         card = self.offer_cards.get(unit) or None
         signature = json.dumps(card, sort_keys=True)
@@ -767,9 +791,10 @@ class ReportBuilder:
         return f"{fmt(lower)}-{fmt(upper)}MW"
 
     def _company_summary(self, company_name, units):
-        result = invoke_domain("trading", "company_summary", {"company": company_name, "units": units, "summary": self.summary, "compare_mode": self.compare_mode})
-        if result is not None:
-            return result
+        if backend_mode() == "rust":
+            result = invoke_domain("trading", "company_summary", {"company": company_name, "units": units, "summary": self.summary, "compare_mode": self.compare_mode})
+            if result is not None:
+                return result
         if self.compare_mode == "dayahead_vs_ml" and company_name in self.summary:
             item = dict(self.summary[company_name])
             item["ml_price_avg"] = item.get("ml_price_avg", item.get("dev_price", 0) + item.get("da_price", 0))
@@ -806,9 +831,10 @@ class ReportBuilder:
         return item
 
     def _representative_points(self, units, limit_per_type=5):
-        result = invoke_domain("trading", "representative", {"units": units, "hourly": self.hourly, "limit": limit_per_type, "compare_mode": self.compare_mode})
-        if result is not None:
-            return result
+        if backend_mode() == "rust":
+            result = invoke_domain("trading", "representative", {"units": units, "hourly": self.hourly, "limit": limit_per_type, "compare_mode": self.compare_mode})
+            if result is not None:
+                return result
         points = []
         for unit in units:
             for item in self.hourly.get(unit, []):

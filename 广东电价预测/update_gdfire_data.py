@@ -23,8 +23,11 @@ import pandas as pd
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles.numbers import BUILTIN_FORMATS, BUILTIN_FORMATS_MAX_SIZE
 from openpyxl.utils import get_column_letter
-from openpyxl.utils.datetime import to_excel, time_to_days, timedelta_to_days
+from openpyxl.utils.datetime import (
+    CALENDAR_MAC_1904, CALENDAR_WINDOWS_1900, from_ISO8601, to_excel, time_to_days, timedelta_to_days,
+)
 
 
 BASE_URL = "https://xhxt.chng.com.cn"
@@ -36,7 +39,8 @@ from toolbox_cancellation import checkpoint
 from toolbox_credentials import read_login_config
 from toolbox_dates import normalize_date_input
 from toolbox_excel_read import read_cell_snapshots
-from toolbox_native_excel import read_model_frame
+from toolbox_native_excel import excel_session, read_model_frame
+from toolbox_native_workbook import read_snapshots as native_read_snapshots
 from toolbox_native_write import apply_table_style, read_table_layout, save_frame
 from toolbox_workbook_commit import (
     assert_workbook_unchanged, backup_workbook, workbook_commit_lock, workbook_fingerprint,
@@ -433,6 +437,72 @@ def workbook_layout(path: Path, sheet_name: str = "整合数据") -> dict[str, d
 _CURRENT_SOURCE = object()
 
 
+def _verify_large_xlsx_native(temporary, frame, sheet_name, layout):
+    indexes = {0, len(frame) - 1} if len(frame) else set()
+    target_rows = sorted({1, *(index + 2 for index in indexes)})
+    native = native_read_snapshots(temporary, {sheet_name: target_rows})
+    if native is None:
+        return False
+    epoch = CALENDAR_MAC_1904 if native.get("epoch1904") else CALENDAR_WINDOWS_1900
+    format_ids = native.get("format_ids") or [0]
+    custom_formats = native.get("custom_formats") or {}
+
+    def fmt_for(style_idx):
+        fid = format_ids[style_idx] if 0 <= style_idx < len(format_ids) else 0
+        if fid < BUILTIN_FORMATS_MAX_SIZE:
+            return BUILTIN_FORMATS.get(fid, "General")
+        return custom_formats.get(str(fid), "General")
+
+    def decode_cell(raw, kind):
+        if isinstance(raw, dict) and "number_text" in raw:
+            return int(raw["number_text"]) if raw.get("integer") else float(raw["number_text"])
+        if raw is not None and kind == "d":
+            return from_ISO8601(raw)
+        return raw
+
+    sheet_rows = native["sheets"].get(sheet_name, {})
+    header_map = {
+        int(col): decode_cell(val, kind)
+        for col, val, kind, _ in sheet_rows.get("1", [])
+    }
+    max_header_col = max(header_map, default=0)
+    actual_headers = [header_map.get(col) for col in range(1, max_header_col + 1)]
+    if actual_headers != list(frame.columns):
+        raise RuntimeError("总表保存后表头回读不一致")
+
+    def excel_value(value):
+        if isinstance(value, datetime_time):
+            return time_to_days(value)
+        if isinstance(value, timedelta):
+            return timedelta_to_days(value)
+        if isinstance(value, (date, datetime)) and not pd.isna(value):
+            return to_excel(value, epoch)
+        if isinstance(value, str):
+            return ILLEGAL_CHARACTERS_RE.sub("", value)[:32767] or None
+        return value
+
+    for index in indexes:
+        row_cells = {
+            int(col): (decode_cell(val, kind), fmt_for(int(style_idx)))
+            for col, val, kind, style_idx in sheet_rows.get(str(index + 2), [])
+        }
+        for column, name in enumerate(frame.columns):
+            expected = frame.iloc[index, column]
+            actual, number_format = row_cells.get(column + 1, (None, None))
+            if actual is None and number_format is None:
+                number_format = "General"
+            expected, actual = excel_value(expected), excel_value(actual)
+            if pd.isna(expected):
+                matches = actual is None
+            elif isinstance(expected, (int, float, np.number)) and not isinstance(expected, (bool, np.bool_)):
+                matches = isinstance(actual, (int, float)) and math.isclose(float(expected), float(actual), rel_tol=1e-12, abs_tol=1e-12)
+            else:
+                matches = actual == expected
+            if not matches or (str(name) in layout and number_format != layout[str(name)]["data_style"]["number_format"]):
+                raise RuntimeError(f"总表保存后数值或格式回读不一致：{name}，第{index + 2}行")
+    return True
+
+
 def write_large_xlsx(frame, path, sheet_name, *, format_source=None, expected_source=_CURRENT_SOURCE):
     """Verify representative values/formats before atomically publishing the table."""
     path = Path(path)
@@ -440,51 +510,53 @@ def write_large_xlsx(frame, path, sheet_name, *, format_source=None, expected_so
     if expected_source is _CURRENT_SOURCE:
         expected_source = workbook_fingerprint(path) if path.is_file() else None
     temporary = path.with_name(f".{path.stem}.{uuid4().hex}.tmp.xlsx")
+    layout = workbook_layout(format_source) if format_source and Path(format_source).is_file() else {}
     try:
         checkpoint()
-        _write_large_xlsx(frame, temporary, sheet_name, format_source=format_source)
-        sync_file(temporary)
-        book = load_workbook(temporary, read_only=True, data_only=False)
-        try:
-            sheet = book[sheet_name]
-            if [cell.value for cell in next(sheet.iter_rows(max_row=1))] != list(frame.columns):
-                raise RuntimeError("总表保存后表头回读不一致")
-            indexes = {0, len(frame) - 1} if len(frame) else set()
-            references = [(sheet_name, f"{get_column_letter(column + 1)}{index + 2}")
-                          for index in indexes for column in range(len(frame.columns))]
-            snapshots = read_cell_snapshots(book, references)
-            layout = workbook_layout(format_source) if format_source and Path(format_source).is_file() else {}
-            def excel_value(value):
-                if isinstance(value, datetime_time):
-                    return time_to_days(value)
-                if isinstance(value, timedelta):
-                    return timedelta_to_days(value)
-                if isinstance(value, (date, datetime)) and not pd.isna(value):
-                    return to_excel(value, book.epoch)
-                if isinstance(value, str):
-                    return ILLEGAL_CHARACTERS_RE.sub("", value)[:32767] or None
-                return value
+        with excel_session():
+            _write_large_xlsx(frame, temporary, sheet_name, format_source=format_source, layout=layout)
+            sync_file(temporary)
+            if not _verify_large_xlsx_native(temporary, frame, sheet_name, layout):
+                book = load_workbook(temporary, read_only=True, data_only=False)
+                try:
+                    sheet = book[sheet_name]
+                    if [cell.value for cell in next(sheet.iter_rows(max_row=1))] != list(frame.columns):
+                        raise RuntimeError("总表保存后表头回读不一致")
+                    indexes = {0, len(frame) - 1} if len(frame) else set()
+                    references = [(sheet_name, f"{get_column_letter(column + 1)}{index + 2}")
+                                  for index in indexes for column in range(len(frame.columns))]
+                    snapshots = read_cell_snapshots(book, references)
+                    def excel_value(value):
+                        if isinstance(value, datetime_time):
+                            return time_to_days(value)
+                        if isinstance(value, timedelta):
+                            return timedelta_to_days(value)
+                        if isinstance(value, (date, datetime)) and not pd.isna(value):
+                            return to_excel(value, book.epoch)
+                        if isinstance(value, str):
+                            return ILLEGAL_CHARACTERS_RE.sub("", value)[:32767] or None
+                        return value
 
-            for index in indexes:
-                for column, name in enumerate(frame.columns):
-                    expected = frame.iloc[index, column]
-                    actual, number_format = snapshots[(sheet_name, f"{get_column_letter(column + 1)}{index + 2}")]
-                    # Streaming writers omit unstyled blank cells. openpyxl
-                    # returns EmptyCell.number_format=None for these; Excel's
-                    # effective format is still General, not a lost custom style.
-                    if actual is None and number_format is None:
-                        number_format = "General"
-                    expected, actual = excel_value(expected), excel_value(actual)
-                    if pd.isna(expected):
-                        matches = actual is None
-                    elif isinstance(expected, (int, float, np.number)) and not isinstance(expected, (bool, np.bool_)):
-                        matches = isinstance(actual, (int, float)) and math.isclose(float(expected), float(actual), rel_tol=1e-12, abs_tol=1e-12)
-                    else:
-                        matches = actual == expected
-                    if not matches or (str(name) in layout and number_format != layout[str(name)]["data_style"]["number_format"]):
-                        raise RuntimeError(f"总表保存后数值或格式回读不一致：{name}，第{index + 2}行")
-        finally:
-            book.close()
+                    for index in indexes:
+                        for column, name in enumerate(frame.columns):
+                            expected = frame.iloc[index, column]
+                            actual, number_format = snapshots[(sheet_name, f"{get_column_letter(column + 1)}{index + 2}")]
+                            # Streaming writers omit unstyled blank cells. openpyxl
+                            # returns EmptyCell.number_format=None for these; Excel's
+                            # effective format is still General, not a lost custom style.
+                            if actual is None and number_format is None:
+                                number_format = "General"
+                            expected, actual = excel_value(expected), excel_value(actual)
+                            if pd.isna(expected):
+                                matches = actual is None
+                            elif isinstance(expected, (int, float, np.number)) and not isinstance(expected, (bool, np.bool_)):
+                                matches = isinstance(actual, (int, float)) and math.isclose(float(expected), float(actual), rel_tol=1e-12, abs_tol=1e-12)
+                            else:
+                                matches = actual == expected
+                            if not matches or (str(name) in layout and number_format != layout[str(name)]["data_style"]["number_format"]):
+                                raise RuntimeError(f"总表保存后数值或格式回读不一致：{name}，第{index + 2}行")
+                finally:
+                    book.close()
         checkpoint()
         with workbook_commit_lock((path,)):
             if expected_source is not None:
@@ -504,11 +576,13 @@ def _write_large_xlsx(
     sheet_name: str,
     *,
     format_source: Path | None = None,
+    layout: dict[str, dict[str, object]] | None = None,
 ) -> None:
     """Serialize to the caller-owned temporary path through the selected backend."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = path
-    layout = workbook_layout(format_source) if format_source and format_source.is_file() else {}
+    if layout is None:
+        layout = workbook_layout(format_source) if format_source and format_source.is_file() else {}
     if save_frame(frame, temporary_path, sheet_name, layout):
         return
     workbook = Workbook(write_only=True)

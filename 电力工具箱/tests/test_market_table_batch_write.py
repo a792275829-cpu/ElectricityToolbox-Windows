@@ -6,6 +6,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 from unittest import mock
+from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
@@ -13,6 +14,60 @@ from toolbox.runtime import load_module
 
 
 class MarketTableBatchWriteTests(unittest.TestCase):
+    def test_date_extension_keeps_untouched_formula_caches_and_full_row_style(self) -> None:
+        import toolbox_native_excel
+
+        module = load_module("market_date_extension",
+            Path(__file__).resolve().parents[2] / "市场表更新/update_market_table.py")
+        day = date(2026, 12, 15)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.xlsx"
+            book = Workbook()
+            market = book.active
+            market.title = module.MARKET_SHEET_NAME
+            market["A2"], market["B2"], market["AA2"] = day, "=1+2", 0.25
+            market["B2"].number_format = "0.00"
+            market["AA2"].number_format = "0.0%"
+            market.row_dimensions[2].height = 29.5
+            other = book.create_sheet("缓存检查")
+            other["A1"] = "=1+2"
+            book.save(template)
+            book.close()
+
+            modes = ("python", "rust") if toolbox_native_excel.native_binary() else ("python",)
+            for mode in modes:
+                env_patch = {"TOOLBOX_XLSX_BACKEND": mode, "TOOLBOX_DOMAIN_BACKEND": mode}
+                with self.subTest(mode=mode), mock.patch.dict(os.environ, env_patch):
+                    path = root / f"{mode}.xlsx"
+                    with ZipFile(template) as source, ZipFile(path, "w") as target:
+                        for entry in source.infolist():
+                            data = source.read(entry)
+                            if entry.filename in {"xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"}:
+                                data = data.replace(b"<f>1+2</f><v></v>", b"<f>1+2</f><v>3</v>")
+                            target.writestr(entry, data)
+
+                    with module.workbook_write_session(path) as session:
+                        sheet = session.get_workbook()[module.MARKET_SHEET_NAME]
+                        self.assertEqual(module.find_date_row(sheet, date(2026, 12, 16), extend=True), 3)
+                    with ZipFile(path) as saved_zip:
+                        for sheet_xml in ("xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"):
+                            self.assertNotIn(b"ns0:", saved_zip.read(sheet_xml))
+                    saved = load_workbook(path, data_only=True)
+                    formulas = load_workbook(path, read_only=True)
+                    try:
+                        sheet = saved[module.MARKET_SHEET_NAME]
+                        self.assertEqual(sheet["B2"].value, 3)
+                        self.assertEqual(formulas[module.MARKET_SHEET_NAME]["B2"].value, "=1+2")
+                        self.assertEqual(saved["缓存检查"]["A1"].value, 3)
+                        self.assertEqual(sheet["A3"].value.date(), date(2026, 12, 16))
+                        self.assertEqual(sheet.row_dimensions[3].height, 29.5)
+                        self.assertEqual((sheet["B3"].value, sheet["B3"].number_format), (None, "0.00"))
+                        self.assertEqual((sheet["AA3"].value, sheet["AA3"].number_format), (None, "0.0%"))
+                    finally:
+                        saved.close()
+                        formulas.close()
+
     def test_capacity_follows_header_and_preserves_gas_limit(self) -> None:
         """气量约束占用 AE 时，检修容量只能写 AF，缺失或重复表头必须停止。"""
         module = load_module("market_table_capacity",

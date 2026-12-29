@@ -258,6 +258,12 @@ def render_table_png(
     body_font = _font(48, bold=True)
     total_font = _font(48, bold=True)
     border = "#151515"
+    # A single table often repeats the same rounded hourly numbers. Cache
+    # those cells only for this image, including their shared border pixels.
+    from collections import Counter
+    hourly = [[format_shifted_value(value) for value in row.hours] for row in rows]
+    occurrences = Counter(value for column in hourly for value in column)
+    tiles = {}
 
     def draw_cell(
         x: int,
@@ -343,18 +349,18 @@ def render_table_png(
     for hour in range(24):
         y = average_y + average_height + hour * hour_height
         draw_cell(1, y, first_column_width, hour_height, f"{hour}:00", font=label_font)
-        for column, row in enumerate(rows):
-            draw_cell(
-                1 + first_column_width + column * date_column_width,
-                y,
-                date_column_width,
-                hour_height,
-                format_shifted_value(row.hours[hour]),
-                font=body_font,
-            )
+        for column, values in enumerate(hourly):
+            x = 1 + first_column_width + column * date_column_width
+            value = values[hour]
+            if value in tiles:
+                image.paste(tiles[value], (x, y))
+            else:
+                draw_cell(x, y, date_column_width, hour_height, value, font=body_font)
+                if occurrences[value] > 1:
+                    tiles[value] = image.crop((x, y, x + date_column_width + 1, y + hour_height + 1))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output_path, format="PNG")
+    image.save(output_path, format="PNG", compress_level=3)
     return output_path
 
 

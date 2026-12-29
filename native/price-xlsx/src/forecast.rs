@@ -1,4 +1,5 @@
 //! Forecast kernels. DataFrame coercion/calendar source lookup stay in the adapter.
+mod calendar;
 use chrono::{Datelike, Duration, NaiveDate};
 use serde_json::{json, Value};
 use std::{
@@ -14,9 +15,9 @@ fn strings(p: &Value, k: &str) -> Result<Vec<String>, E> {
         .map(|v| v.as_str().unwrap_or("").to_owned())
         .collect())
 }
-fn nums(v: &Value) -> Vec<f64> {
-    v.as_array()
-        .unwrap()
+fn nums(v: &Value) -> Result<Vec<f64>, E> {
+    Ok(v.as_array()
+        .ok_or("missing numeric array")?
         .iter()
         .map(|v| {
             v.as_f64().unwrap_or_else(|| match v.as_str() {
@@ -25,7 +26,7 @@ fn nums(v: &Value) -> Vec<f64> {
                 _ => f64::NAN,
             })
         })
-        .collect()
+        .collect())
 }
 fn metric_json(value: f64) -> Value {
     if value == f64::INFINITY {
@@ -52,13 +53,68 @@ fn std(v: &[f64]) -> f64 {
     let m = mean(&a);
     (a.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (a.len() - 1) as f64).sqrt()
 }
-fn median(v: &[f64]) -> f64 {
-    let mut a: Vec<_> = v.iter().copied().filter(|x| !x.is_nan()).collect();
-    a.sort_by(f64::total_cmp);
-    if a.len() < 2 {
-        return f64::NAN;
+// All callers use 3, 7 or 14 prior observations. Keep the original reduction
+// order for mean and sample variance, then reuse the buffer for the median.
+fn rolling_stats(history: &[f64]) -> [f64; 3] {
+    let mut buffer = [0.; 14];
+    let mut count = 0;
+    for &value in history {
+        if value.is_finite() {
+            buffer[count] = value;
+            count += 1;
+        }
     }
-    (a[(a.len() - 1) / 2] + a[a.len() / 2]) / 2.
+    if count < 2 {
+        return [f64::NAN; 3];
+    }
+    let a = &mut buffer[..count];
+    let mean = a.iter().sum::<f64>() / count as f64;
+    let variance = a.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (count - 1) as f64;
+    a.sort_unstable_by(f64::total_cmp);
+    [
+        mean,
+        (a[(count - 1) / 2] + a[count / 2]) / 2.,
+        variance.sqrt(),
+    ]
+}
+
+// The adapter checks that the same slot vector occurs on every day. Return
+// unsupported for other layouts so the general parser can sort and diagnose.
+fn quarter_grid(p: &Value, dates: &[NaiveDate]) -> Result<Value, E> {
+    let slots = strings(p, "slots")?;
+    if dates.is_empty()
+        || slots.len() != 96
+        || dates
+            .windows(2)
+            .any(|pair| (pair[1] - pair[0]).num_days() != 1)
+    {
+        return Ok(json!({"supported":false}));
+    }
+    let mut normalized = Vec::with_capacity(96);
+    for (i, slot) in slots.iter().enumerate() {
+        let expected = format!("{:02}:{:02}", i / 4, i % 4 * 15);
+        if slot != &expected && slot != &format!("{expected}:00") {
+            return Ok(json!({"supported":false}));
+        }
+        normalized.push(expected);
+    }
+    Ok(json!({"supported":true, "slots": normalized}))
+}
+
+fn label_days(p: &Value, dates: &[NaiveDate]) -> Result<Value, E> {
+    let counts = p["counts"].as_array().ok_or("missing daily counts")?;
+    if counts.len() != dates.len() || dates.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("invalid label day layout".into());
+    }
+    let mut labeled = Vec::with_capacity(dates.len());
+    for (d, count) in dates.iter().zip(counts) {
+        match count.as_u64() {
+            Some(96) => labeled.push(true),
+            Some(0) => labeled.push(false),
+            _ => return Err(format!("目标存在部分缺失日期: {d}").into()),
+        }
+    }
+    Ok(json!({"labeled": labeled}))
 }
 fn add(out: &mut Vec<(String, Vec<f64>)>, name: &str, v: Vec<f64>) {
     if let Some((_, old)) = out.iter_mut().find(|(key, _)| key == name) {
@@ -88,7 +144,7 @@ fn feature_values(v: &Value, binary: Option<&[u8]>, rows: usize) -> Result<Vec<f
         if !v.is_array() {
             return Err("missing numeric array".into());
         }
-        nums(v)
+        nums(v)?
     };
     if values.len() != rows {
         return Err("numeric column row count mismatch".into());
@@ -96,6 +152,9 @@ fn feature_values(v: &Value, binary: Option<&[u8]>, rows: usize) -> Result<Vec<f
     Ok(values)
 }
 pub fn execute(p: &Value) -> Result<Value, E> {
+    if p["action"] == "price_step" {
+        return price_step(p);
+    }
     if p["action"] == "baseline" {
         let values = p["values"].as_array().ok_or("missing baseline values")?;
         let shift = p["shift"].as_u64().ok_or("missing baseline shift")? as usize;
@@ -113,7 +172,12 @@ pub fn execute(p: &Value) -> Result<Value, E> {
         .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d"))
         .collect::<Result<_, _>>()?;
     let n = dates.len();
-    let action = p["action"].as_str().unwrap_or("");
+    let action = match p["action"].as_str().unwrap_or("") {
+        "quarter_grid" => return quarter_grid(p, &dates),
+        "label_days" => return label_days(p, &dates),
+        "features_calendar" => "features",
+        action => action,
+    };
     let binary = if !p["binary"].is_null() {
         if action != "features"
             || p["binary"]["dtype"] != "<f8"
@@ -150,7 +214,7 @@ pub fn execute(p: &Value) -> Result<Value, E> {
             dates
                 .iter()
                 .enumerate()
-                .filter_map(|(i, d)| set.contains(d).then_some(i))
+                .filter_map(|(i, d)| set.binary_search(d).is_ok().then_some(i))
                 .collect()
         };
         let folds: Vec<_> = (1..=k)
@@ -170,8 +234,8 @@ pub fn execute(p: &Value) -> Result<Value, E> {
         return Err("date/slot length mismatch".into());
     }
     if action == "evaluate" {
-        let a = nums(&p["true"]);
-        let b = nums(&p["pred"]);
+        let a = nums(&p["true"])?;
+        let b = nums(&p["pred"])?;
         if a.len() != n || b.len() != n {
             return Err("prediction length mismatch".into());
         }
@@ -212,7 +276,7 @@ pub fn execute(p: &Value) -> Result<Value, E> {
     let mut lookup = HashMap::new();
     let mut groups: BTreeMap<NaiveDate, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
-        if lookup.insert((dates[i], slots[i].clone()), i).is_some() && action != "labeled" {
+        if lookup.insert((dates[i], slots[i].as_str()), i).is_some() && action != "labeled" {
             return Err("日期+时刻存在重复记录".into());
         }
         groups.entry(dates[i]).or_default().push(i);
@@ -266,7 +330,7 @@ pub fn execute(p: &Value) -> Result<Value, E> {
                 (0..n)
                     .map(|i| {
                         lookup
-                            .get(&(dates[i] - Duration::days(days), slots[i].clone()))
+                            .get(&(dates[i] - Duration::days(days), slots[i].as_str()))
                             .copied()
                     })
                     .collect(),
@@ -283,7 +347,25 @@ pub fn execute(p: &Value) -> Result<Value, E> {
     let slot: Vec<f64> = slots
         .iter()
         .map(|s| {
-            Ok::<_, E>(s[..2].parse::<u32>()? as f64 * 4. + (s[3..5].parse::<u32>()? / 15) as f64)
+            let mut parts = s.split(':');
+            let hh = parts.next().ok_or("invalid slot format")?;
+            let mm = parts.next().ok_or("invalid slot format")?;
+            let ss = parts.next();
+            if parts.next().is_some() {
+                return Err("时刻字段包含无法解析的值".into());
+            }
+            let h: u32 = hh.parse()?;
+            let m: u32 = mm.parse()?;
+            if let Some(ss) = ss {
+                let sec: u32 = ss.parse()?;
+                if sec > 59 {
+                    return Err("时刻字段包含无法解析的值".into());
+                }
+            }
+            if h > 23 || m > 59 {
+                return Err("时刻字段包含无法解析的值".into());
+            }
+            Ok::<_, E>(h as f64 * 4. + (m / 15) as f64)
         })
         .collect::<Result<_, _>>()?;
     add(&mut out, "slot", slot.clone());
@@ -360,20 +442,7 @@ pub fn execute(p: &Value) -> Result<Value, E> {
             .iter()
             .map(|(d, ix)| {
                 let v: Vec<_> = ix.iter().map(|&i| y[i]).collect();
-                let value = match metric {
-                    "mean" => mean(&v),
-                    "std" => std(&v),
-                    _ => {
-                        v.iter()
-                            .copied()
-                            .filter(|x| !x.is_nan())
-                            .fold(f64::NEG_INFINITY, f64::max)
-                            - v.iter()
-                                .copied()
-                                .filter(|x| !x.is_nan())
-                                .fold(f64::INFINITY, f64::min)
-                    }
-                };
+                let value = day_stat(&v, metric);
                 (*d, value)
             })
             .collect();
@@ -393,15 +462,9 @@ pub fn execute(p: &Value) -> Result<Value, E> {
     for i in 0..n {
         let h = history.entry(&slots[i]).or_default();
         for (wi, w) in [3, 7, 14].iter().enumerate() {
-            let a: Vec<f64> = h[h.len().saturating_sub(*w)..]
-                .iter()
-                .map(|v| if v.is_finite() { *v } else { f64::NAN })
-                .collect();
-            let valid = a.iter().filter(|v| !v.is_nan()).count();
-            if valid >= 2 {
-                rolling[wi * 3][i] = mean(&a);
-                rolling[wi * 3 + 1][i] = median(&a);
-                rolling[wi * 3 + 2][i] = std(&a);
+            let stats = rolling_stats(&h[h.len().saturating_sub(*w)..]);
+            for (metric, value) in stats.into_iter().enumerate() {
+                rolling[wi * 3 + metric][i] = value;
             }
         }
         h.push(y[i]);
@@ -415,7 +478,9 @@ pub fn execute(p: &Value) -> Result<Value, E> {
             );
         }
     }
-    if let Some(cal) = p["calendar"].as_array() {
+    if p["action"] == "features_calendar" {
+        calendar::append(&mut out, &groups, n, &p["calendar_config"])?;
+    } else if let Some(cal) = p["calendar"].as_array() {
         for c in cal {
             add(
                 &mut out,
@@ -434,7 +499,7 @@ pub fn execute(p: &Value) -> Result<Value, E> {
             for c in cols {
                 let v = feature_values(&c["values"], binary.as_deref(), n)?;
                 if mode != "legacy" || v.iter().filter(|x| !x.is_nan()).count() >= 672 {
-                    raw.push((c["name"].as_str().unwrap().to_owned(), v));
+                    raw.push((c["name"].as_str().ok_or("missing raw column name")?.to_owned(), v));
                 }
             }
         }
@@ -548,5 +613,113 @@ pub fn execute(p: &Value) -> Result<Value, E> {
             .into_iter()
             .map(|(name, values)| json!({"name":name,"values":values}))
             .collect::<Vec<_>>()))
+    }
+}
+
+fn day_stat(v: &[f64], metric: &str) -> f64 {
+    match metric {
+        "mean" => mean(v),
+        "std" => std(v),
+        _ => {
+            let valid = v.iter().copied().filter(|x| !x.is_nan());
+            valid.clone().fold(f64::NEG_INFINITY, f64::max) - valid.fold(f64::INFINITY, f64::min)
+        }
+    }
+}
+
+// The adapter proves a contiguous, ordered quarter-hour grid. Only the
+// price-dependent columns change after writing back each blended day.
+fn price_step(p: &Value) -> Result<Value, E> {
+    const SLOTS: usize = 96;
+    let input = p["history"].as_array().ok_or("missing price history")?;
+    if input.len() != 14 * SLOTS || input.iter().any(|x| !x.is_number() && !x.is_null()) {
+        return Err("expected 14 complete days of numeric slots".into());
+    }
+    let history = nums(&p["history"])?;
+    let lag = |days: usize| &history[(14 - days) * SLOTS..(15 - days) * SLOTS];
+    let mut out = json!({});
+    for d in [1, 2, 3, 7, 14] {
+        out[format!("price_lag_{d}d")] = json!(lag(d));
+    }
+    let yesterday = lag(1);
+    out["price_lag_1d_minus_7d"] = json!(yesterday
+        .iter()
+        .zip(lag(7))
+        .map(|(a, b)| a - b)
+        .collect::<Vec<_>>());
+    out["previous_day_price_ramp"] = json!(std::iter::once(f64::NAN)
+        .chain(yesterday.windows(2).map(|w| w[1] - w[0]))
+        .collect::<Vec<_>>());
+    for metric in ["mean", "std", "range"] {
+        out[format!("previous_day_price_{metric}")] =
+            json!(vec![day_stat(yesterday, metric); SLOTS]);
+    }
+    for w in [3, 7, 14] {
+        let mut columns = [[0.; SLOTS]; 3];
+        for i in 0..SLOTS {
+            let mut v = [0.; 14];
+            for j in 0..w {
+                v[j] = lag(w - j)[i];
+            }
+            for (column, value) in columns.iter_mut().zip(rolling_stats(&v[..w])) {
+                column[i] = value;
+            }
+        }
+        for (name, column) in ["mean", "median", "std"].iter().zip(columns) {
+            out[format!("price_same_slot_{name}_{w}d")] = json!(&column[..]);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn incremental_price_boundaries() {
+        assert!(super::price_step(&serde_json::json!({"history":[1]})).is_err());
+        let data: Vec<_> = (0..14 * 96).collect();
+        let step = super::price_step(&serde_json::json!({"history":data})).unwrap();
+        assert_eq!(step.as_object().unwrap().len(), 19);
+        assert!(step["previous_day_price_ramp"][0].is_null());
+        assert_eq!(step["price_lag_14d"][95], 95.);
+        assert_eq!(step["price_same_slot_mean_3d"][0], 1152.);
+    }
+
+    use super::*;
+
+    #[test]
+    fn daily_transport_requires_contiguous_dates_and_all_slots() {
+        let slots: Vec<_> = (0..96)
+            .map(|i| format!("{:02}:{:02}:00", i / 4, i % 4 * 15))
+            .collect();
+        let mut p =
+            json!({"action":"quarter_grid", "dates":["2024-02-28","2024-02-29"], "slots":slots});
+        assert_eq!(execute(&p).unwrap()["slots"][95], "23:45");
+        p["dates"][1] = json!("2024-03-01");
+        assert_eq!(execute(&p).unwrap()["supported"], false);
+        p["dates"][1] = json!("2024-02-29");
+        p["slots"][95] = json!("23:30");
+        assert_eq!(execute(&p).unwrap()["supported"], false);
+    }
+
+    #[test]
+    fn label_transport_rejects_partial_days_and_mismatched_counts() {
+        let mut p =
+            json!({"action":"label_days", "dates":["2026-01-01","2026-01-02"], "counts":[0,96]});
+        assert_eq!(execute(&p).unwrap()["labeled"], json!([false, true]));
+        p["counts"] = json!([1, 96]);
+        assert!(execute(&p).is_err());
+        p["counts"] = json!([96]);
+        assert!(execute(&p).is_err());
+    }
+
+    #[test]
+    fn rolling_window_skips_nonfinite_values_and_keeps_sample_std() {
+        assert!(rolling_stats(&[1., f64::NAN, f64::INFINITY])
+            .iter()
+            .all(|v| v.is_nan()));
+        let stats = rolling_stats(&[2., f64::NEG_INFINITY, 3., f64::NAN, 1.]);
+        assert_eq!(stats, [2., 2., 1.]);
+        assert_eq!(rolling_stats(&[2., 8., 3., 5.])[1], 4.);
     }
 }

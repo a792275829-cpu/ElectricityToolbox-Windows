@@ -122,18 +122,111 @@ fn frame_scalar(cell: &Data) -> Result<Value, Error> {
 }
 
 pub fn read(path: &str, selected: &[String]) -> Result<Value, Error> {
-    read_impl(path, selected, false, false)
+    read_impl(path, selected, Mode::Cells)
 }
 
-pub fn frame(path: &str, selected: &[String]) -> Result<Value, Error> {
-    read_impl(path, selected, true, false)
+pub fn values(path: &str, selected: &[String]) -> Result<Value, Error> {
+    read_impl(path, selected, Mode::Values)
+}
+
+pub fn frame(path: &str, selected: &[String], model: bool) -> Result<Value, Error> {
+    read_impl(
+        path,
+        selected,
+        if model { Mode::Model } else { Mode::Frame },
+    )
 }
 
 pub fn recap_dates(path: &str) -> Result<Value, Error> {
-    read_impl(path, &["基础信息".into(), "新".into()], false, true)
+    read_impl(path, &["基础信息".into(), "新".into()], Mode::Recap)
 }
 
-fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Result<Value, Error> {
+#[derive(PartialEq)]
+enum Mode {
+    Cells,
+    Values,
+    Frame,
+    Model,
+    Recap,
+}
+
+// Match openpyxl's _cast_number. Leave arbitrary precision integers and
+// non-finite numbers in raw_numbers for the Python decoder.
+fn snapshot_number(value: &str) -> Option<Value> {
+    if value.contains(['.', 'e', 'E']) {
+        serde_json::Number::from_f64(value.parse().ok()?).map(Value::Number)
+    } else {
+        value.parse::<i64>().ok().map(Value::from)
+    }
+}
+
+// Only unambiguous date/number formats qualify. Unusual styles, duration
+// cells and exact large integers still need the worksheet XML metadata.
+fn model_formats(ids: &[u32], custom: &BTreeMap<String, String>) -> bool {
+    ids.first() == Some(&0)
+        && ids.iter().all(|id| match custom.get(&id.to_string()) {
+            None => matches!(id, 0..=14 | 37..=40 | 49),
+            Some(fmt) => {
+                *id >= 164
+                    && (matches!(
+                        fmt.to_ascii_lowercase().as_str(),
+                        "yyyy-mm-dd" | "yyyy-mm-dd hh:mm:ss" | "yyyy-mm-dd h:mm:ss" | "yyyy/m/d"
+                    ) || fmt.bytes().all(|b| b"0#.,%+- ()".contains(&b)))
+            }
+        })
+}
+
+fn model_sheet(name: &str, range: &calamine::Range<Data>) -> Option<Value> {
+    if range.start()? != (0, 0) || range.height() < 97 {
+        return None;
+    }
+    let header = range.rows().next()?;
+    let date = header
+        .iter()
+        .position(|v| matches!(v, Data::String(s) if s == "日期"))?;
+    if !["时刻", "全省日前平均电价"].iter().all(|key| {
+        header
+            .iter()
+            .any(|v| matches!(v, Data::String(s) if s == key))
+    }) {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(range.height());
+    for (i, row) in range.rows().enumerate() {
+        let mut values = Vec::with_capacity(row.len());
+        for (j, cell) in row.iter().enumerate() {
+            match cell {
+                Data::DateTime(t)
+                    if j == date
+                        && i > 0
+                        && t.as_f64().is_finite()
+                        && t.as_f64().abs() < 3_000_000. =>
+                {
+                    ()
+                }
+                _ if j == date && i > 0 => return None,
+                Data::Empty | Data::String(_) | Data::Bool(_) => (),
+                Data::Float(v) if v.abs() < (1_u64 << 53) as f64 => (),
+                Data::Int(v) if v.unsigned_abs() < 1_u64 << 53 => (),
+                _ => return None,
+            }
+            values.push(frame_scalar(cell).ok()?);
+        }
+        rows.push(Value::Array(values));
+    }
+    let mut sheet = json!({"name":name,"row_offset":0,"col_offset":0,
+        "max_row":range.height(),"max_column":range.width(),
+        "actual_max_row":range.height(),"actual_max_column":range.width(),
+        "merges":[],"styles":{},"types":{},"raw_numbers":{},"object_cells":[],
+        "prepared_frame":true,"model_date_column":date});
+    sheet["rows"] = Value::Array(rows);
+    Some(sheet)
+}
+
+fn read_impl(path: &str, selected: &[String], mode: Mode) -> Result<Value, Error> {
+    let compact = matches!(mode, Mode::Frame | Mode::Model);
+    let recap = mode == Mode::Recap;
+    let values_only = mode == Mode::Values;
     let mut zip = ZipArchive::new(File::open(path)?)?;
     let workbook = xml(&mut zip, "xl/workbook.xml")?;
     let mut epoch1904 = false;
@@ -198,7 +291,7 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
     let potential_dates: Vec<bool> = format_ids
         .iter()
         .map(|id| {
-            if *id >= 164 {
+            if *id >= 164 || (values_only && custom_formats.contains_key(&id.to_string())) {
                 custom_formats
                     .get(&id.to_string())
                     .is_some_and(|fmt| fmt.to_ascii_lowercase().contains(['y', 'm', 'd', 'h', 's']))
@@ -218,8 +311,24 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
     let mut book: Xlsx<_> = open_workbook(path)?;
     let mut sheets = Vec::new();
     for (name, id) in names {
-        if !compact && !selected.is_empty() && !selected.contains(&name) {
+        if !compact
+            && !selected.is_empty()
+            && !selected.iter().any(|pattern| {
+                pattern
+                    .strip_suffix('*')
+                    .map_or(pattern == &name, |prefix| name.trim().starts_with(prefix))
+            })
+        {
             continue;
+        }
+        let mut existing_range = None;
+        if mode == Mode::Model && model_formats(&format_ids, &custom_formats) {
+            let range = book.worksheet_range(&name)?;
+            if let Some(sheet) = model_sheet(&name, &range) {
+                sheets.push(sheet);
+                continue;
+            }
+            existing_range = Some(range);
         }
         let text = xml(
             &mut zip,
@@ -232,6 +341,8 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
         let mut merges = Vec::new();
         let mut raw_numbers = serde_json::Map::new();
         let mut current_cell = String::new();
+        let mut numeric_position = (0, 0);
+        let mut numbers = Vec::new();
         let mut numeric_cell = false;
         let mut in_value = false;
         let (mut actual_row, mut actual_col, mut declared_row, mut declared_col) = (0, 0, 0, 0);
@@ -274,12 +385,15 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
                         actual_row = actual_row.max(row);
                         actual_col = actual_col.max(col);
                         numeric_cell = kind.as_deref().is_none_or(|kind| kind == "n");
-                        if !compact {
+                        numeric_position = (row, col);
+                        if !compact && !values_only {
                             if let Some(kind) = kind {
                                 types.insert(pos.clone(), Value::String(kind));
                             }
                         }
-                        if !compact || potential_dates.get(style).copied().unwrap_or(true) {
+                        if (!compact && !values_only)
+                            || potential_dates.get(style).copied().unwrap_or(true)
+                        {
                             styles.insert(pos.clone(), Value::from(style));
                         }
                         current_cell = pos;
@@ -317,6 +431,12 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
                 },
                 Event::Text(event) if in_value && numeric_cell => {
                     let value = event.decode()?;
+                    if values_only {
+                        if let Some(number) = snapshot_number(&value) {
+                            numbers.push((numeric_position, number));
+                            continue;
+                        }
+                    }
                     if value.parse::<f64>().is_ok_and(|v| {
                         !compact || !v.is_finite() || v.abs() >= (1_u64 << 53) as f64
                     }) {
@@ -351,10 +471,13 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
                 "rows":rows,"styles":styles,"types":types,"raw_numbers":raw_numbers}));
             continue;
         }
-        let range = book.worksheet_range(&name)?;
+        let range = match existing_range {
+            Some(range) => range,
+            None => book.worksheet_range(&name)?,
+        };
         let (row_offset, col_offset) = range.start().unwrap_or((0, 0));
         let mut object_cells = Vec::new();
-        let rows = range
+        let mut rows = range
             .rows()
             .enumerate()
             .map(|(rr, row)| {
@@ -366,7 +489,7 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
                         } else {
                             scalar(cell)?
                         };
-                        if compact && value.is_object() {
+                        if (compact || values_only) && value.is_object() {
                             object_cells
                                 .push((rr as u32 + row_offset + 1, cc as u32 + col_offset + 1));
                         }
@@ -376,6 +499,16 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
             })
             .collect::<Result<Vec<_>, Error>>()?;
         drop(range);
+        for ((r, c), value) in numbers {
+            if r <= row_offset || c <= col_offset {
+                return Err("numeric cell outside snapshot".into());
+            }
+            let cell = rows
+                .get_mut((r - row_offset - 1) as usize)
+                .and_then(|row| row.get_mut((c - col_offset - 1) as usize))
+                .ok_or("numeric cell outside snapshot")?;
+            *cell = value;
+        }
         let mut sheet = json!({"name":name, "row_offset":row_offset, "col_offset":col_offset,
             "merges":merges,
             "prepared_frame":compact, "object_cells":object_cells,
@@ -385,6 +518,9 @@ fn read_impl(path: &str, selected: &[String], compact: bool, recap: bool) -> Res
         // json! serializes borrowed Vec<Value>s by cloning their contents.
         // Move the already-built rows and sheets into the response instead.
         sheet["rows"] = Value::Array(rows.into_iter().map(Value::Array).collect());
+        if values_only {
+            sheet["values_only"] = Value::Bool(true);
+        }
         sheet["styles"] = Value::Object(styles);
         sheet["types"] = Value::Object(types);
         sheet["raw_numbers"] = Value::Object(raw_numbers);

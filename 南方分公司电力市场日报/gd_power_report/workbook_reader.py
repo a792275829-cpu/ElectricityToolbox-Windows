@@ -11,7 +11,10 @@ from openpyxl import load_workbook as _load_workbook
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from toolbox_native_excel import load_value_workbook as _load_value_workbook
+from toolbox_native_excel import backend_mode as _excel_backend_mode, load_value_workbook as _load_value_workbook
+
+_DEFAULT_LOAD_WORKBOOK = _load_workbook
+COMPARISON_SHEETS = ("分公司", "新快报", "新", "基础信息", "日报", "日前", "快报*")
 
 _workbooks: ContextVar[dict | None] = ContextVar("report_workbooks", default=None)
 _timelines: ContextVar[dict | None] = ContextVar("report_timelines", default=None)
@@ -84,4 +87,23 @@ def load_value_workbook(path, **kwargs):
     value_key = (*key, "values")
     if value_key not in cache:
         cache[value_key] = _load_value_workbook(source, selected=("基础信息", "新", "汕头", "海门", "东莞"), **kwargs)
+    return cache[value_key]
+
+
+def load_comparison_workbook(path, **kwargs):
+    """Read non-styled comparison/date workbooks through Rust value reader when available."""
+    if _load_workbook is not _DEFAULT_LOAD_WORKBOOK or _excel_backend_mode() == "python":
+        return load_workbook(path, data_only=True, read_only=False, **kwargs)
+    cache = _workbooks.get()
+    if cache is None:
+        return _load_value_workbook(path, data_only=True, read_only=False, selected=COMPARISON_SHEETS, **kwargs)
+    styled_key = _cache_key(path, {"data_only": True, "read_only": False, **kwargs})
+    source = styled_key[0]
+    if styled_key in cache:
+        return cache[styled_key]
+    value_key = (*styled_key, "comparison_values")
+    if value_key not in cache:
+        cache[value_key] = _load_value_workbook(
+            source, data_only=True, read_only=False, selected=COMPARISON_SHEETS, **kwargs
+        )
     return cache[value_key]

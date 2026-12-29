@@ -5,16 +5,24 @@ import hashlib
 import json
 import re
 import shutil
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import xml.etree.ElementTree as ET
+import zipfile
 from toolbox_cancellation import checkpoint
+from toolbox_native_domain import backend_mode
+from toolbox_native_excel import excel_session, native_session_ready
+import toolbox_native_workbook as native_workbook
 from typing import Callable
 
 from .file_rules import clearing_file_date
 from .tasks import CancellationToken
 from toolbox_node_prices import is_node_price_file
+
+_DEFAULT_SHEET_PATHS = native_workbook.sheet_paths
+_MAX_WORKBOOK_XML_BYTES = 16 * 1024 * 1024
 
 
 STATION_ALIASES = {
@@ -40,19 +48,69 @@ def _station_matches(text: str) -> set[str]:
     return matches
 
 
-def identify_station(path: Path) -> str:
-    if path.suffix.lower() != ".xlsx":
-        raise ValueError("暂不支持自动识别 .xls，请先另存为 .xlsx")
+def _fast_zip_sheetnames(path: Path) -> list[str] | None:
+    """Read sheet names directly from xl/workbook.xml without parsing styles or cells."""
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            target = "xl/workbook.xml"
+            if target not in archive.namelist():
+                return None
+            with archive.open(target) as member:
+                raw = member.read(_MAX_WORKBOOK_XML_BYTES + 1)
+            if len(raw) > _MAX_WORKBOOK_XML_BYTES:
+                return None
+    except (OSError, zipfile.BadZipFile, KeyError):
+        return None
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return None
+    names = [
+        name
+        for elem in root.iter()
+        if (elem.tag == "sheet" or elem.tag.endswith("}sheet"))
+        and (name := elem.attrib.get("name")) is not None
+    ]
+    return names or None
+
+
+def _workbook_sheetnames(path: Path) -> list[str]:
+    mode = backend_mode()
+    if mode != "python":
+        use_native = (
+            mode == "rust"
+            or native_session_ready()
+            or native_workbook.sheet_paths is not _DEFAULT_SHEET_PATHS
+        )
+        if use_native:
+            try:
+                mapping = native_workbook.sheet_paths(path)
+            except Exception:
+                if mode == "rust":
+                    raise
+                mapping = None
+            if isinstance(mapping, dict):
+                return list(mapping.keys())
+        else:
+            fast_names = _fast_zip_sheetnames(path)
+            if fast_names is not None:
+                return fast_names
     # Page construction only needs folder helpers, not the Excel parser.
     from openpyxl import load_workbook
 
     workbook = load_workbook(path, read_only=True, data_only=True)
     try:
-        matches: set[str] = set()
-        for title in workbook.sheetnames:
-            matches.update(_station_matches(title))
+        return list(workbook.sheetnames)
     finally:
         workbook.close()
+
+
+def identify_station(path: Path) -> str:
+    if path.suffix.lower() != ".xlsx":
+        raise ValueError("暂不支持自动识别 .xls，请先另存为 .xlsx")
+    matches: set[str] = set()
+    for title in _workbook_sheetnames(path):
+        matches.update(_station_matches(title))
     if len(matches) != 1:
         detail = "工作表涉及多个单元：" + "、".join(sorted(matches)) if matches else "工作表名中无明确单元标识"
         raise ValueError(detail)
@@ -142,32 +200,35 @@ def plan_review_folder(
     for folder in sorted(source.iterdir()):
         if folder.is_dir() and not folder.is_symlink() and len(_station_matches(folder.name)) == 1:
             candidates.extend(_excel_files(folder, excluded_paths))
-    for path in candidates:
-        check()
-        if is_node_price_file(path):
-            logger(f"保留节点电价文件供海风汇总：{path.name}")
-            continue
-        markets = [market for market in ("日前", "实时") if market in path.stem]
-        if not markets:
-            logger(f"跳过非日前/实时文件：{path.name}")
-            continue
-        run_date = clearing_file_date(path)
-        if len(markets) != 1 or run_date is None:
-            errors.append(f"{path.name}：文件名需包含一个有效日期和日前或实时类型")
-            continue
-        try:
-            station = identify_station(path)
-        except Exception as exc:
-            errors.append(f"{path.name}：{exc}")
-            continue
-        base_name = f"{markets[0]}交易结果查询({run_date.isoformat()}).xlsx"
-        # Keep an existing valid trailing counter so repeated runs are stable.
-        valid_name = re.fullmatch(
-            re.escape(base_name[:-5]) + r"(?:\s*\(\d+\)|\s*\d+)?\.xlsx", path.name,
-        )
-        normalized_name = path.name if valid_name else base_name
-        assignments.append((path, station, normalized_name))
-        logger(f"识别：{path.name} → {station}（{run_date}，{markets[0]}）")
+    with ExitStack() as stack:
+        if candidates and backend_mode() == "rust":
+            stack.enter_context(excel_session())
+        for path in candidates:
+            check()
+            if is_node_price_file(path):
+                logger(f"保留节点电价文件供海风汇总：{path.name}")
+                continue
+            markets = [market for market in ("日前", "实时") if market in path.stem]
+            if not markets:
+                logger(f"跳过非日前/实时文件：{path.name}")
+                continue
+            run_date = clearing_file_date(path)
+            if len(markets) != 1 or run_date is None:
+                errors.append(f"{path.name}：文件名需包含一个有效日期和日前或实时类型")
+                continue
+            try:
+                station = identify_station(path)
+            except Exception as exc:
+                errors.append(f"{path.name}：{exc}")
+                continue
+            base_name = f"{markets[0]}交易结果查询({run_date.isoformat()}).xlsx"
+            # Keep an existing valid trailing counter so repeated runs are stable.
+            valid_name = re.fullmatch(
+                re.escape(base_name[:-5]) + r"(?:\s*\(\d+\)|\s*\d+)?\.xlsx", path.name,
+            )
+            normalized_name = path.name if valid_name else base_name
+            assignments.append((path, station, normalized_name))
+            logger(f"识别：{path.name} → {station}（{run_date}，{markets[0]}）")
     if errors:
         for error in errors:
             logger(f"无法归类：{error}")

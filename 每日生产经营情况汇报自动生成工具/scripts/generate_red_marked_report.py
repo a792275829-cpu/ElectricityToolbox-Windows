@@ -9,6 +9,7 @@ import re
 import sys
 import urllib.parse
 import urllib.request
+import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -33,8 +34,13 @@ if str(APP_ROOT.parent) not in sys.path:
 from toolbox_task_output import record_task_output
 from toolbox_clearing_layout import brief_row_index, qingyuan_plan_values
 from toolbox_dates import normalize_date_input
-from toolbox_native_domain import invoke
+from toolbox_native_domain import invoke, with_native_session
+from toolbox_native_excel import backend_mode as _xlsx_backend_mode, load_value_workbook, native_binary
+from toolbox_native_excel import read_value_snapshot
+import toolbox_native_workbook as _native_workbook
 from toolbox_storage import data_path, report_filename, save_office_atomic
+
+_DEFAULT_LOAD_WORKBOOK = load_workbook
 
 OUTPUT_DIR = data_path(APP_ROOT / "\u8f93\u51fa")
 CLEARING_WORKBOOK_DIR = Path.home() / "Downloads"
@@ -750,18 +756,37 @@ class _ClearingSheetSnapshot:
 
 
 class _ClearingWorkbookSnapshot:
-    """一次 load_workbook 读出的纯数据快照（不持有句柄），供同一次生成内多处取数复用。"""
+    """一次读取出的纯数据快照（不持有句柄），供同一次生成内多处取数复用。
+
+    在原生后端可用且 load_workbook 未被测试替换时，按需只解析实际访问到的工作表，
+    避免把工作簿中 10+ 张无关大表全部物化进内存。
+    """
 
     _WIDTH = 30  # 现有取数路径最大只读到第 30 列（基础信息）
     _MAX_WIDTH = 256  # 防御模板格式把 max_column 拖得很宽，避免物化大量空列
 
     def __init__(self, source):
+        self._source = Path(source)
+        self._sheets = {}
+        self._widths = {}
+        self._overflow = set()
+        self._native = False
+        mode = _xlsx_backend_mode()
+        if load_workbook is _DEFAULT_LOAD_WORKBOOK and mode != "python":
+            if native_binary() is None:
+                if mode == "rust":
+                    raise RuntimeError("未找到原生工作簿工具，无法使用 rust 后端读取清分工作簿。")
+            else:
+                paths = _native_workbook.sheet_paths(self._source)
+                if paths is not None:
+                    self.sheetnames = list(paths.keys())
+                    self._native = True
+                    return
+                if mode == "rust":
+                    raise RuntimeError(f"原生工作簿工具无法读取工作表列表：{self._source}")
         workbook = load_workbook(source, read_only=True, data_only=True)
         try:
             self.sheetnames = list(workbook.sheetnames)
-            self._sheets = {}
-            self._widths = {}
-            self._overflow = set()
             # 物化全部工作表，避免只缓存部分表时 __getitem__ 静默返回空数据；
             # 宽度按各表真实列数取，不人为截断列范围。
             for name in self.sheetnames:
@@ -788,9 +813,48 @@ class _ClearingWorkbookSnapshot:
         finally:
             workbook.close()
 
+    def _load_native_sheet(self, name):
+        snapshot = read_value_snapshot(self._source, name, max_width=self._MAX_WIDTH)
+        if snapshot is not None:
+            rows, width, overflow = snapshot
+            if overflow:
+                self._overflow.add(name)
+            self._sheets[name] = rows
+            self._widths[name] = max(self._WIDTH, width)
+            return
+        workbook = load_value_workbook(
+            self._source, data_only=True, read_only=True, selected=(name,)
+        )
+        try:
+            sheet = workbook[name]
+            sheet.reset_dimensions()
+            rows = []
+            width = self._WIDTH
+            overflow = False
+            max_col = sheet.max_column or 0
+            if max_col > 0 and (sheet.max_row or 0) > 0:
+                for row in sheet.iter_rows(
+                    min_row=1, max_row=sheet.max_row, min_col=1, max_col=max_col, values_only=True
+                ):
+                    if not overflow and len(row) > self._MAX_WIDTH and any(
+                        value is not None for value in row[self._MAX_WIDTH:]
+                    ):
+                        overflow = True
+                    values = tuple(row[:self._MAX_WIDTH])
+                    rows.append(values)
+                    width = max(width, len(values))
+            if overflow:
+                self._overflow.add(name)
+            self._sheets[name] = rows
+            self._widths[name] = width
+        finally:
+            workbook.close()
+
     def __getitem__(self, name):
-        if name not in self._sheets:
+        if name not in self.sheetnames:
             raise KeyError(name)
+        if self._native and name not in self._sheets:
+            self._load_native_sheet(name)
         if name in self._overflow:
             raise ValueError(f"{name} 的有效数据超出第 {self._MAX_WIDTH} 列，停止读取以免截断。")
         return _ClearingSheetSnapshot(self._sheets[name], self._widths[name], name)
@@ -803,6 +867,19 @@ def _open_clearing_workbook(path):
     """缓存作用域内复用同一份工作簿数据；作用域外直接打开，保持原有读取行为逐字不变。"""
     cache = _clearing_inputs.get()
     if cache is None:
+        mode = _xlsx_backend_mode()
+        if load_workbook is _DEFAULT_LOAD_WORKBOOK and mode != "python":
+            if mode == "rust":
+                return _ClearingWorkbookSnapshot(path)
+            if native_binary() is not None:
+                try:
+                    return _ClearingWorkbookSnapshot(path)
+                except Exception as exc:
+                    warnings.warn(
+                        f"原生工作簿快照读取失败，采用兼容实现（{type(exc).__name__}）",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
         return load_workbook(path, read_only=True, data_only=True)
     source = Path(path).resolve()
     try:
@@ -2058,11 +2135,17 @@ def ensure_spot_deviation_analysis(document, canonical_template_path: Path = LOC
 
 def ensure_qingyuan_template_content(document, canonical_template_path: Path = LOCAL_TEMPLATE_PATH) -> None:
     ensure_qingyuan_startup_paragraphs(document)
-    canonical = Document(canonical_template_path)
-    ensure_daily_clearing_table_structure(document, canonical_template_path, canonical=canonical)
+    if not document.tables:
+        raise ValueError("模板中未找到日清分表")
+    needs_table = not is_current_daily_clearing_table(document.tables[0])
+    needs_spot = not any(paragraph.text.strip() == "3.现货偏差分析" for paragraph in document.paragraphs)
+    canonical = Document(canonical_template_path) if (needs_table or needs_spot) else None
+    if needs_table:
+        ensure_daily_clearing_table_structure(document, canonical_template_path, canonical=canonical)
     ensure_qingyuan_daily_clearing_row(document.tables[0])
     ensure_huadu_daily_clearing_row(document.tables[0])
-    ensure_spot_deviation_analysis(document, canonical_template_path, canonical=canonical)
+    if needs_spot:
+        ensure_spot_deviation_analysis(document, canonical_template_path, canonical=canonical)
 
 
 def replace_red_runs(paragraph, values: list[str]) -> None:
@@ -2526,6 +2609,7 @@ def compact_forecast_table(table, *, available_height_cm: float | None = None) -
     return count
 
 
+@with_native_session
 @clearing_input_cache()
 def generate(
     report_date: str,

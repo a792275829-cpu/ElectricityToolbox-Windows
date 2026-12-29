@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Any, Iterable
 from xml.etree import ElementTree
 
-from gd_power_report.workbook_reader import cached_workbook, load_workbook, reuse_workbook_inputs
+from gd_power_report.workbook_reader import (
+    cached_workbook,
+    load_comparison_workbook,
+    load_workbook,
+    reuse_workbook_inputs,
+)
 from gd_power_report.workbook_reader import sheet_timeline_cache
 from toolbox_native_domain import backend_mode, invoke, with_native_session
 from toolbox_native_excel import native_session_ready
@@ -387,17 +392,16 @@ def _realtime_day_ahead_workbook(
         if candidate in seen or candidate == current_source or not candidate.is_file():
             continue
         seen.add(candidate)
-        # 日期预筛只读即可：候选被逐个完整展开后才发现日期不符，等于为每个
-        # 落选文件都付一次整日明细的解析成本。
+        cached = cached_workbook(candidate, data_only=True, read_only=False)
+        if cached is not None:
+            if _workbook_energy_date(cached, candidate) != realtime_date:
+                continue
+            return cached, candidate
         try:
-            light = load_workbook(candidate, data_only=True, read_only=True)
+            workbook = load_comparison_workbook(candidate)
         except Exception:
             continue
-        if _workbook_energy_date(light, candidate) != realtime_date:
-            continue
-        try:
-            workbook = load_workbook(candidate, data_only=True, read_only=False)
-        except Exception:
+        if _workbook_energy_date(workbook, candidate) != realtime_date:
             continue
         # Missing price inputs must not discard independently valid market
         # data, such as this date's must-run capacity. Each metric validates
@@ -911,9 +915,7 @@ def validate_day_ahead_comparison_workbook(path: str | Path) -> Path:
     """
 
     source = _workbook_source(path, "D 日前对比表")
-    # 这个完整句柄会被流水线的 parse_day_ahead_comparison_workbook 直接复用；
-    # 改成只读校验会让流水线不得不重新完整加载，整体反而更慢。
-    workbook = load_workbook(source, data_only=True, read_only=False)
+    workbook = load_comparison_workbook(source)
     if "分公司" not in workbook.sheetnames:
         raise ValueError("D 日前对比表缺少“分公司”工作表。")
     return source
@@ -922,7 +924,7 @@ def validate_day_ahead_comparison_workbook(path: str | Path) -> Path:
 @reuse_workbook_inputs
 def infer_day_ahead_comparison_date(path: str | Path) -> date:
     source = _workbook_source(path, "D 日前对比表")
-    workbook = load_workbook(source, data_only=True, read_only=False)
+    workbook = load_comparison_workbook(source)
     if "分公司" not in workbook.sheetnames:
         raise ValueError("D 日前对比表缺少“分公司”工作表。")
     candidates = [
@@ -979,14 +981,23 @@ def _merged_anchor_map(sheet: Any) -> dict[tuple[int, int], tuple[int, int]]:
     cached = getattr(sheet, "_gd_merged_anchor_map", None)
     if cached is None:
         anchors: dict[tuple[int, int], tuple[int, int]] = {}
-        for merged in sheet.merged_cells.ranges:
-            anchor = (merged.min_row, merged.min_col)
-            for row in range(merged.min_row, merged.max_row + 1):
-                for column in range(merged.min_col, merged.max_col + 1):
-                    # Keep the first range for a coordinate, matching the
-                    # original linear scan's first-match behaviour.
-                    if (row, column) != anchor and (row, column) not in anchors:
-                        anchors[(row, column)] = anchor
+        native_merges = getattr(sheet, "_merges", None)
+        if native_merges is not None:
+            for min_col, min_row, max_col, max_row in native_merges:
+                anchor = (min_row, min_col)
+                for row in range(min_row, max_row + 1):
+                    for column in range(min_col, max_col + 1):
+                        if (row, column) != anchor and (row, column) not in anchors:
+                            anchors[(row, column)] = anchor
+        else:
+            for merged in sheet.merged_cells.ranges:
+                anchor = (merged.min_row, merged.min_col)
+                for row in range(merged.min_row, merged.max_row + 1):
+                    for column in range(merged.min_col, merged.max_col + 1):
+                        # Keep the first range for a coordinate, matching the
+                        # original linear scan's first-match behaviour.
+                        if (row, column) != anchor and (row, column) not in anchors:
+                            anchors[(row, column)] = anchor
         sheet._gd_merged_anchor_map = anchors
         cached = anchors
     return cached
@@ -995,6 +1006,11 @@ def _merged_anchor_map(sheet: Any) -> dict[tuple[int, int], tuple[int, int]]:
 def _merged_header_value(sheet: Any, row: int, column: int) -> Any:
     """Return a header value, including the anchor of a merged header cell."""
 
+    if getattr(sheet, "_merges", None) is not None:
+        anchor = _merged_anchor_map(sheet).get((row, column))
+        if anchor is not None:
+            return sheet.cell(anchor[0], anchor[1]).value
+        return sheet.cell(row, column).value
     cell = sheet.cell(row, column)
     if not isinstance(cell, MergedCell):
         return cell.value
@@ -1141,20 +1157,38 @@ def _recap_label(cell):
 
 def _recap_grid(sheet, start, stop, width):
     """Bounded, zero-based snapshot. stop is the first excluded worksheet row."""
+    native_merges = getattr(sheet, "_merges", None)
+    anchors = _merged_anchor_map(sheet) if native_merges is not None else None
     grid = [
-        [_recap_label(c) for c in row]
-        for row in sheet.iter_rows(min_row=start, max_row=stop - 1, min_col=1, max_col=width)
+        [
+            None if anchors is not None and (row_idx, col_idx) in anchors else _recap_label(c)
+            for col_idx, c in enumerate(row, 1)
+        ]
+        for row_idx, row in enumerate(
+            sheet.iter_rows(min_row=start, max_row=stop - 1, min_col=1, max_col=width),
+            start,
+        )
     ] if stop > start else []
     ranges = []
-    for merged in sheet.merged_cells.ranges:
-        if merged.min_row >= stop or merged.max_row < start or merged.min_col > width:
-            continue
-        if merged.min_row < start:
-            # The original anchor can precede the three-row hierarchy lookback.
-            anchor = _recap_label(sheet.cell(merged.min_row, merged.min_col))
-            grid[0][merged.min_col - 1] = anchor
-        ranges.append((max(0, merged.min_row - start), merged.min_col - 1,
-                       merged.max_row - start, merged.max_col - 1))
+    if native_merges is not None:
+        for min_col, min_row, max_col, max_row in native_merges:
+            if min_row >= stop or max_row < start or min_col > width:
+                continue
+            if min_row < start:
+                anchor = _recap_label(sheet.cell(min_row, min_col))
+                grid[0][min_col - 1] = anchor
+            ranges.append((max(0, min_row - start), min_col - 1,
+                           max_row - start, max_col - 1))
+    else:
+        for merged in sheet.merged_cells.ranges:
+            if merged.min_row >= stop or merged.max_row < start or merged.min_col > width:
+                continue
+            if merged.min_row < start:
+                # The original anchor can precede the three-row hierarchy lookback.
+                anchor = _recap_label(sheet.cell(merged.min_row, merged.min_col))
+                grid[0][merged.min_col - 1] = anchor
+            ranges.append((max(0, merged.min_row - start), merged.min_col - 1,
+                           merged.max_row - start, merged.max_col - 1))
     return {"grid": grid, "ranges": ranges}
 
 
@@ -1406,7 +1440,7 @@ def parse_day_ahead_comparison_workbook(path: str | Path) -> dict[str, Any]:
     """Read D company day-ahead summary metrics for D+1 comparisons."""
 
     source = _workbook_source(path, "D 日前对比表")
-    workbook = load_workbook(source, data_only=True, read_only=False)
+    workbook = load_comparison_workbook(source)
     if "分公司" not in workbook.sheetnames:
         raise ValueError("D 日前对比表缺少“分公司”工作表。")
     sheet = workbook["分公司"]
@@ -2545,7 +2579,7 @@ def parse_daily_report_workbook(
     previous_date = None
     if previous_source and previous_source.is_file():
         try:
-            previous_workbook = load_workbook(previous_source, data_only=True, read_only=False)
+            previous_workbook = load_comparison_workbook(previous_source)
             previous_sheet = _select_report_sheet(previous_workbook)
             previous_date = _as_date(previous_sheet["A6"].value)
             if previous_date is None:

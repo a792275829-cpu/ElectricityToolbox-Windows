@@ -223,11 +223,24 @@ impl Image {
     fn load(p: &Value) -> Result<Self, Error> {
         let w = p["width"].as_u64().ok_or("missing width")? as usize;
         let h = p["height"].as_u64().ok_or("missing height")? as usize;
-        let rgb = STANDARD.decode(p["pixels"].as_str().ok_or("missing compact RGB buffer")?)?;
+        let rgb = if let Some(path) = p["pixels_path"].as_str() {
+            std::fs::read(path)?
+        } else {
+            STANDARD.decode(p["pixels"].as_str().ok_or("missing compact RGB buffer")?)?
+        };
         if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
             return Err(err("invalid chart image shape"));
         }
-        let masks = rgb
+        Ok(Self {
+            w,
+            h,
+            rgb,
+            masks: Vec::new(),
+        })
+    }
+    fn build_masks(&mut self) {
+        self.masks = self
+            .rgb
             .chunks_exact(3)
             .map(|v| {
                 let (r, g, b) = (v[0] as i32, v[1] as i32, v[2] as i32);
@@ -241,7 +254,6 @@ impl Image {
                 [blue, red, green, gray, blue || red || green]
             })
             .collect();
-        Ok(Self { w, h, rgb, masks })
     }
     fn rgb(&self, x: usize, y: usize) -> [f64; 3] {
         let i = (y * self.w + x) * 3;
@@ -253,12 +265,12 @@ impl Image {
     }
     fn plot_rows(&self) -> Result<(usize, usize, f64), Error> {
         let candidates = clusters((21..self.h.saturating_sub(50)).filter(|&y| {
-            let count = (0..self.w)
-                .filter(|&x| {
-                    let p = self.rgb(x, y);
+            let count = self.rgb[y * self.w * 3..(y + 1) * self.w * 3]
+                .chunks_exact(3)
+                .filter(|p| {
                     let max = p[0].max(p[1]).max(p[2]);
                     let min = p[0].min(p[1]).min(p[2]);
-                    max - min < 18. && min > 145. && max < 245.
+                    max - min < 18 && min > 145 && max < 245
                 })
                 .count();
             count as f64 > self.w as f64 * 0.45
@@ -297,6 +309,8 @@ impl Image {
         Ok((top, base, spacing))
     }
     fn palette(&mut self, top: usize, base: usize) {
+        // Non-chart candidates never need the full per-pixel palette.
+        self.build_masks();
         let (y0, y1) = (top.saturating_sub(5), (base + 5).min(self.h));
         let green = self.masks[y0 * self.w..y1 * self.w]
             .iter()
@@ -330,13 +344,13 @@ impl Image {
         best
     }
     fn col_counts(&self, y0: usize, y1: usize, channel: usize) -> Vec<usize> {
-        (0..self.w)
-            .map(|x| {
-                (y0..y1)
-                    .filter(|&y| self.masks[y * self.w + x][channel])
-                    .count()
-            })
-            .collect()
+        let mut counts = vec![0; self.w];
+        for row in self.masks[y0 * self.w..y1 * self.w].chunks_exact(self.w) {
+            for (count, mask) in counts.iter_mut().zip(row) {
+                *count += usize::from(mask[channel]);
+            }
+        }
+        counts
     }
     fn axis(
         &self,
@@ -621,6 +635,7 @@ pub fn execute(p: &Value) -> Result<Value, Error> {
             num(&p["target"])?
         )?)),
         "declarations" => declarations(p),
+        "ocr_image_labels" => crate::winrt_ocr::recognize_image_labels(p),
         "rows" => {
             let counts = parse_counts(&p["counts"])?;
             Ok(json!(rows(
@@ -634,6 +649,41 @@ pub fn execute(p: &Value) -> Result<Value, Error> {
         "score_chart" => score_chart(p),
         "baseline_text" => baseline_text(p),
         _ => Err(err("unknown pdf_chart action")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_load_reads_pixels_path_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("rgb.bin");
+        let bytes = vec![255u8; 4 * 3 * 3];
+        std::fs::write(&raw_path, &bytes).unwrap();
+        let loaded = Image::load(&json!({
+            "width": 4,
+            "height": 3,
+            "pixels_path": raw_path.to_string_lossy(),
+        }))
+        .unwrap();
+        assert_eq!(loaded.w, 4);
+        assert_eq!(loaded.h, 3);
+        assert_eq!(loaded.rgb.len(), bytes.len());
+        assert!(loaded.masks.is_empty());
+    }
+
+    #[test]
+    fn column_counts_include_only_selected_rows() {
+        let mut image = Image {
+            w: 2,
+            h: 3,
+            rgb: vec![0, 0, 255, 255, 255, 255].repeat(3),
+            masks: vec![],
+        };
+        image.palette(0, 2);
+        assert_eq!(image.col_counts(1, 3, 4), vec![2, 0]);
     }
 }
 fn parse_counts(v: &Value) -> Result<Vec<[f64; 3]>, Error> {

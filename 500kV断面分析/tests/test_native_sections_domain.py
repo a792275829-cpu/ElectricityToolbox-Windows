@@ -48,6 +48,12 @@ class SectionsParity(unittest.TestCase):
         payload['nodes']=['甲','乙']
         payload['sheets'][0]['rows'].append(['甲站500kV#2','价格','3.0',None])
         result=call('dedupe',**payload)
+        # The topology match excludes 220 kV even when the station name matches.
+        self.assertIsNone(dedupe.match_topology_node('甲220kV', payload['nodes']))
+        self.assertEqual(result['sheets'][0]['rows'][0],['甲','价格',2.0,2.0])
+        # Keep the fractional mean and missing-value check for three 500 kV rows.
+        payload['sheets'][0]['rows'].append(['甲500kV#3','价格',7,8])
+        result=call('dedupe',**payload)
         self.assertEqual(result['sheets'][0]['rows'][0],['甲','价格',11/3,5.0])
 
     def test_topology_alias_longest_exact_priority_and_cross_sheet_means(self):

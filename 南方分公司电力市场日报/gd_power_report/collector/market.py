@@ -8,7 +8,16 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from toolbox_native_domain import invoke as _native_payload
+from toolbox_native_domain import backend_mode as _domain_backend_mode, invoke as _native_invoke
+
+
+def _native_payload(domain: str, action: str, payload: dict[str, Any]) -> Any:
+    # Micro JSON payload helpers (retCode check, 24-point dict lookups, small
+    # list merges) run in microseconds in Python; spawning/piping IPC in auto
+    # mode is strictly slower. Keep Rust dispatch in strict rust mode for parity.
+    if _domain_backend_mode() != "rust":
+        return None
+    return _native_invoke(domain, action, payload)
 
 
 from playwright.sync_api import sync_playwright

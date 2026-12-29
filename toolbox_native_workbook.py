@@ -5,10 +5,15 @@ from datetime import datetime
 import json
 from pathlib import Path
 import subprocess
+import threading
 import warnings
 
 from toolbox_native_domain import backend_mode, invoke
 from toolbox_native_excel import native_binary
+
+_DEFAULT_INVOKE = invoke
+_TRANSACTION_CACHE: dict[tuple[str, int, int], dict] = {}
+_TRANSACTION_CACHE_LOCK = threading.Lock()
 
 
 def _numbers(changes):
@@ -25,6 +30,67 @@ def inspect(path, *, columns, selected_sheets, requests=None, capture_cache=True
         'selected_sheets': list(selected_sheets), 'requests': None if requests is None else
         {name: [list(position) for position in values] for name, values in requests.items()},
         'capture_cache': capture_cache})
+
+
+def read_snapshots(path, sheet_rows, *, data_only=False, max_col=None):
+    payload = {
+        'path': str(path),
+        'sheets': {name: [int(r) for r in rows] for name, rows in sheet_rows.items()},
+    }
+    if data_only:
+        payload['data_only'] = True
+    if max_col is not None:
+        payload['max_col'] = int(max_col)
+    return invoke('workbook', 'read_snapshots', payload)
+
+
+def scan_spot(path, sheets):
+    return invoke('workbook', 'scan_spot', {
+        'path': str(path),
+        'sheets': list(sheets),
+    })
+
+
+def scan_transaction(path, sheet):
+    return invoke('workbook', 'scan_transaction', {
+        'path': str(path),
+        'sheet': str(sheet),
+    })
+
+
+def resolve_formats(response):
+    from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format, is_timedelta_format
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904, CALENDAR_WINDOWS_1900
+    epoch = CALENDAR_MAC_1904 if response.get('epoch1904') else CALENDAR_WINDOWS_1900
+    custom = response.get('custom_formats') or {}
+    formats = [
+        custom.get(str(fid), BUILTIN_FORMATS.get(fid, 'General'))
+        for fid in (response.get('format_ids') or [0])
+    ]
+    date_flags = [is_date_format(fmt) for fmt in formats]
+    td_flags = [is_timedelta_format(fmt) for fmt in formats]
+    return epoch, formats, date_flags, td_flags
+
+
+def decode_cell(value, kind, style, *, epoch, formats, date_flags, td_flags):
+    from openpyxl.utils.datetime import from_excel, from_ISO8601
+    if isinstance(value, dict) and 'number_text' in value:
+        value = int(value['number_text']) if value['integer'] else float(value['number_text'])
+    elif value is not None and kind == 'd':
+        value = from_ISO8601(value)
+    elif (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and kind in ('', 'n')
+        and style < len(date_flags)
+        and date_flags[style]
+    ):
+        try:
+            value = from_excel(value, epoch, timedelta=td_flags[style])
+        except (OverflowError, ValueError):
+            value = '#VALUE!'
+    fmt = formats[style] if style < len(formats) else 'General'
+    return value, fmt
 
 
 def patch_sparse_xml(data, changes):
@@ -63,7 +129,8 @@ def patch_cells_xml(data, typed_changes):
 
 
 def patch_package(original, output, changes, *, recalculate=False, append=None,
-                  typed_changes=None, replace_parts=None, spot_rows=None, date_extensions=None):
+                  typed_changes=None, replace_parts=None, spot_rows=None, date_extensions=None,
+                  row_heights=None):
     """Patch sparse numeric inputs and/or clone template rows in the native ZIP.
 
     Selection returns None only before mutation when no native helper exists or
@@ -75,6 +142,7 @@ def patch_package(original, output, changes, *, recalculate=False, append=None,
     for name, values in (typed_changes or {}).items(): cells.setdefault(name, {}).update(values)
     return invoke('workbook', 'patch_package', {'original': str(original), 'output': str(output),
         'changes': cells,
+        **({'row_heights': row_heights} if row_heights else {}),
         'replace_parts': {name: value.decode('utf-8') if isinstance(value, bytes) else value for name,value in (replace_parts or {}).items()},
         'spot_rows': {name: {str(row): [format(float(value),'.15g') for value in values] for row,values in rows.items()} for name,rows in (spot_rows or {}).items()},
         'date_extensions': {name: {str(row):format(float(value),'.15g') for row,value in dates.items()} for name,dates in (date_extensions or {}).items()},
@@ -87,11 +155,37 @@ def verify_package(original, output, changed_parts):
         'changed_parts': sorted(changed_parts)})
 
 
-def transaction_available():
-    if backend_mode() == 'python':
+def transaction_available(*, require_row_heights=False):
+    mode = backend_mode()
+    if mode == 'python':
         return False
-    result = invoke('workbook', 'capabilities', {})
-    return result is not None and result.get('transaction') is True
+    use_cache = invoke is _DEFAULT_INVOKE
+    cache_key = None
+    if use_cache:
+        binary = native_binary()
+        if binary is None:
+            if mode == 'rust':
+                raise RuntimeError("未安装 Rust 业务后端（toolbox-price-xlsx），无法在 rust 模式下执行。")
+            return False
+        try:
+            stat = binary.stat()
+            cache_key = (str(binary), stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            cache_key = None
+    capabilities = None
+    if cache_key is not None:
+        with _TRANSACTION_CACHE_LOCK:
+            capabilities = _TRANSACTION_CACHE.get(cache_key)
+    if capabilities is None:
+        capabilities = invoke('workbook', 'capabilities', {}) or {}
+        if cache_key is not None:
+            with _TRANSACTION_CACHE_LOCK:
+                _TRANSACTION_CACHE[cache_key] = capabilities
+    if require_row_heights and capabilities.get('row_heights') is not True:
+        if mode == 'rust':
+            raise RuntimeError("当前 Rust Excel 后端不支持市场表接续行高，请重新构建或修复安装。")
+        return False
+    return capabilities.get('transaction') is True
 
 
 class NativeTransaction:
