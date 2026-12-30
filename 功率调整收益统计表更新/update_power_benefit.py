@@ -606,11 +606,13 @@ def verify_workbook(path: Path, prepared: PreparedWorkbook) -> None:
 def planned_workbook_changes(plan: WorkbookPlan, series: dict[date, dict[str, tuple[float, ...]]]):
     expectations = []
     changes: dict[str, dict[str, float]] = {}
+    validated: dict[tuple[date, str], tuple[float, ...] | None] = {}
     for cell in plan.cells:
-        values = series.get(cell.run_date, {}).get(cell.field)
-        if values is None:
-            continue
-        values = points24(list(values), label=f"{cell.run_date} {FIELDS[cell.field]}")
+        key = (cell.run_date, cell.field)
+        if key not in validated:
+            raw = series.get(cell.run_date, {}).get(cell.field)
+            validated[key] = None if raw is None else points24(list(raw), label=f"{cell.run_date} {FIELDS[cell.field]}")
+        values = validated[key]
         if values is None:
             continue
         value = values[cell.hour]

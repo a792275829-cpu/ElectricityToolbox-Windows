@@ -37,6 +37,7 @@ pub fn credentials(p: &Value) -> bool {
         }
         "report" => a == "login" || v["fetch_data"] != false,
         "guangdong-price" => a != "predict",
+        "power-adjust" => true,
         "online-energy"
         | "wind-forecast"
         | "market-table"
@@ -59,13 +60,14 @@ fn protected(id: &str, a: &str, v: &Value) -> bool {
         }
 }
 fn cooperative(id: &str, a: &str) -> bool {
-    matches!(a, "run" | "update" | "predict" | "preview")
+    matches!(a, "run" | "update" | "predict" | "preview" | "fetch")
         && matches!(
             id,
             "daily-pdf-parser"
                 | "group-upload"
                 | "guangdong-price"
                 | "market-table"
+                | "power-adjust"
                 | "power-benefit"
                 | "private-batch-upload"
                 | "spot-price"
@@ -110,6 +112,11 @@ fn fields(tool: &Value, raw: Option<&Value>) -> Result<Value, String> {
             specs.push(json!({"key":k,"kind":"text","label":label,"default":""}));
         }
     }
+    let fetch_dates = if tool["id"] == "power-adjust" {
+        obj.remove("fetch_dates")
+    } else {
+        None
+    };
     if obj
         .keys()
         .any(|k| !specs.iter().any(|f| f["key"] == k.as_str()))
@@ -144,6 +151,21 @@ fn fields(tool: &Value, raw: Option<&Value>) -> Result<Value, String> {
     if let (Some(start), Some(end)) = (result["start_date"].as_str(), result["end_date"].as_str()) {
         if !end.is_empty() && start > end {
             return Err("结束日期不能早于开始日期".into());
+        }
+        if let Some(dates) = fetch_dates {
+            let days = dates
+                .as_array()
+                .filter(|days| !days.is_empty())
+                .ok_or("补抓日期必须是非空日期列表")?;
+            let mut normalized = std::collections::BTreeSet::new();
+            for day in days {
+                let day = date(day.as_str().ok_or("补抓日期必须是非空日期列表")?)?.to_string();
+                if day.as_str() < start || day.as_str() > end {
+                    return Err("补抓日期必须在开始和结束日期之间".into());
+                }
+                normalized.insert(day);
+            }
+            result["fetch_dates"] = json!(normalized);
         }
     }
     Ok(result)
@@ -325,6 +347,16 @@ fn plan(cfg: &Config, id: &str, a: &str, v: &mut Value) -> Result<Plan, String> 
         "online-energy" => {
             date(&string(&v["start_date"]))?;
             date(&string(&v["end_date"]))?;
+        }
+        "power-adjust" => {
+            date(&string(&v["start_date"]))?;
+            date(&string(&v["end_date"]))?;
+            if v["guihu_selected"] != true
+                && v["tuolian_selected"] != true
+                && v["haifeng_selected"] != true
+            {
+                return Err("请至少选择一个抓取场站".into());
+            }
         }
         "wind-forecast" => {
             date(&string(&v["run_date"]))?;
@@ -552,6 +584,23 @@ pub fn request(cfg: &Config, client: &mut Client, p: &Value, start: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn power_adjust_accepts_only_selected_dates_in_range() {
+        let tool = json!({"id":"power-adjust","fields":[
+            {"key":"start_date","kind":"date","label":"开始日期","default":"2026-10-01"},
+            {"key":"end_date","kind":"date","label":"结束日期","default":"2026-10-05"}
+        ]});
+        let raw = json!({"fetch_dates":["2026-10-05","2026-10-01","2026-10-05"]});
+        assert_eq!(
+            fields(&tool, Some(&raw)).unwrap()["fetch_dates"],
+            json!(["2026-10-01", "2026-10-05"])
+        );
+        for invalid in [json!([]), json!(["2026-10-06"]), json!(["invalid"])] {
+            assert!(fields(&tool, Some(&json!({"fetch_dates":invalid}))).is_err());
+        }
+        assert!(fields(&tool, None).unwrap().get("fetch_dates").is_none());
+    }
+
     #[test]
     fn external_writes_never_become_cancellable() {
         for id in [

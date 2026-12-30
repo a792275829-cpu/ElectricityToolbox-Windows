@@ -121,7 +121,7 @@ assert "tkinter" not in sys.modules
         self.assertEqual(replies[None]['error_detail']['stage'], 'rpc')
         self.assertEqual(replies[None]['error_detail']['code'], 'input')
         self.assertEqual(replies[1]['result']['protocol'], 3)
-        self.assertEqual(len(replies[2]['result']), 16)
+        self.assertEqual(len(replies[2]['result']), 17)
         self.assertEqual(rows[-1]['event']['kind'], 'service-closed')
 
 

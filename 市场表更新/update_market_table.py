@@ -29,15 +29,18 @@ if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from toolbox_task_output import record_task_output
 from toolbox_dates import MARKET_DAY_AHEAD_LAG, MARKET_REALTIME_LAG, MARKET_SETTLEMENT_LAG
-from toolbox_native_domain import invoke as _native_payload
+from toolbox_native_domain import backend_mode as _domain_backend_mode, invoke as _native_payload
+from toolbox_native_excel import excel_session, native_session_ready
 from toolbox_auth_loader import load_login_module
 from toolbox_excel_read import read_cell_snapshots
 from toolbox_workbook_commit import assert_workbook_unchanged, workbook_fingerprint
 from toolbox_workbook_commit import commit_workbooks
 from toolbox_storage import save_office_atomic, sync_file
 from toolbox_cancellation import TaskCancelled, checkpoint
-from toolbox_market_workbook import save_market_workbook
-from toolbox_native_excel import excel_session
+from toolbox_market_workbook import (
+    save_extended_market_workbook, save_market_workbook, verify_market_row_heights,
+)
+import toolbox_native_workbook as native_workbook
 
 ONLINE_SCRIPTS_DIR = WORKSPACE / "上网电量抓取"
 REPORT_SCRIPTS_DIR = WORKSPACE / "每日生产经营情况汇报自动生成工具" / "scripts"
@@ -293,18 +296,23 @@ def find_date_row(sheet, target: date, *, extend: bool = False) -> int:
                 raise RuntimeError(f"{sheet.title} 接续日期将超出 Excel 行数限制。")
             if any(area.min_row <= final_row and area.max_row > last_row for area in sheet.merged_cells.ranges):
                 raise RuntimeError(f"{sheet.title} 接续区域存在合并单元格，请先补齐日期模板。")
+            height = sheet.row_dimensions[last_row].height
+            last_column = sheet.max_column
             for row in range(last_row + 1, final_row + 1):
-                sheet.row_dimensions[row].height = sheet.row_dimensions[last_row].height
-                for column in range(1, sheet.max_column + 1):
+                sheet.row_dimensions[row].height = height
+                for column in range(1, last_column + 1):
                     source, cell = sheet.cell(last_row, column), sheet.cell(row, column)
+                    had_style = cell.has_style
                     copy_cell_style(source, cell)
+                    if use_cache and column != 1 and (had_style or cell.has_style):
+                        write_session.record(cell)
                 day = last_date + timedelta(days=row - last_row)
                 cell = sheet.cell(row, 1, datetime.combine(day, datetime.min.time()))
                 if not is_date_format(cell.number_format):
                     cell.number_format = "yyyy-mm-dd"
-                session = _active_write_session.get()
-                if session is not None:
-                    session.record(cell)
+                if use_cache:
+                    write_session.extended_row_heights.setdefault(sheet.title, {})[row] = height
+                    write_session.record(cell)
             log(f"{sheet.title}：接续 {last_date + timedelta(days=1)} 至 {target} 的日期行。")
             if use_cache:
                 for row in range(last_row + 1, final_row + 1):
@@ -341,6 +349,7 @@ class WorkbookWriteSession:
         self.backup = None
         self.date_rows: dict[tuple[str, date], int] = {}
         self.expected_cells: dict[tuple[str, str], tuple[Any, str]] = {}
+        self.extended_row_heights: dict[str, dict[int, float | None]] = {}
         self._sheet_date_indexes: dict[Any, _SheetDateIndex] = {}
 
     def date_index(self, sheet) -> _SheetDateIndex:
@@ -373,15 +382,55 @@ class WorkbookWriteSession:
                 delete=False,
             ) as temporary_file:
                 temporary_path = Path(temporary_file.name)
-            if not save_market_workbook(self.workbook, self.path, temporary_path, self.expected_cells):
-                self.workbook.save(temporary_path)
+            options = {"row_heights": self.extended_row_heights} if self.extended_row_heights else {}
+            if not save_market_workbook(self.workbook, self.path, temporary_path, self.expected_cells, **options):
+                if self.extended_row_heights:
+                    save_extended_market_workbook(self.workbook, self.path, temporary_path, self.expected_cells)
+                else:
+                    self.workbook.save(temporary_path)
             sync_file(temporary_path)
             os.chmod(temporary_path, stat.S_IMODE(self.path.stat().st_mode))
             def verify(path, _prepared):
+                if self.extended_row_heights:
+                    verify_market_row_heights(path, self.extended_row_heights)
+                sheet_rows: dict[str, set[int]] = {}
+                parsed_coords: dict[tuple[str, str], tuple[int, int]] = {}
+                for name, coordinate in self.expected_cells:
+                    r, c = openpyxl.utils.cell.coordinate_to_tuple(coordinate)
+                    parsed_coords[(name, coordinate)] = (r, c)
+                    sheet_rows.setdefault(name, set()).add(r)
+                snap = native_workbook.read_snapshots(path, sheet_rows, data_only=False)
+                if snap is not None:
+                    epoch, formats, date_flags, td_flags = native_workbook.resolve_formats(snap)
+                    decoded: dict[tuple[str, int, int], tuple[Any, str | None]] = {}
+                    complex_cells: set[tuple[str, int, int]] = set()
+                    for sname, rows_map in (snap.get("sheets") or {}).items():
+                        for row_str, cells in rows_map.items():
+                            row_num = int(row_str)
+                            for col, val, kind, style in cells:
+                                if kind == "f_complex":
+                                    complex_cells.add((sname, row_num, int(col)))
+                                    continue
+                                decoded[(sname, row_num, int(col))] = native_workbook.decode_cell(
+                                    val, kind, int(style),
+                                    epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+                                )
+                    if not any(
+                        (sheet_name, *parsed_coords[(sheet_name, coordinate)]) in complex_cells
+                        for sheet_name, coordinate in self.expected_cells
+                    ):
+                        for (sheet_name, coordinate), expected in self.expected_cells.items():
+                            r, c = parsed_coords[(sheet_name, coordinate)]
+                            actual = decoded.get((sheet_name, r, c), (None, None))
+                            if actual[0] != expected[0] or (
+                                (expected[0] is not None or expected[1] != "General") and actual[1] != expected[1]
+                            ):
+                                raise RuntimeError(f"市场表保存后回读不一致：{sheet_name}!{coordinate}")
+                        return
                 from toolbox_workbook_inspection import load_inspection_pair, UnsupportedInspection
                 requests = {}
                 for name, coordinate in self.expected_cells:
-                    requests.setdefault(name, set()).add(openpyxl.utils.cell.coordinate_to_tuple(coordinate))
+                    requests.setdefault(name, set()).add(parsed_coords[(name, coordinate)])
                 columns = sorted({column for cells in requests.values() for _, column in cells})
                 try:
                     saved, _ = load_inspection_pair(path, columns=columns, target_columns=columns,
@@ -392,7 +441,9 @@ class WorkbookWriteSession:
                     actual_cells = read_cell_snapshots(saved, self.expected_cells)
                     for (sheet_name, coordinate), expected in self.expected_cells.items():
                         actual = actual_cells[(sheet_name, coordinate)]
-                        if actual[0] != expected[0] or (expected[0] is not None and actual[1] != expected[1]):
+                        if actual[0] != expected[0] or (
+                            (expected[0] is not None or expected[1] != "General") and actual[1] != expected[1]
+                        ):
                             raise RuntimeError(f"市场表保存后回读不一致：{sheet_name}!{coordinate}")
                 finally:
                     saved.close()
@@ -401,6 +452,11 @@ class WorkbookWriteSession:
             prepared = SimpleNamespace(original=self.path, temporary=temporary_path,
                                        source_fingerprint=self.source_fingerprint)
             self.backup = commit_workbooks((prepared,), verify, create_backup=self.create_backup)[self.path]
+            self.source_fingerprint = workbook_fingerprint(self.path)
+            self.expected_cells.clear()
+            self.extended_row_heights.clear()
+            if self.backup is not None:
+                self.create_backup = False
         except PermissionError as exc:
             raise workbook_permission_error(self.path) from exc
         finally:
@@ -474,9 +530,81 @@ def _maintenance_capacity_column(sheet, headers: dict[str, str]) -> str:
     return matches[0]
 
 
+def _column_headers_from_native(rows_map: dict[str, list], max_col: int, *, epoch, formats, date_flags, td_flags) -> dict[str, str]:
+    headers = {get_column_letter(i): "" for i in range(1, max_col + 1)}
+    for row_num in range(1, 17):
+        raw_cells = rows_map.get(str(row_num)) or ()
+        row_vals: dict[int, Any] = {}
+        for col, val, kind, style in raw_cells:
+            col_int = int(col)
+            if col_int <= max_col:
+                decoded, _ = native_workbook.decode_cell(
+                    val, kind, int(style),
+                    epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+                )
+                row_vals[col_int] = decoded
+        if isinstance(row_vals.get(1), (date, datetime, int, float)):
+            break
+        for col_int, value in row_vals.items():
+            if isinstance(value, str):
+                headers[get_column_letter(col_int)] += re.sub(r"\s+", "", value)
+    return headers
+
+
 def validate_workbook_headers(workbook_path: Path | str, years: range, *,
                               market_years: range | None = None, cost_reference: date | None = None) -> None:
     market_years = years if market_years is None else market_years
+    sheet_rules = (
+        (market_years, MARKET_SHEET_SUFFIX, {
+            "B": ("日前", "统调负荷"), "V": ("发电侧申报均价", "日前市场"),
+            "AH": ("实际", "统调负荷"), "BB": ("实时市场", "发电侧成交电量"),
+            "BF": ("发电侧结算", "市场机组上网电量"),
+            "BR": ("用电侧结算", "市场用户用电量", "市场用户总用电量"),
+        }),
+        (years, COST_SHEET_SUFFIX, {
+            "B": ("机组运行方式", "汕头"), "N": ("单位变动成本", "单位成本", "火电成本"),
+            "AA": ("在线机组数", "总台数"), "AB": ("燃煤", "煤机"), "AC": ("燃气", "气机"),
+        }),
+    )
+    if cost_reference is None and (_domain_backend_mode() == "rust" or native_session_ready()):
+        path = Path(workbook_path).expanduser()
+        try:
+            with open(path, "rb"):
+                pass
+        except PermissionError as exc:
+            raise workbook_permission_error(path) from exc
+        paths = native_workbook.sheet_paths(path)
+        if paths is not None:
+            sheetnames = list(paths.keys())
+            wanted_sheets: dict[str, list[int]] = {}
+            for sheet_years, suffix, _ in sheet_rules:
+                for year in sheet_years:
+                    name = f"{year}{suffix}"
+                    if name not in paths:
+                        raise RuntimeError(f"Excel 中未找到工作表：{name}；实际工作表：{'、'.join(sheetnames)}")
+                    wanted_sheets[name] = list(range(1, 17))
+            if not wanted_sheets:
+                return
+            snap = native_workbook.read_snapshots(path, wanted_sheets, max_col=76)
+            if snap is not None:
+                epoch, formats, date_flags, td_flags = native_workbook.resolve_formats(snap)
+                sheets_data = snap.get("sheets") or {}
+                for sheet_years, suffix, checks in sheet_rules:
+                    max_col = 76 if suffix == MARKET_SHEET_SUFFIX else 32
+                    for year in sheet_years:
+                        name = f"{year}{suffix}"
+                        headers = _column_headers_from_native(
+                            sheets_data.get(name) or {}, max_col,
+                            epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+                        )
+                        for column, keywords in checks.items():
+                            if not any(keyword in headers[column] for keyword in keywords):
+                                raise RuntimeError(f"市场表列头不符：{name} 的 {column} 列应含 {' / '.join(keywords)}，请检查模板是否发生列偏移。")
+                        if suffix == COST_SHEET_SUFFIX:
+                            matches = [col for col in MAINTENANCE_CAPACITY_COLUMNS if "检修容量" in headers[col]]
+                            if len(matches) != 1:
+                                raise RuntimeError(f"市场表列头不符：{name} 的 AE、AF 列中应有且仅有一列包含检修容量。")
+                return
     workbook = load_workbook_checked(workbook_path, read_only=True, data_only=False)
     try:
         if cost_reference is not None:
@@ -484,18 +612,6 @@ def validate_workbook_headers(workbook_path: Path | str, years: range, *,
             if cost_reference not in _SheetDateIndex(current_cost).date_rows:
                 previous_cost = require_worksheet(workbook, f"{cost_reference.year}{COST_SHEET_SUFFIX}")
                 find_date_row(previous_cost, cost_reference)
-        sheet_rules = (
-            (market_years, MARKET_SHEET_SUFFIX, {
-                "B": ("日前", "统调负荷"), "V": ("发电侧申报均价", "日前市场"),
-                "AH": ("实际", "统调负荷"), "BB": ("实时市场", "发电侧成交电量"),
-                "BF": ("发电侧结算", "市场机组上网电量"),
-                "BR": ("用电侧结算", "市场用户用电量", "市场用户总用电量"),
-            }),
-            (years, COST_SHEET_SUFFIX, {
-                "B": ("机组运行方式", "汕头"), "N": ("单位变动成本", "单位成本", "火电成本"),
-                "AA": ("在线机组数", "总台数"), "AB": ("燃煤", "煤机"), "AC": ("燃气", "气机"),
-            }),
-        )
         for sheet_years, suffix, checks in sheet_rules:
             for year in sheet_years:
                 sheet = require_worksheet(workbook, f"{year}{suffix}")
@@ -734,10 +850,27 @@ def summarize_day_ahead_load_type(
     )
 
 
+_DEFAULT_SUMMARIZE_LOAD_TYPE = summarize_load_type
+
+
 def extract_actual_load_values(
     dataset: dict[str, Any],
     run_date: date,
 ) -> list[int | float]:
+    if summarize_load_type is _DEFAULT_SUMMARIZE_LOAD_TYPE:
+        result = _native_payload("market_payload", "market_load_batch", {
+            "dataset": dataset,
+            "load_types": list(ACTUAL_LOAD_TYPES),
+            "date": run_date.isoformat(),
+            "period_key": "actualPeriodList",
+            "label": "实际运行",
+        })
+        if result is not None:
+            if isinstance(result, dict) and "unavailable" in result:
+                raise RuntimeError(result["unavailable"])
+            if len(result) != 20:
+                raise RuntimeError(f"市场负荷信息应为 20 个数，实际得到 {len(result)} 个")
+            return result
     values: list[int | float] = []
     for load_type in ACTUAL_LOAD_TYPES:
         values.extend(summarize_actual_load_type(dataset, load_type, run_date))
@@ -750,6 +883,20 @@ def extract_day_ahead_load_values(
     dataset: dict[str, Any],
     run_date: date,
 ) -> list[int | float]:
+    if summarize_load_type is _DEFAULT_SUMMARIZE_LOAD_TYPE:
+        result = _native_payload("market_payload", "market_load_batch", {
+            "dataset": dataset,
+            "load_types": list(ACTUAL_LOAD_TYPES),
+            "date": run_date.isoformat(),
+            "period_key": "forecastPeriodList",
+            "label": "日前",
+        })
+        if result is not None:
+            if isinstance(result, dict) and "unavailable" in result:
+                raise RuntimeError(result["unavailable"])
+            if len(result) != 20:
+                raise RuntimeError(f"日前市场负荷信息应为 20 个数，实际得到 {len(result)} 个")
+            return result
     values: list[int | float] = []
     for load_type in ACTUAL_LOAD_TYPES:
         values.extend(summarize_day_ahead_load_type(dataset, load_type, run_date))
@@ -1566,8 +1713,9 @@ def run_update_range(
     total = (end_date - start_date).days + 1
     results = []
 
-    preview = workbook_write_session(workbook_path, dry_run=True) if dry_run else nullcontext()
-    with AuthStateLock(), sync_playwright() as playwright, preview as preview_session:
+    with excel_session(), AuthStateLock(), sync_playwright() as playwright, workbook_write_session(
+        workbook_path, create_backup=create_backup, dry_run=True
+    ) as session:
         context = launch_context(playwright, headless=config.headless)
         try:
             ensure_login(context, config)
@@ -1578,13 +1726,10 @@ def run_update_range(
                 action = "预览市场表（不写入）" if dry_run else "更新市场表"
                 log(f"[{offset + 1}/{total}] {action}，基准日期 {run_date}。")
                 try:
-                    session_context = (
-                        nullcontext(preview_session) if dry_run
-                        else workbook_write_session(workbook_path, create_backup=create_backup)
-                    )
-                    with session_context as session:
-                        result = _update_for_date(workbook_path, run_date, context,
-                                                  overwrite=overwrite, dry_run=dry_run)
+                    result = _update_for_date(workbook_path, run_date, context,
+                                              overwrite=overwrite, dry_run=dry_run)
+                    if not dry_run:
+                        session.commit()
                 except TaskCancelled:
                     raise
                 except Exception:
@@ -1598,6 +1743,7 @@ def run_update_range(
                 else:
                     if session.backup:
                         log(f"备份：{session.backup}")
+                        session.backup = None
                         create_backup = False
                     log(f"基准日期 {run_date} 更新完成。")
         finally:

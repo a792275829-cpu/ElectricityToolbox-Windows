@@ -3,7 +3,9 @@ from __future__ import annotations
 import io
 import base64
 import logging
+import os
 import re
+import tempfile
 from math import ceil
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,8 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from toolbox_dates import daily_pdf_filename_stamp
-from toolbox_native_compute import unmix as native_unmix, with_native_session
-from toolbox_native_domain import invoke as _invoke_native_domain
+from toolbox_native_compute import unmix as native_unmix
+from toolbox_native_domain import invoke as _invoke_native_domain, with_native_session
 
 _pdf_inputs = ContextVar("pdf_inputs", default=None)
 _logger = logging.getLogger(__name__)
@@ -144,6 +146,7 @@ def price_intervals(category_count: int) -> list[str]:
     return intervals
 
 
+@with_native_session
 @_reuse_pdf
 def analyze_pdf(pdf_path: str | Path) -> PdfAnalysis:
     path = Path(pdf_path).expanduser().resolve()
@@ -170,6 +173,7 @@ def analyze_pdf(pdf_path: str | Path) -> PdfAnalysis:
     )
 
 
+@with_native_session
 def parse_pdf(
     pdf_path: str | Path,
     baseline_capacity: float | None = None,
@@ -459,6 +463,30 @@ def image_to_png_bytes(image: Image.Image, max_width: int | None = None) -> byte
     return output.getvalue()
 
 
+def _invoke_chart_rgb(action: str, rgb: Image.Image, extra: dict[str, Any] | None = None):
+    raw = rgb.tobytes()
+    payload: dict[str, Any] = {"width": rgb.width, "height": rgb.height}
+    if extra:
+        payload.update(extra)
+    # Repeated candidate scoring benefits from avoiding multi-megabyte JSON.
+    # Preserve the existing inline transport for single-chart analysis.
+    inline_limit = 128 * 1024 if action == "score_chart" else 4 * 1024 * 1024
+    if len(raw) <= inline_limit:
+        payload["pixels"] = base64.b64encode(raw).decode("ascii")
+        return _native_domain("pdf_chart", action, payload)
+    fd, tmp_path = tempfile.mkstemp(prefix="pdf-rgb-", suffix=".bin")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        payload["pixels_path"] = tmp_path
+        return _native_domain("pdf_chart", action, payload)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
 @with_native_session
 def analyze_chart_image(
     image: Image.Image,
@@ -466,9 +494,7 @@ def analyze_chart_image(
     declaration_info: DeclarationInfo | None = None,
 ) -> ChartAnalysis:
     rgb = image.convert("RGB")
-    native = _native_domain("pdf_chart", "analyze_chart", {
-        "width": rgb.width, "height": rgb.height,
-        "pixels": base64.b64encode(rgb.tobytes()).decode("ascii"),
+    native = _invoke_chart_rgb("analyze_chart", rgb, {
         "baseline": baseline_capacity,
         "declaration": {
             "zero_or_below": _declaration_row_to_dict(declaration_info.zero_or_below),
@@ -1306,14 +1332,11 @@ def _supported_bar_sources(
 
 
 def _score_quote_chart_candidate(image: Image.Image) -> float:
-    rgb = image.convert("RGB")
-    native = _native_domain("pdf_chart", "score_chart", {
-        "width": rgb.width, "height": rgb.height,
-        "pixels": base64.b64encode(rgb.tobytes()).decode("ascii"),
-    })
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    native = _invoke_chart_rgb("score_chart", rgb)
     if native is not None:
         return float(native)
-    array = np.array(image.convert("RGB"))
+    array = np.array(rgb)
     height, width, _ = array.shape
     if width < 400 or height < 180:
         return 0.0

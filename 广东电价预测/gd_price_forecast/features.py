@@ -3,7 +3,7 @@ import pandas as pd
 import os
 
 from .data import TARGET
-from .calendar_features import calendar_features
+from .calendar_features import calendar_config, calendar_features
 
 TARGET_LAG_DAYS = (1, 2, 3, 7, 14)
 METADATA_COLUMNS = {"日期", "时刻", TARGET, "来源文件", "来源记录数"}
@@ -146,6 +146,52 @@ def _build_features_python(
     return X.replace([np.inf, -np.inf], np.nan), y, identity
 
 
+def incremental_base(frame, dates, options, prepared):
+    """Prove row alignment before reusing static columns from the training pass."""
+    from .data import _day_blocks
+    from toolbox_native_domain import backend_mode
+    if (len(dates) < 2 or prepared is None or options.get("exogenous_mode") != "lagged"
+            or os.environ.get("TOOLBOX_FEATURE_BACKEND", "auto") != "auto"
+            or backend_mode() == "python"):
+        return None
+    matrix, identity = prepared
+    if (len(matrix) != len(frame) or not matrix.index.equals(identity.index)
+            or not frame[["日期", "时刻"]].equals(identity)):
+        return None
+    days = _day_blocks(identity)
+    if days is None or len(days) < len(dates) + 14:
+        return None
+    calendar = pd.DatetimeIndex(identity["日期"].iloc[::96])
+    if (not calendar[-len(dates):].equals(pd.DatetimeIndex(dates))
+            or not (calendar[1:] - calendar[:-1] == pd.Timedelta(days=1)).all()):
+        return None
+    slots = identity["时刻"].to_numpy().reshape(-1, 96)
+    expected = [f"{i // 4:02d}:{i % 4 * 15:02d}" for i in range(96)]
+    if identity["时刻"].hasnans or not np.all(slots == expected):
+        return None
+    return matrix, identity
+
+
+def incremental_day(frame, prepared, start):
+    from .data import _invoke_forecast
+    matrix, identity = prepared
+    history = pd.to_numeric(frame[TARGET].iloc[start - 14 * 96:start], errors="coerce")
+    values = history.to_numpy(dtype=float, na_value=np.nan)
+    if np.isinf(values).any():
+        return None
+    payload = values.tolist() if np.isfinite(values).all() else np.where(np.isnan(values), None, values).tolist()
+    changes = _invoke_forecast("forecast", "price_step", {"history": payload})
+    if changes is None:
+        return None
+    part = matrix.iloc[start:start + 96].copy()
+    expected = [key for key in matrix if key.startswith(("price_", "previous_day_price_"))]
+    if set(changes) != set(expected) or any(len(v) != 96 for v in changes.values()):
+        raise ValueError("Rust 递推特征列或时点数量不匹配")
+    for name, column in changes.items():
+        part[name] = np.asarray(column, dtype=float)
+    return part, identity.iloc[start:start + 96]
+
+
 def build_features(frame, target=TARGET, *, exogenous_mode="legacy", holidays=False, supply=False, weather=False):
     from .data import _invoke_forecast as invoke
     mode = os.environ.get("TOOLBOX_FEATURE_BACKEND", "auto")
@@ -163,7 +209,7 @@ def build_features(frame, target=TARGET, *, exogenous_mode="legacy", holidays=Fa
     import tempfile
     from pathlib import Path
     columns = ordered.columns if exogenous_mode == "legacy" else FORECAST_COLUMNS
-    cal = calendar_features(ordered["日期"]) if holidays else pd.DataFrame()
+    use_calendar = holidays and not ordered.empty
     with tempfile.TemporaryDirectory(prefix="toolbox-forecast-") as temporary:
         source, output = Path(temporary) / "input.f64", Path(temporary) / "output.f64"
         with source.open("wb") as stream:
@@ -175,16 +221,17 @@ def build_features(frame, target=TARGET, *, exogenous_mode="legacy", holidays=Fa
             target_values = store(y)
             raw = [{"name": c, "values": store(pd.to_numeric(ordered[c], errors="coerce"))}
                    for c in columns if c in ordered and c not in METADATA_COLUMNS]
-            calendar = [{"name": c, "values": store(cal[c])} for c in cal]
             weather_values = [{"name": c, "values": store(pd.to_numeric(ordered[c], errors="coerce"))}
                               for c in WEATHER_COLUMNS if weather and c in ordered]
         payload = {"dates": ordered["日期"].dt.strftime("%Y-%m-%d").tolist(),
                    "slots": ordered["时刻"].tolist(), "target": target_values, "raw": raw,
                    "exogenous_mode": exogenous_mode, "supply": supply,
-                   "calendar": calendar, "weather": weather_values,
+                   "weather": weather_values,
                    "binary": {"input_path": str(source), "output_path": str(output),
                               "dtype": "<f8", "rows": len(ordered), "bytes": source.stat().st_size}}
-        result = invoke("forecast", "features", payload)
+        if use_calendar:
+            payload["calendar_config"] = calendar_config()
+        result = invoke("forecast", "features_calendar" if use_calendar else "features", payload)
         if result is None:
             return _build_features_python(frame, target, exogenous_mode=exogenous_mode,
                                           holidays=holidays, supply=supply, weather=weather)
@@ -202,6 +249,8 @@ def build_features(frame, target=TARGET, *, exogenous_mode="legacy", holidays=Fa
     for c in X:
         if c == "is_weekend" or c.endswith(("__missing", "__weather_missing")):
             X[c] = X[c].astype("int8")
-        elif c in cal:
-            X[c] = X[c].astype(cal[c].dtype)
+    if use_calendar:
+        for c in X.loc[:, "calendar_known":"days_after_holiday"]:
+            if c != "is_workday" or not X[c].isna().any():
+                X[c] = X[c].astype("int64")
     return X, y, ordered[["日期", "时刻"]].copy()

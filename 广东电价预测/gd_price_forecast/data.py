@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 
+import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,9 +46,52 @@ def _normalize(frame: pd.DataFrame) -> pd.DataFrame:
     return result.sort_values(["日期", "时刻"]).reset_index(drop=True)
 
 
+def _day_blocks(frame):
+    """Prove that each 96-row block is one distinct day before compressing."""
+    if not len(frame) or len(frame) % 96:
+        return None
+    dates = frame["日期"]
+    if not pd.api.types.is_datetime64_dtype(dates.dtype) or dates.hasnans:
+        return None
+    matrix = dates.to_numpy().reshape(-1, 96)
+    if not np.all(matrix == matrix[:, :1]):
+        return None
+    days = pd.DatetimeIndex(matrix[:, 0])
+    if not days.is_monotonic_increasing or not days.is_unique or not days.is_normalized:
+        return None
+    return days.strftime("%Y-%m-%d").tolist()
+
+
+def _regular_grid(source):
+    """Compress only a repeated ordered grid. Mixed layouts use _normalize."""
+    from toolbox_native_domain import backend_mode
+    if (backend_mode() == "python" or not {"日期", "时刻", TARGET}.issubset(source)
+            or len(source) < 96 or len(source) % 96):
+        return None
+    dates = pd.to_datetime(source["日期"], errors="raise")
+    days = _day_blocks(dates.to_frame())
+    if days is None or source["时刻"].isna().any():
+        return None
+    slots = source["时刻"].astype(str).to_numpy().reshape(-1, 96)
+    if not np.all(slots == slots[:1]):
+        return None
+    result = _invoke_forecast("forecast", "quarter_grid", {
+        "dates": days, "slots": slots[0].tolist(),
+    })
+    if not result or not result["supported"]:
+        return None
+    normalized = source.reset_index(drop=True)
+    normalized["日期"] = dates.to_numpy()
+    normalized["时刻"] = result["slots"] * len(days)
+    return normalized
+
+
 def load_model_data(path: Path | str) -> pd.DataFrame:
-    source = read_model_frame(path)
-    frame = _normalize(drop_unavailable_model_columns(source))
+    source = drop_unavailable_model_columns(read_model_frame(path))
+    regular = _regular_grid(source)
+    if regular is not None:
+        return regular
+    frame = _normalize(source)
     validate_quarter_hour_grain(frame, _normalized=frame)
     return frame
 
@@ -95,8 +139,19 @@ def validate_quarter_hour_grain(frame, _normalized=None):
 
 
 def split_labeled_prediction_dates(frame, _normalized=None):
+    from toolbox_native_domain import backend_mode
     invoke = _invoke_forecast
     normalized = _normalize(frame) if _normalized is None else _normalized
+    if backend_mode() == "python":
+        return _split_labeled_prediction_dates_python(frame, _normalized=normalized)
+    days = _day_blocks(normalized)
+    if days is not None:
+        counts = normalized[TARGET].notna().to_numpy().reshape(-1, 96).sum(axis=1)
+        result = invoke("forecast", "label_days", {"dates": days, "counts": counts.tolist()})
+        if result is not None:
+            mask = np.repeat(np.asarray(result["labeled"], dtype=bool), 96)
+            return normalized.iloc[mask].copy(), normalized.iloc[~mask].copy()
+        return _split_labeled_prediction_dates_python(frame, _normalized=normalized)
     result = invoke("forecast", "labeled", _native_frame_payload(normalized))
     if result is None:
         return _split_labeled_prediction_dates_python(frame, _normalized=normalized)

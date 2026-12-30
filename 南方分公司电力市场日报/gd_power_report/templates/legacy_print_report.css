@@ -2,12 +2,19 @@
 @page:first { margin-top:4mm; }
 /* Print the daily report in its original sequence and at its original type sizes. */
 .market-section, .legacy-table-block, .appendix-table,
-.appendix-table tbody, .strategy-item { break-inside:auto; page-break-inside:auto; }
+.appendix-table tbody { break-inside:auto; page-break-inside:auto; }
 h2, h3, .legacy-table-heading,
 .day-ahead-company-subtitle, .realtime-company-subtitle { break-after:avoid; page-break-after:avoid; }
-.metric-grid { break-inside:avoid; page-break-inside:avoid; }
+.metric-grid, .strategy-item, .legacy-table-block--realtime-recap { break-inside:avoid; page-break-inside:avoid; }
 .appendix-table tr, .operation-table tr { break-inside:avoid; page-break-inside:avoid; }
 .appendix-table thead, .operation-table thead { display:table-header-group; break-inside:avoid; }
+.legacy-table-block--day-source { margin-top:9px; }
+.legacy-table-block--day-source .appendix-table tbody tr { height:25px !important; }
 .strategy-text { display:block; }
 .strategy-item > strong { display:block; break-after:avoid; page-break-after:avoid; }
 .strategy-item + .strategy-item { margin-top:8px; }
+
+/* Keep the two real-time tables compact without shrinking their text. */
+.realtime-section .legacy-table-block { margin-top:8px; }
+.realtime-section .legacy-table-heading { padding-top:4px; margin-bottom:3px; }
+.realtime-section .legacy-table-block .appendix-table tbody tr:not(.subtable-header) { height:23.75px !important; }

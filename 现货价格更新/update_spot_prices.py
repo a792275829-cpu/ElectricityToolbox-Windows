@@ -532,6 +532,100 @@ class _SheetScan:
         self.final_a_format = inherited_a
         self.final_formats = tuple(inherited_formats)
 
+    @classmethod
+    def from_native(
+        cls,
+        sheet_data: dict[str, Any],
+        *,
+        title: str,
+        epoch: datetime,
+        formats: list[str],
+        date_flags: list[bool],
+        td_flags: list[bool],
+    ) -> "_SheetScan":
+        scan = cls.__new__(cls)
+        scan.dated_rows = {}
+        scan.content_rows = set()
+        scan.parsed_by_row = {}
+        scan.values_by_row = {}
+        scan.formats_by_row = {}
+        scan.a_formats_by_row = {}
+
+        def _fmt(style_idx: int) -> str:
+            if style_idx < 0:
+                return "General"
+            return (formats[style_idx] if style_idx < len(formats) else None) or "General"
+
+        inherited_a = "General"
+        inherited_formats = ("General",) * 24
+        empty_vals = (None,) * 24
+        prev_row = 1
+        max_row = int(sheet_data.get("max_row") or 1)
+        for entry in sheet_data.get("rows") or ():
+            row_num = int(entry[0])
+            for gap in range(prev_row + 1, row_num):
+                scan.parsed_by_row[gap] = None
+                scan.values_by_row[gap] = empty_vals
+                scan.formats_by_row[gap] = inherited_formats
+                scan.a_formats_by_row[gap] = inherited_a
+            a_val, _ = native_workbook.decode_cell(
+                entry[1], entry[2], int(entry[3]),
+                epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+            )
+            parsed = excel_cell_date(a_val, epoch=epoch)
+            if parsed is not None:
+                if parsed in scan.dated_rows:
+                    raise RuntimeError(
+                        f"{title} 日期重复：{parsed.isoformat()}（第 {scan.dated_rows[parsed]}、{row_num} 行）"
+                    )
+                scan.dated_rows[parsed] = row_num
+            scan.parsed_by_row[row_num] = parsed
+            if entry[4]:
+                scan.content_rows.add(row_num)
+            inherited_a = _fmt(int(entry[5]))
+            scan.a_formats_by_row[row_num] = inherited_a
+            raw_vals = entry[6]
+            vals = tuple(
+                (int(v["number_text"]) if v["integer"] else float(v["number_text"]))
+                if isinstance(v, dict) and "number_text" in v
+                else v
+                for v in raw_vals
+            )
+            scan.values_by_row[row_num] = vals
+            if entry[7] is not None:
+                inherited_formats = tuple(_fmt(int(s)) for s in entry[7])
+            scan.formats_by_row[row_num] = inherited_formats
+            prev_row = row_num
+        for gap in range(prev_row + 1, max_row + 1):
+            scan.parsed_by_row[gap] = None
+            scan.values_by_row[gap] = empty_vals
+            scan.formats_by_row[gap] = inherited_formats
+            scan.a_formats_by_row[gap] = inherited_a
+        scan.last_row = max(prev_row, max_row, 1)
+        scan.final_a_format = _fmt(int(sheet_data.get("final_a_style", -1)))
+        scan.final_formats = tuple(_fmt(int(s)) for s in (sheet_data.get("final_styles") or [-1] * 24))
+        return scan
+
+
+class _NativeSpotSheet:
+    __slots__ = ("title",)
+
+    def __init__(self, title: str):
+        self.title = title
+
+
+class _NativeSpotWorkbook:
+    def __init__(self, sheetnames: list[str], epoch: datetime):
+        self.sheetnames = sheetnames
+        self.epoch = epoch
+        self._sheets = {name: _NativeSpotSheet(name) for name in sheetnames}
+
+    def __getitem__(self, name: str) -> _NativeSpotSheet:
+        return self._sheets[name]
+
+    def close(self) -> None:
+        pass
+
 
 def date_row_index(sheet, *, epoch: datetime) -> dict[date, int]:
     return {parsed: row for row, _, parsed in _iter_dated_rows(sheet, epoch=epoch)
@@ -963,6 +1057,47 @@ def verify_workbook(
 ) -> None:
     expectations = tuple(expectations)
     date_expectations = tuple(date_expectations)
+    sheet_rows: dict[str, set[int]] = {}
+    for item in expectations:
+        sheet_rows.setdefault(item.sheet_name, set()).add(item.row)
+    for item in date_expectations:
+        sheet_rows.setdefault(item.sheet_name, set()).add(item.row)
+    snap = (
+        native_workbook.read_snapshots(path, sheet_rows, max_col=25)
+        if sheet_rows
+        else None
+    )
+    if snap is not None:
+        epoch, formats, date_flags, td_flags = native_workbook.resolve_formats(snap)
+        decoded: dict[tuple[str, int, int], tuple[Any, str | None]] = {}
+        for sheet_name, rows_map in (snap.get("sheets") or {}).items():
+            for row_str, cells in rows_map.items():
+                row_num = int(row_str)
+                for col, val, kind, style in cells:
+                    decoded[(sheet_name, row_num, int(col))] = native_workbook.decode_cell(
+                        val, kind, int(style),
+                        epoch=epoch, formats=formats, date_flags=date_flags, td_flags=td_flags,
+                    )
+        for item in date_expectations:
+            value, number_format = decoded.get((item.sheet_name, item.row, 1), (None, None))
+            if excel_cell_date(value, epoch=epoch) != item.value or number_format != item.number_format:
+                raise RuntimeError(f"日期回读失败：{path.name} / {item.sheet_name} / A{item.row}")
+        for expectation in expectations:
+            cells = [
+                decoded.get((expectation.sheet_name, expectation.row, column), (None, None))
+                for column in range(2, 26)
+            ]
+            actual = [value for value, _ in cells]
+            if not values_match(actual, expectation.values):
+                raise RuntimeError(
+                    f"保存回读失败：{path.name} / {expectation.sheet_name} / 第 {expectation.row} 行"
+                )
+            cell_formats = tuple(number_format for _, number_format in cells)
+            if cell_formats != expectation.number_formats:
+                raise RuntimeError(
+                    f"格式回读失败：{path.name} / {expectation.sheet_name} / 第 {expectation.row} 行"
+                )
+        return
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
@@ -1009,22 +1144,41 @@ def prepare_workbook(prices: TargetPrices, *, overwrite: bool) -> PreparedWorkbo
 
     source_fingerprint = workbook_fingerprint(path)
     temporary = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.tmp.xlsx")
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message="Data Validation extension is not supported and will be removed",
-            category=UserWarning,
-        )
-        workbook = openpyxl.load_workbook(
-            path, data_only=False, read_only=True, keep_links=True
-        )
-    try:
-        epoch = workbook.epoch
+    native_scan = native_workbook.scan_spot(path, (DAY_AHEAD_SHEET, REAL_TIME_SHEET))
+    if native_scan is not None:
+        epoch, formats, date_flags, td_flags = native_workbook.resolve_formats(native_scan)
+        workbook = _NativeSpotWorkbook(list(native_scan.get("sheetnames") or ()), epoch)
         scans = {
-            name: _SheetScan(workbook[name], epoch=epoch)
+            name: _SheetScan.from_native(
+                native_scan["sheets"][name],
+                title=name,
+                epoch=epoch,
+                formats=formats,
+                date_flags=date_flags,
+                td_flags=td_flags,
+            )
             for name in (DAY_AHEAD_SHEET, REAL_TIME_SHEET)
-            if name in workbook.sheetnames
+            if name in native_scan.get("sheets", {})
         }
+    else:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="Data Validation extension is not supported and will be removed",
+                category=UserWarning,
+            )
+            workbook = openpyxl.load_workbook(
+                path, data_only=False, read_only=True, keep_links=True
+            )
+        epoch = workbook.epoch
+        scans = None
+    try:
+        if scans is None:
+            scans = {
+                name: _SheetScan(workbook[name], epoch=epoch)
+                for name in (DAY_AHEAD_SHEET, REAL_TIME_SHEET)
+                if name in workbook.sheetnames
+            }
         extensions = {
             name: plan_date_extensions(workbook[name], values, epoch=epoch, scan=scans.get(name))
             for name, values in ((DAY_AHEAD_SHEET, prices.day_ahead), (REAL_TIME_SHEET, prices.real_time))

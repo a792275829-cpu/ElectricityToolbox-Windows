@@ -156,7 +156,7 @@ def prepare_legacy_concise_context(report_data: dict[str, Any]) -> dict[str, Any
     day_blocks = [
         block
         for block in prepared.get("appendices", {}).get("day_ahead", {}).get("blocks", [])
-        if block.get("block_kind") in {"day-recap", "day-hourly"}
+        if block.get("block_kind") in {"day-recap", "day-hourly", "day-source"}
     ]
     day_blocks.sort(
         key=lambda block: {"day-recap": 0, "day-hourly": 1}.get(

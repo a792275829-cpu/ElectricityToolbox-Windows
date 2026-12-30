@@ -411,7 +411,7 @@ class RustServiceTests(unittest.TestCase):
             path = self.data / module / "config.json"
             path.parent.mkdir()
             path.write_text(json.dumps(data), encoding="utf-8")
-        self.assertEqual(len(self.compare_desktop("catalog")), 16)
+        self.assertEqual(len(self.compare_desktop("catalog")), 17)
         self.compare_desktop("ui.bootstrap")
         self.compare_desktop("online_energy.settings")
         for tool in ("online-energy", "wind-forecast", "market-report", "report"):
@@ -1082,7 +1082,7 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
         status = self.call("ui.credentials.cancel")
         self.assertTrue(status["retry"])
         self.assertEqual(self.call("ui.credentials.status"), status)
-        self.assertEqual(len(self.call("catalog")), 16)
+        self.assertEqual(len(self.call("catalog")), 17)
         self.assertEqual(self.call("ui.credentials.status"), status)
         with self.assertRaisesRegex(ValueError, "不支持"):
             self.call("__new_log")
@@ -1320,7 +1320,7 @@ def open_browser_context(playwright, *args, **kwargs):
 
     def test_protocol_and_streamed_worker_results_are_native(self):
         self.assertEqual(self.call("ping")["engine"], "rust")
-        self.assertEqual(len(self.call("catalog")), 16)
+        self.assertEqual(len(self.call("catalog")), 17)
         task_id = self.start()
         self.assertEqual(self.start(), task_id)
         task = self.finish(task_id)

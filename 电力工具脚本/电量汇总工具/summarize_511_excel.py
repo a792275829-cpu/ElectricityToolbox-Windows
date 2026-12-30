@@ -23,6 +23,7 @@ if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 from toolbox_cancellation import checkpoint
 from toolbox_native_excel import load_value_workbook, prefetch_workbooks
+_DEFAULT_LOAD_VALUE_WORKBOOK = load_value_workbook
 from toolbox_native_write import save_workbook as save_native_workbook
 from toolbox_platform import open_path
 from toolbox_native_domain import invoke as invoke_domain, backend_mode, with_native_session
@@ -139,6 +140,8 @@ def collect_units(
     ):
         station_dirs.insert(0, input_dir)
 
+    if backend_mode() != "python" and load_value_workbook is _DEFAULT_LOAD_VALUE_WORKBOOK:
+        return _collect_station_units(station_dirs, logger)
     files = [path for station in station_dirs for pattern in FILE_TYPE_PATTERNS.values()
              for path in sorted(station.glob(f"*{pattern}*.xlsx")) if not path.name.startswith("~$")]
     with prefetch_workbooks(files):
@@ -187,6 +190,21 @@ def _collect_station_units(station_dirs, logger):
 
 
 def parse_workbook(file_path: Path) -> list[tuple[str, list[NumericCell], list[NumericCell]]]:
+    if backend_mode() != "python" and load_value_workbook is _DEFAULT_LOAD_VALUE_WORKBOOK:
+        direct = invoke_domain("trading", "summary_parse_file", {
+            "path": str(file_path), "filename": file_path.name,
+        })
+        if isinstance(direct, dict) and "error" in direct:
+            raise ValueError(direct["error"])
+        if isinstance(direct, dict) and "units" in direct:
+            return [
+                (
+                    item["unit_name"],
+                    [NumericCell(**cell) for cell in item["energy"]],
+                    [NumericCell(**cell) for cell in item["price"]],
+                )
+                for item in direct["units"]
+            ]
     # 一次打开、一次 iter_rows：native 分支用 value/number_format 字典，
     # Python 回退分支复用同一批 Cell 对象，避免 summary_parse 未命中时重开工作簿。
     workbook = load_value_workbook(file_path, data_only=True, read_only=True)
@@ -327,9 +345,10 @@ def infer_text_number_format(value: str) -> str:
 
 
 def sort_units(units: list[UnitData]) -> list[UnitData]:
-    result = invoke_domain("trading", "unit_order", {"units": [{"station_key": unit.station_key, "unit_name": unit.unit_name} for unit in units], "station_order": STATION_ORDER})
-    if result is not None:
-        return [units[index] for index in result]
+    if backend_mode() == "rust":
+        result = invoke_domain("trading", "unit_order", {"units": [{"station_key": unit.station_key, "unit_name": unit.unit_name} for unit in units], "station_order": STATION_ORDER})
+        if result is not None:
+            return [units[index] for index in result]
     station_rank = {name: index for index, name in enumerate(STATION_ORDER)}
 
     def unit_rank(name: str) -> tuple[int, str]:

@@ -137,24 +137,31 @@ class ToolboxService:
                 def output(line):
                     nonlocal result, trace_size, failure_detail, log_failed
                     if line.startswith(RESULT_PREFIX):
-                        result = json.loads(line[len(RESULT_PREFIX):])
+                        try:
+                            result = json.loads(line[len(RESULT_PREFIX):])
+                            return
+                        except ValueError:
+                            pass
                     elif line.startswith(ERROR_PREFIX):
-                        incoming = json.loads(line[len(ERROR_PREFIX):])
-                        if not failure_detail or not failure_detail.get("login_kind"):
-                            failure_detail = incoming
-                    else:
-                        safe_line = redact(line)
-                        if not log_failed:
-                            try:
-                                with log_path.open("a", encoding="utf-8") as log:
-                                    log.write(safe_line.rstrip("\n") + "\n")
-                            except OSError:
-                                log_failed = True
-                                emit(TaskEvent("", TaskEventKind.LOG, message="任务日志无法继续保存到磁盘。"))
-                        if (first_trace or "Traceback (most recent call last)" in line) and trace_size < 16000:
-                            first_trace.append(safe_line[:16000 - trace_size])
-                            trace_size += len(first_trace[-1])
-                        emit(TaskEvent("", TaskEventKind.LOG, message=safe_line[:16000]))
+                        try:
+                            incoming = json.loads(line[len(ERROR_PREFIX):])
+                            if isinstance(incoming, dict) and (not failure_detail or not failure_detail.get("login_kind")):
+                                failure_detail = incoming
+                            return
+                        except ValueError:
+                            pass
+                    safe_line = redact(line)
+                    if not log_failed:
+                        try:
+                            with log_path.open("a", encoding="utf-8") as log:
+                                log.write(safe_line.rstrip("\n") + "\n")
+                        except OSError:
+                            log_failed = True
+                            emit(TaskEvent("", TaskEventKind.LOG, message="任务日志无法继续保存到磁盘。"))
+                    if (first_trace or "Traceback (most recent call last)" in line) and trace_size < 16000:
+                        first_trace.append(safe_line[:16000 - trace_size])
+                        trace_size += len(first_trace[-1])
+                    emit(TaskEvent("", TaskEventKind.LOG, message=safe_line[:16000]))
                 request_path = None
                 try:
                     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="toolbox-task-", suffix=".json", delete=False) as stream:
@@ -279,6 +286,8 @@ class ToolboxService:
                     from .desktop_ui import DesktopUI
                     self._desktop_ui = DesktopUI(self)
             return self._desktop_ui.call(method, params)
+        if method.startswith("power_adjust."):
+            return self._call_power_adjust_native(method, params)
         if method == "ping":
             return dict(protocol=PROTOCOL_VERSION, ui="headless", workspace=str(self.paths.workspace), pid=os.getpid())
         if method == "health.startup":
@@ -322,7 +331,7 @@ class ToolboxService:
                 return dict(field_error=dict(field="", message=redact(str(error))))
             public_values = values
             catalog_tool = next((item for item in desktop_catalog(self.paths) if item["id"] == tool), None)
-            if tool != "summary-upload" and catalog_tool is not None and params.get("field_feedback") is True:
+            if tool not in {"summary-upload", "power-adjust"} and catalog_tool is not None and params.get("field_feedback") is True:
                 public_values = {field["key"]: values[field["key"]] for field in catalog_tool["fields"]}
             return dict(values=public_values, confirmation=self.confirmation(tool, action, values))
         if method == "start":
@@ -440,6 +449,55 @@ class ToolboxService:
                     raise ValueError("后台任务尚未退出，请稍后重试")
                 if hasattr(self, "_desktop_ui"):
                     self._desktop_ui.close()
+                self._close_power_adjust_native()
                 self.closed.set()
                 return True
         raise ValueError("不支持的服务操作")
+
+    def _call_power_adjust_native(self, method, params):
+        import subprocess
+        from toolbox_platform import hide_console_kwargs
+        with self._lock:
+            proc = getattr(self, "_pa_proc", None)
+            if proc is None or proc.poll() is not None:
+                exe = self.paths.workspace / "电力工具箱" / "bin" / "toolbox-service.exe"
+                if not exe.is_file():
+                    raise ValueError("未找到 toolbox-service.exe，请先构建原生服务以使用功率调整助手。")
+                proc = subprocess.Popen(
+                    [str(exe), "--workspace", str(self.paths.workspace), "--python", python_executable()],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    cwd=str(self.paths.workspace),
+                    env=utf8_environment(),
+                    **hide_console_kwargs(),
+                )
+                ready = proc.stdout.readline()
+                if not ready:
+                    proc.terminate()
+                    raise ValueError("功率调整助手原生内核启动失败")
+                self._pa_proc = proc
+            req = json.dumps({"id": "pa", "method": method, "params": params}, ensure_ascii=False)
+            proc.stdin.write(req + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            if not line:
+                self._close_power_adjust_native()
+                raise ValueError("功率调整助手原生内核连接中断")
+            reply = json.loads(line)
+            if "error" in reply and reply["error"]:
+                raise ValueError(reply["error"])
+            return reply.get("result")
+
+    def _close_power_adjust_native(self):
+        proc = getattr(self, "_pa_proc", None)
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=3)
+            except Exception:
+                proc.terminate()
+            self._pa_proc = None

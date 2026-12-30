@@ -389,12 +389,20 @@ def optional_runtime():
     configured = os.environ.get('TOPOLOGY_OCR_PYTHON')
     if configured:
         return Path(configured).expanduser()
-    local = WORKSPACE_ROOT/'500kV断面分析/local_data/模型环境/ppocr/bin/python'
-    return next((path for path in (data_path(local), local) if path.is_file()), None)
+    candidates = [
+        WORKSPACE_ROOT / '500kV断面分析/local_data/模型环境/ppocr/Scripts/python.exe',
+        WORKSPACE_ROOT / '500kV断面分析/local_data/模型环境/ppocr/bin/python',
+    ]
+    for local in candidates:
+        found = next((path for path in (data_path(local), local) if path.is_file()), None)
+        if found is not None:
+            return found
+    return None
 
 
 def external_recognize(image, station_names, enhanced, base_records=None, edge_only=False):
     """Run the same implementation in an explicitly configured optional environment."""
+    from toolbox_platform import hidden_process_options
     runtime = optional_runtime()
     if runtime is None or not runtime.is_file():
         raise ValueError('TOPOLOGY_OCR_PYTHON 指向的解释器不存在')
@@ -402,7 +410,7 @@ def external_recognize(image, station_names, enhanced, base_records=None, edge_o
         root = Path(folder)
         image.save(root/'image.png')
         request = dict(image=str(root/'image.png'), station_names=list(station_names), enhanced=enhanced, base_records=base_records, edge_only=edge_only)
-        (root/'request.json').write_text(json.dumps(request, ensure_ascii=False))
+        (root/'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
         env = dict(os.environ); env.pop('TOPOLOGY_OCR_PYTHON', None)
         # Source-debug launchers may set these for their bundled interpreter.
         # The optional environment must load its own standard library/dependencies.
@@ -410,12 +418,13 @@ def external_recognize(image, station_names, enhanced, base_records=None, edge_o
         try:
             subprocess.run([str(runtime), '-m', 'toolbox_section_prelabel',
                             str(root/'request.json'), str(root/'result.json')], cwd=WORKSPACE_ROOT,
-                           env=env, check=True, capture_output=True, timeout=1800)
+                           env=env, check=True, capture_output=True, timeout=1800,
+                           **hidden_process_options())
         except subprocess.CalledProcessError as exc:
             raise ValueError(f'独立PP-OCRv6环境执行失败（退出码 {exc.returncode}），未更新草稿；请用该解释器运行小样命令检查首条异常') from None
         except (OSError, subprocess.TimeoutExpired):
             raise ValueError('独立PP-OCRv6环境无法启动或运行超时，未更新草稿') from None
-        return json.loads((root/'result.json').read_text())
+        return json.loads((root/'result.json').read_text(encoding='utf-8'))
 
 
 @lru_cache(maxsize=32)
@@ -1156,7 +1165,7 @@ def prelabel(
 
 if __name__ == '__main__':
     import sys
-    request = json.loads(Path(sys.argv[1]).read_text())
+    request = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
     with Image.open(request['image']) as source:
         records = recognize(source.convert('RGB'), 'ppocrv6', station_names=request['station_names'], enhanced=request['enhanced'], base_records=request.get('base_records'), edge_only=request.get('edge_only',False))
-    Path(sys.argv[2]).write_text(json.dumps(records, ensure_ascii=False))
+    Path(sys.argv[2]).write_text(json.dumps(records, ensure_ascii=False), encoding='utf-8')

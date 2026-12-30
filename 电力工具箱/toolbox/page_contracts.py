@@ -16,6 +16,8 @@ def requires_qingneng(tool_id, action="run", values=None):
         return action == "login" or values.get("fetch_data", True)
     if tool_id == "guangdong-price" and action == "predict":
         return False  # Existing data can be modelled without retrieving a live snapshot.
+    if tool_id == "power-adjust":
+        return True
     return tool_id in {"online-energy", "wind-forecast", "market-table", "transaction-info", "power-benefit",
                        "spot-price", "market-report", "guangdong-price", "group-upload", "private-batch-upload"}
 

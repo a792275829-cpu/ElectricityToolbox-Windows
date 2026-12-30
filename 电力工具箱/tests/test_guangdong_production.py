@@ -9,6 +9,7 @@ import pandas as pd
 from openpyxl import load_workbook
 
 PROJECT = Path(__file__).resolve().parents[2] / '广东电价预测'
+TOOLBOX_TEST_TAGS = ()
 
 
 class ProductionForecastTests(unittest.TestCase):
@@ -131,7 +132,7 @@ class ProductionForecastTests(unittest.TestCase):
                     + features['price_same_slot_std_14d'] * .1).to_numpy()
 
         for backend in ('python', 'auto'):
-            with mock.patch.dict('os.environ', TOOLBOX_FEATURE_BACKEND=backend):
+            with mock.patch.dict('os.environ', TOOLBOX_FEATURE_BACKEND=backend, TOOLBOX_DOMAIN_BACKEND='rust'):
                 for count in (1, 15):
                     with self.subTest(backend=backend, count=count):
                         input_frame = append_prediction_days(frame, count)
@@ -149,7 +150,7 @@ class ProductionForecastTests(unittest.TestCase):
                               mock.patch('train_d1_forecast.build_features', wraps=build_features) as rebuild):
                             actual = _recursive_prediction(input_frame, None, .25, dates, options, (features, identity))
                         np.testing.assert_allclose(actual['预测日前电价'], expected, rtol=0, atol=1e-12)
-                        self.assertEqual(rebuild.call_count, count - 1)
+                        self.assertEqual(rebuild.call_count, count - 1 if backend == 'python' else 0)
                         self.assertTrue(all(len(call.args[0]) <= 46 * 96 for call in rebuild.call_args_list))
 
     def test_snapshot_requires_publications_for_every_field_and_canonical_slots(self):

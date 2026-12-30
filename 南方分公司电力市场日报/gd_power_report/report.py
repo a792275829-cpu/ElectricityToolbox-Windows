@@ -562,6 +562,31 @@ def _prepare_appendix_for_display(
     *,
     source_faithful_day_recap: bool = False,
 ) -> dict[str, Any]:
+    if market_kind == "day_ahead" and table.get("preserve_source_rows"):
+        rows = deepcopy(table["rows"])
+        for row in rows:
+            if not row.get("source_note"):
+                continue
+            cells = row["cells"]
+            note_index = next(
+                (index for index, cell in enumerate(cells) if re.match(r"^\d+、", str(cell.get("value") or "").strip())),
+                None,
+            )
+            if note_index is None:
+                continue
+            note, *trailing = cells[note_index:]
+            # In Excel a note also displays over the empty cells to its right.
+            if all(not cell["value"] and cell["rowspan"] == 1 for cell in trailing):
+                note["colspan"] += sum(cell["colspan"] for cell in trailing)
+                del cells[note_index + 1:]
+            note["style"] += ";text-align:left!important;padding:2px 4px"
+        block = _table_block(
+            "分公司日前出清复盘", "", rows, table["header_rows"],
+            table["column_widths"], table["range"], "day-source",
+            source_faithful=True,
+        )
+        block["suppress_heading"] = True
+        return {"blocks": [block], "field_notes": deepcopy(DAY_FIELD_NOTES), "notes": []}
     prepared = deepcopy(table)
     visible_rows: list[dict[str, Any]] = []
     notes: list[str] = []

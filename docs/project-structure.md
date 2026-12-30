@@ -43,7 +43,7 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 根目录扁平存放共享模块 `toolbox_*.py`（无需手抄清单，直接列出根目录即可）。收录逻辑位于 `packaging/tauri/prepare_payload.py` 的 `runtime_source`：
 
 - 根目录匹配 `toolbox_*.py` → 自动进载荷；**若命名不以 `toolbox_` 开头，源码能跑但安装版会缺文件**。
-- 首层目录属于 `MODULE_DIRECTORIES`（15 个业务目录）→ 进载荷（跳过 `tests`/`docs`/`scripts-dev`、`test_*`、`.command` 及临时/锁文件）；**新增业务目录必须同步加入 `MODULE_DIRECTORIES`**。
+- 首层目录属于 `MODULE_DIRECTORIES`（16 个业务目录）→ 进载荷（跳过 `tests`/`docs`/`scripts-dev`、`test_*`、`.command` 及临时/锁文件）；**新增业务目录必须同步加入 `MODULE_DIRECTORIES`**。
 - 正式构建要求干净工作区且只导出 `git ls-files -c`；显式开发构建含未跟踪文件，仅供本地验证。
 
 ## 工具页 ↔ 业务目录
@@ -60,6 +60,7 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 | `spot-price` | `现货价格更新/` | `update_spot_prices.py` |
 | `transaction-info` | `交易系统信息更新/` | `update_transaction_info.py` |
 | `power-benefit` | `功率调整收益统计表更新/` | `update_power_benefit.py` |
+| `power-adjust` | `功率调整助手/` | 原生 Rust/GPUI 两标签一体工作台（`native/price-xlsx/src/power_adjust/`）+ `fetch_power_adjust.py`（按缺失日期抓取）/ `export_templates.py` |
 | `guangdong-price` | `广东电价预测/` | `train_d1_forecast.py`（D+1~D+15 递推，可仅用历史供需） |
 | `trade-analysis` | `电力工具脚本/电力交易分析工具/` | `generate_electricity_report.py` |
 | `section-analysis` | `500kV断面分析/` | 分析入口 + 浏览器拓扑编辑 |
@@ -71,7 +72,7 @@ Windows 桌面应用：Rust/GPUI 原生界面 + Rust 任务服务/Excel 原生�
 | `private-batch-upload` | `电力工具脚本/private-data-uploader-tool/` | `scripts/upload-private-data.mjs`（Node），`scripts/batch-recovery.mjs` 负责断点与回读 |
 | `wps-writer` | `wps自动/` | `wps_operations.py` |
 
-全部 16 个工具页面均由 `desktop/gpui/src/`（`view.rs`、`forms.rs`、`market.rs`、`wps.rs`、`system.rs`）原生渲染。独立任务中心位于 `desktop/gpui/src/system/center.rs`，共用工具目录，通过 JSON-lines RPC 调用默认 Rust 服务或可选 Python 服务。
+全部 17 个工具页面均由 `desktop/gpui/src/`（`view.rs`、`forms.rs`、`market.rs`、`wps.rs`、`power_adjust/`、`system.rs`）原生渲染。独立任务中心位于 `desktop/gpui/src/system/center.rs`，共用工具目录，通过 JSON-lines RPC 调用默认 Rust 服务或可选 Python 服务。
 
 > `500kV断面分析/500kV节点拓扑.md` 属于 `prepare_payload.py` 的 `REQUIRED_RUNTIME_ASSETS` 运行时强依赖数据文件，不可移动或改写格式。
 

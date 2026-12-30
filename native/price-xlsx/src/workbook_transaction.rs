@@ -60,7 +60,7 @@ fn identity(file: &File) -> Result<Vec<Value>> {
             return Err(std::io::Error::last_os_error().into());
         }
     }
-    let nanos = |time: i64| (time - 116444736000000000) * 100;
+    let nanos = |time: i64| (i128::from(time) - 116_444_736_000_000_000_i128) * 100_i128;
     // 卷序列号只取低 32 位、时间戳取创建时间：与 Python 侧 os.stat 的
     // st_dev / st_ctime_ns 口径一致，两种后端算出的指纹才能直接互相校验。
     Ok(vec![
@@ -139,11 +139,13 @@ impl DirectoryLock {
         let busy = || format!("该目录有其他工作簿正在提交，请稍后重试：{}", path.display());
         #[cfg(windows)]
         {
-            let resolved = path
-                .canonicalize()?
-                .to_string_lossy()
-                .trim_start_matches(r"\\?\")
-                .to_lowercase();
+            let canonical = path.canonicalize()?;
+            let raw = canonical.to_string_lossy();
+            let resolved = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}").to_lowercase()
+            } else {
+                raw.trim_start_matches(r"\\?\").to_lowercase()
+            };
             let name = format!(
                 "ElectricityToolbox.Output.{:x}",
                 Sha256::digest(resolved.as_bytes())

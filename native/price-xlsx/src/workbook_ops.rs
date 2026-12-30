@@ -6,10 +6,11 @@ mod transaction;
 use quick_xml::{events::Event, Reader};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 pub use transaction::transaction_stdio;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -42,63 +43,38 @@ impl Node {
     fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|x| x.name == name)
     }
-    fn content(&self) -> String {
-        let mut s = self.text.clone();
-        for c in &self.children {
-            if c.name != "rPh" {
-                s.push_str(&c.content());
-            }
-        }
-        s
-    }
 }
 fn parse(xml: &str) -> Result<Node> {
     let mut reader = Reader::from_str(xml);
     let mut stack = vec![Node::default()];
     loop {
-        match reader.read_event()? {
-            Event::Start(e) | Event::Empty(e) => {
-                let empty =
-                    xml.as_bytes().get(reader.buffer_position() as usize - 2) == Some(&b'/');
-                let name = String::from_utf8(e.local_name().as_ref().to_vec())?;
-                let mut n = Node {
-                    name,
-                    ..Default::default()
-                };
-                for a in e.attributes() {
-                    let a = a?;
-                    n.attrs.insert(
-                        String::from_utf8(a.key.as_ref().to_vec())?,
-                        a.decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            reader.decoder(),
-                        )?
-                        .into_owned(),
-                    );
-                }
-                if empty {
-                    stack.last_mut().unwrap().children.push(n);
-                } else {
-                    stack.push(n);
-                }
-            }
+        let (e, empty) = match reader.read_event()? {
+            Event::Start(e) => (e, false),
+            Event::Empty(e) => (e, true),
             Event::End(_) => {
                 if stack.len() < 2 {
                     return Err("unbalanced workbook XML".into());
                 }
                 let n = stack.pop().unwrap();
                 stack.last_mut().unwrap().children.push(n);
+                continue;
             }
-            Event::Text(t) => stack
-                .last_mut()
-                .unwrap()
-                .text
-                .push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0)?),
-            Event::CData(t) => stack
-                .last_mut()
-                .unwrap()
-                .text
-                .push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0)?),
+            Event::Text(t) => {
+                stack
+                    .last_mut()
+                    .unwrap()
+                    .text
+                    .push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0)?);
+                continue;
+            }
+            Event::CData(t) => {
+                stack
+                    .last_mut()
+                    .unwrap()
+                    .text
+                    .push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0)?);
+                continue;
+            }
             Event::GeneralRef(t) => {
                 let name = t.decode()?;
                 let escaped = format!("&{};", name);
@@ -107,9 +83,31 @@ fn parse(xml: &str) -> Result<Node> {
                     .unwrap()
                     .text
                     .push_str(&quick_xml::escape::unescape(&escaped)?);
+                continue;
             }
             Event::Eof => break,
-            _ => {}
+            _ => continue,
+        };
+        let name = String::from_utf8(e.local_name().as_ref().to_vec())?;
+        let mut n = Node {
+            name,
+            ..Default::default()
+        };
+        for a in e.attributes() {
+            let a = a?;
+            n.attrs.insert(
+                String::from_utf8(a.key.as_ref().to_vec())?,
+                a.decoded_and_normalized_value(
+                    quick_xml::XmlVersion::Implicit1_0,
+                    reader.decoder(),
+                )?
+                .into_owned(),
+            );
+        }
+        if empty {
+            stack.last_mut().unwrap().children.push(n);
+        } else {
+            stack.push(n);
         }
     }
     if stack.len() != 1 {
@@ -192,12 +190,18 @@ fn column(mut n: u32) -> String {
 fn translate(formula: &str, from: &str, to: &str) -> Result<String> {
     let (fr, fc) = position(from)?;
     let (tr, tc) = position(to)?;
-    let expression = Regex::new(
-        r"(?i)\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?[1-9][0-9]*:\$?[1-9][0-9]*|\$?[A-Z]{1,3}\$?[1-9][0-9]*",
-    )?;
+    static EXPRESSION_RE: OnceLock<Regex> = OnceLock::new();
+    let expression = EXPRESSION_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?[1-9][0-9]*:\$?[1-9][0-9]*|\$?[A-Z]{1,3}\$?[1-9][0-9]*",
+        )
+        .unwrap()
+    });
     // Quoted sheet names, strings and structured-reference brackets are names,
     // not A1 references. Keep them byte-identical while translating operands.
-    let strings = Regex::new(r#""(?:[^"]|"")*"|'(?:[^']|'')*'"#)?;
+    static STRINGS_RE: OnceLock<Regex> = OnceLock::new();
+    let strings = STRINGS_RE
+        .get_or_init(|| Regex::new(r#""(?:[^"]|"")*"|'(?:[^']|'')*'"#).unwrap());
     let mut literals: Vec<_> = strings.find_iter(formula).map(|m| m.range()).collect();
     let mut bracket_start = None;
     let mut depth = 0;
@@ -286,60 +290,6 @@ fn translate(formula: &str, from: &str, to: &str) -> Result<String> {
     output.push_str(&formula[end..]);
     Ok(output)
 }
-fn raw_value(cell: &Node, strings: &[String]) -> Result<Value> {
-    let raw = cell.child("v").map(|v| v.text.as_str()).unwrap_or("");
-    Ok(match cell.attr("t") {
-        "inlineStr" => cell
-            .child("is")
-            .map(|n| json!(n.content()))
-            .unwrap_or(Value::Null),
-        "s" => {
-            if raw.is_empty() {
-                Value::Null
-            } else {
-                json!(strings
-                    .get(raw.parse::<usize>()?)
-                    .ok_or("shared string index out of range")?)
-            }
-        }
-        "b" => {
-            if raw.is_empty() {
-                Value::Null
-            } else {
-                json!(raw.parse::<i32>()? != 0)
-            }
-        }
-        "str" | "e" | "d" => {
-            if raw.is_empty() {
-                Value::Null
-            } else {
-                json!(raw)
-            }
-        }
-        _ => {
-            if raw.is_empty() {
-                Value::Null
-            } else if !raw.contains(['.', 'e', 'E']) {
-                match raw.parse::<i64>() {
-                    Ok(value) => json!(value),
-                    Err(_) => {
-                        if !Regex::new(r"^[+-]?[0-9]+$")?.is_match(raw) {
-                            return Err("invalid integer cell value".into());
-                        }
-                        json!({"number_text":raw,"integer":true})
-                    }
-                }
-            } else {
-                let value = raw.parse::<f64>()?;
-                if value.is_finite() {
-                    json!(value)
-                } else {
-                    json!({"number_text":raw,"integer":false})
-                }
-            }
-        }
-    })
-}
 fn inspect(payload: &Value) -> Result<Value> {
     let mut zip = ZipArchive::new(File::open(payload["path"].as_str().ok_or("missing path")?)?)?;
     let (descriptors, epoch1904) = paths(&mut zip)?;
@@ -347,142 +297,396 @@ fn inspect(payload: &Value) -> Result<Value> {
     let style_count = if styles.is_empty() {
         1
     } else {
-        parse(&styles)?
-            .child("cellXfs")
-            .map(|x| x.children.iter().filter(|n| n.name == "xf").count())
-            .unwrap_or(0)
-            .max(1)
+        let mut reader = Reader::from_str(&styles);
+        let mut in_cell_xfs = false;
+        let mut count = 0usize;
+        loop {
+            match reader.read_event()? {
+                Event::Start(ref e) => match e.local_name().as_ref() {
+                    b"cellXfs" => in_cell_xfs = true,
+                    b"xf" if in_cell_xfs => count += 1,
+                    _ => {}
+                },
+                Event::Empty(ref e) => {
+                    if in_cell_xfs && e.local_name().as_ref() == b"xf" {
+                        count += 1;
+                    }
+                }
+                Event::End(ref e) => {
+                    if e.local_name().as_ref() == b"cellXfs" {
+                        break;
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        count.max(1)
     };
-    let strings = match optional_part(&mut zip, "xl/sharedStrings.xml")? {
-        Some(s) => parse(&s)?
-            .children
-            .iter()
-            .map(Node::content)
-            .collect::<Vec<_>>(),
-        None => Vec::new(),
-    };
-    let selected = payload["selected_sheets"]
+    let strings = stream_shared_strings(&mut zip)?;
+    let selected: HashSet<&str> = payload["selected_sheets"]
         .as_array()
-        .ok_or("missing selected sheets")?;
-    let columns: BTreeSet<u64> = payload["columns"]
+        .ok_or("missing selected sheets")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let columns: HashSet<u32> = payload["columns"]
         .as_array()
         .ok_or("missing columns")?
         .iter()
         .filter_map(Value::as_u64)
+        .filter_map(|v| u32::try_from(v).ok())
         .collect();
+    let capture_cache = payload["capture_cache"] != false;
+    let has_requests = !payload["requests"].is_null();
     let mut out = Vec::new();
     for descriptor in descriptors.as_array().unwrap() {
         let name = descriptor["name"].as_str().unwrap();
         let part = descriptor["path"].as_str().unwrap();
-        let source = read_part(&mut zip, part).map_err(|_| "工作表部件缺失")?;
-        let sheet = parse(&source)?;
-        let merges: Vec<_> = sheet
-            .child("mergeCells")
-            .into_iter()
-            .flat_map(|n| n.children.iter())
-            .map(|m| json!(m.attr("ref")))
-            .collect();
-        if !selected.iter().any(|n| n == name) {
-            if !merges.is_empty() {
-                return Ok(json!({"unsupported":"非月份工作表含合并样式"}));
+        let member = zip.by_name(part).map_err(|_| "工作表部件缺失")?;
+        let mut reader = Reader::from_reader(BufReader::with_capacity(65536, member));
+        let mut buf = Vec::with_capacity(4096);
+        if !selected.contains(name) {
+            loop {
+                buf.clear();
+                match reader.read_event_into(&mut buf)? {
+                    Event::Start(ref e) | Event::Empty(ref e) => {
+                        if e.local_name().as_ref() == b"mergeCell" {
+                            return Ok(json!({"unsupported":"非月份工作表含合并样式"}));
+                        }
+                    }
+                    Event::Eof => break,
+                    _ => {}
+                }
             }
             continue;
         }
+        let sheet_requests: Option<HashSet<(u32, u32)>> = if has_requests {
+            Some(
+                payload["requests"][name]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| {
+                        let a = v.as_array()?;
+                        Some((a.first()?.as_u64()? as u32, a.get(1)?.as_u64()? as u32))
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let mut cells = Vec::new();
         let mut cached = Vec::new();
-        let mut row_styles = Vec::new();
+        let mut all_styles: Vec<(u32, u32, u32)> = Vec::new();
+        let mut merges: Vec<Value> = Vec::new();
+        let mut merge_corners: HashSet<(u32, u32)> = HashSet::new();
         let mut shared: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let mut max_row = 0;
-        let mut row_counter = 0;
-        if let Some(data) = sheet.child("sheetData") {
-            for row in &data.children {
-                row_counter = if row.attr("r").is_empty() {
-                    row_counter + 1
-                } else {
-                    row.attr("r").parse()?
-                };
-                let mut col_counter = 0;
-                for cell in row.children.iter().filter(|c| c.name == "c") {
-                    let (r, c) = if cell.attr("r").is_empty() {
-                        (row_counter, col_counter + 1)
-                    } else {
-                        position(cell.attr("r"))?
-                    };
-                    col_counter = c;
-                    max_row = max_row.max(r);
-                    let coordinate = format!("{}{}", column(c), r);
-                    let style = match cell.attrs.get("s") {
-                        None => 0,
-                        Some(raw) => {
-                            let index = raw.parse::<u32>().map_err(|_| {
-                                format!(
-                                    "工作表 {} 的单元格 {} 样式编号无效：{}",
-                                    name, coordinate, raw
-                                )
-                            })?;
-                            if index as usize >= style_count {
-                                return Err(format!(
-                                    "工作表 {} 的单元格 {} 样式编号无效：{}",
-                                    name, coordinate, raw
-                                )
-                                .into());
+        let mut max_row: u32 = 0;
+        let mut row_counter: u32 = 0;
+        let mut col_counter: u32 = 0;
+        let mut in_sheet_data = false;
+        let mut in_cell = false;
+        let mut cell_r: u32 = 0;
+        let mut cell_c: u32 = 0;
+        let mut cell_style: u32 = 0;
+        let mut cell_kind = String::new();
+        let mut need_val = false;
+        let mut want_include = false;
+        let mut want_cache = false;
+        let mut in_v = false;
+        let mut in_f = false;
+        let mut has_f = false;
+        let mut f_type = String::new();
+        let mut f_si = String::new();
+        let mut f_attrs: BTreeMap<String, String> = BTreeMap::new();
+        let mut in_is = false;
+        let mut in_rph = false;
+        let mut in_t = false;
+        let mut v_text = String::new();
+        let mut f_text = String::new();
+        let mut is_text = String::new();
+        loop {
+            buf.clear();
+            let ev = reader.read_event_into(&mut buf)?;
+            match ev {
+                Event::Start(ref e) | Event::Empty(ref e) => {
+                    let is_empty = matches!(ev, Event::Empty(_));
+                    match e.local_name().as_ref() {
+                        b"sheetData" => in_sheet_data = !is_empty,
+                        b"row" if in_sheet_data => {
+                            let mut parsed_r = None;
+                            for a in e.attributes() {
+                                let a = a?;
+                                if a.key.as_ref() == b"r" {
+                                    parsed_r = Some(std::str::from_utf8(&a.value)?.parse::<u32>()?);
+                                    break;
+                                }
                             }
-                            index
+                            row_counter = parsed_r.unwrap_or(row_counter + 1);
+                            col_counter = 0;
                         }
-                    };
-                    row_styles.push(json!([r, c, style]));
-                    let raw = raw_value(cell, &strings)?;
-                    let mut value = raw.clone();
-                    let mut kind = cell.attr("t").to_string();
-                    if let Some(f) = cell.child("f") {
-                        kind = "f".into();
-                        value = if f.attr("t") == "shared" {
-                            if !f.text.is_empty() {
-                                shared.insert(
-                                    f.attr("si").into(),
-                                    (coordinate.clone(), f.text.clone()),
-                                );
-                                json!(format!("={}", f.text))
-                            } else if let Some((origin, text)) = shared.get(f.attr("si")) {
-                                json!(format!("={}", translate(text, origin, &coordinate)?))
-                            } else {
-                                json!("=")
+                        b"c" if in_sheet_data => {
+                            let mut parsed_pos = None;
+                            let mut style_raw: Option<String> = None;
+                            cell_kind.clear();
+                            for a in e.attributes() {
+                                let a = a?;
+                                match a.key.as_ref() {
+                                    b"r" => {
+                                        parsed_pos = Some(position(std::str::from_utf8(&a.value)?)?);
+                                    }
+                                    b"t" => {
+                                        cell_kind.push_str(std::str::from_utf8(&a.value)?);
+                                    }
+                                    b"s" => {
+                                        style_raw = Some(std::str::from_utf8(&a.value)?.to_string());
+                                    }
+                                    _ => {}
+                                }
                             }
-                        } else if ["array", "dataTable"].contains(&f.attr("t")) {
-                            json!({"formula_type":f.attr("t"),"text":format!("={}",f.text),"attributes":f.attrs})
-                        } else {
-                            json!(format!("={}", f.text))
-                        };
-                    }
-                    let include = columns.contains(&(c as u64))
-                        && (payload["requests"].is_null()
-                            || payload["requests"][name]
-                                .as_array()
-                                .is_some_and(|rs| rs.iter().any(|v| v == &json!([r, c]))));
-                    if include {
-                        cells.push(
-                            json!({"row":r,"column":c,"style":style,"value":value,"kind":kind}),
-                        );
-                    }
-                    if payload["capture_cache"] != false && c == 1 {
-                        cached.push(json!({"row":r,"column":c,"style":style,"value":raw,"kind":cell.attr("t")}));
+                            let (r, c) = parsed_pos.unwrap_or((row_counter, col_counter + 1));
+                            col_counter = c;
+                            max_row = max_row.max(r);
+                            let style = match style_raw {
+                                None => 0,
+                                Some(ref raw) => {
+                                    let index = raw.parse::<u32>().map_err(|_| {
+                                        format!(
+                                            "工作表 {} 的单元格 {}{} 样式编号无效：{}",
+                                            name,
+                                            column(c),
+                                            r,
+                                            raw
+                                        )
+                                    })?;
+                                    if index as usize >= style_count {
+                                        return Err(format!(
+                                            "工作表 {} 的单元格 {}{} 样式编号无效：{}",
+                                            name,
+                                            column(c),
+                                            r,
+                                            raw
+                                        )
+                                        .into());
+                                    }
+                                    index
+                                }
+                            };
+                            all_styles.push((r, c, style));
+                            let inc = columns.contains(&c)
+                                && sheet_requests
+                                    .as_ref()
+                                    .map_or(true, |rs| rs.contains(&(r, c)));
+                            let cc = capture_cache && c == 1;
+                            if is_empty {
+                                if inc {
+                                    cells.push(json!({"row":r,"column":c,"style":style,"value":Value::Null,"kind":cell_kind}));
+                                }
+                                if cc {
+                                    cached.push(json!({"row":r,"column":c,"style":style,"value":Value::Null,"kind":cell_kind}));
+                                }
+                            } else {
+                                in_cell = true;
+                                cell_r = r;
+                                cell_c = c;
+                                cell_style = style;
+                                want_include = inc;
+                                want_cache = cc;
+                                need_val = inc || cc;
+                                has_f = false;
+                                f_type.clear();
+                                f_si.clear();
+                                f_attrs.clear();
+                                v_text.clear();
+                                f_text.clear();
+                                is_text.clear();
+                            }
+                        }
+                        b"v" if in_cell && need_val => {
+                            if !is_empty {
+                                in_v = true;
+                            }
+                        }
+                        b"f" if in_cell => {
+                            has_f = true;
+                            f_type.clear();
+                            f_si.clear();
+                            f_attrs.clear();
+                            for a in e.attributes() {
+                                let a = a?;
+                                let k = String::from_utf8(a.key.as_ref().to_vec())?;
+                                let v = a
+                                    .decoded_and_normalized_value(
+                                        quick_xml::XmlVersion::Implicit1_0,
+                                        reader.decoder(),
+                                    )?
+                                    .into_owned();
+                                if k == "t" {
+                                    f_type = v.clone();
+                                } else if k == "si" {
+                                    f_si = v.clone();
+                                }
+                                f_attrs.insert(k, v);
+                            }
+                            if !is_empty {
+                                in_f = true;
+                            }
+                        }
+                        b"is" if in_cell && need_val => {
+                            if !is_empty {
+                                in_is = true;
+                            }
+                        }
+                        b"rPh" if in_is => {
+                            if !is_empty {
+                                in_rph = true;
+                            }
+                        }
+                        b"t" if in_is && !in_rph => {
+                            if !is_empty {
+                                in_t = true;
+                            }
+                        }
+                        b"mergeCell" => {
+                            for a in e.attributes() {
+                                let a = a?;
+                                if a.key.as_ref() == b"ref" {
+                                    let r = std::str::from_utf8(&a.value)?;
+                                    if let Some((start, end)) = r.split_once(':') {
+                                        if let (Ok(p1), Ok(p2)) = (position(start), position(end)) {
+                                            merge_corners.insert(p1);
+                                            merge_corners.insert(p2);
+                                        }
+                                    } else if let Ok(p1) = position(r) {
+                                        merge_corners.insert(p1);
+                                    }
+                                    merges.push(json!(r));
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                Event::End(ref e) => match e.local_name().as_ref() {
+                    b"sheetData" => in_sheet_data = false,
+                    b"c" if in_cell => {
+                        in_cell = false;
+                        in_v = false;
+                        in_f = false;
+                        in_is = false;
+                        in_rph = false;
+                        in_t = false;
+                        // Register shared formula master even if this cell is unselected.
+                        if has_f && f_type == "shared" && !f_text.is_empty() {
+                            let coord = format!("{}{}", column(cell_c), cell_r);
+                            shared.insert(f_si.clone(), (coord, f_text.clone()));
+                        }
+                        if want_include || want_cache {
+                            let raw = scalar_from_xml(&cell_kind, &v_text, &is_text, &strings)?;
+                            if want_include {
+                                let (value, kind) = if has_f {
+                                    let val = if f_type == "shared" {
+                                        if !f_text.is_empty() {
+                                            json!(format!("={}", f_text))
+                                        } else if let Some((origin, text)) = shared.get(&f_si) {
+                                            let coord = format!("{}{}", column(cell_c), cell_r);
+                                            json!(format!("={}", translate(text, origin, &coord)?))
+                                        } else {
+                                            json!("=")
+                                        }
+                                    } else if f_type == "array" || f_type == "dataTable" {
+                                        json!({"formula_type": f_type, "text": format!("={}", f_text), "attributes": f_attrs})
+                                    } else {
+                                        json!(format!("={}", f_text))
+                                    };
+                                    (val, "f")
+                                } else {
+                                    (raw.clone(), cell_kind.as_str())
+                                };
+                                cells.push(json!({"row":cell_r,"column":cell_c,"style":cell_style,"value":value,"kind":kind}));
+                            }
+                            if want_cache {
+                                cached.push(json!({"row":cell_r,"column":cell_c,"style":cell_style,"value":raw,"kind":cell_kind}));
+                            }
+                        }
+                    }
+                    b"v" => in_v = false,
+                    b"f" => in_f = false,
+                    b"is" => {
+                        in_is = false;
+                        in_rph = false;
+                        in_t = false;
+                    }
+                    b"rPh" => in_rph = false,
+                    b"t" => in_t = false,
+                    _ => {}
+                },
+                ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) if in_cell => {
+                    if in_v {
+                        decode_xml_text(&mut v_text, &ev, &reader)?;
+                    } else if in_f {
+                        decode_xml_text(&mut f_text, &ev, &reader)?;
+                    } else if in_t {
+                        decode_xml_text(&mut is_text, &ev, &reader)?;
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
             }
         }
+        let row_styles: Vec<Value> = if merge_corners.is_empty() {
+            Vec::new()
+        } else {
+            all_styles
+                .into_iter()
+                .filter(|(r, c, _)| merge_corners.contains(&(*r, *c)))
+                .map(|(r, c, s)| json!([r, c, s]))
+                .collect()
+        };
         out.push(json!({"name":name,"cells":cells,"cached":cached,"max_row":max_row,"merges":merges,"row_styles":row_styles}));
     }
     Ok(json!({"epoch1904":epoch1904,"styles_xml":styles,"sheets":out}))
 }
 
-fn cell_regex() -> Regex {
-    Regex::new(r#"(?s)<c\b[^>]*?(?:/>|>.*?</c>)"#).unwrap()
+fn cell_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?s)<c\b[^>]*?(?:/>|>.*?</c>)"#).unwrap())
+}
+fn row_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?s)<row\b[^>]*?(?:/>|>.*?</row>)"#).unwrap())
 }
 fn attr(xml: &str, key: &str) -> Option<String> {
-    Regex::new(&format!(r#"\b{}="([^"]*)""#, regex::escape(key)))
-        .unwrap()
-        .captures(xml)
-        .map(|c| c[1].to_string())
+    // Fast zero-regex XML attribute scan on the opening tag (equivalent to `\bkey="([^"]*)"`).
+    let tag_end = xml.find('>').unwrap_or(xml.len());
+    let head = &xml[..tag_end];
+    let bytes = head.as_bytes();
+    let kbytes = key.as_bytes();
+    let klen = kbytes.len();
+    let mut i = 0usize;
+    while i + klen + 2 <= bytes.len() {
+        if let Some(pos) = head[i..].find(key) {
+            let start = i + pos;
+            let prev_ok = start == 0 || {
+                let b = bytes[start - 1];
+                !(b.is_ascii_alphanumeric() || b == b'_')
+            };
+            let after = start + klen;
+            if prev_ok && bytes.get(after) == Some(&b'=') && bytes.get(after + 1) == Some(&b'"') {
+                let val_start = after + 2;
+                if let Some(rel_end) = head[val_start..].find('"') {
+                    return Some(head[val_start..val_start + rel_end].to_string());
+                }
+                return None;
+            }
+            i = start + 1;
+        } else {
+            break;
+        }
+    }
+    None
 }
 fn numeric_xml(reference: &str, value: &Value, style: Option<&str>) -> Result<String> {
     if value.is_object() {
@@ -617,7 +821,7 @@ fn sparse(source: &str, changes: &Value) -> Result<String> {
             continue;
         }
         let (row, col) = position(reference)?;
-        let rows = Regex::new(r"(?s)<row\b[^>]*?(?:/>|>.*?</row>)")?;
+        let rows = row_regex();
         let existing = rows
             .find_iter(&result)
             .find(|m| attr(m.as_str(), "r").as_deref() == Some(&row.to_string()))
@@ -716,19 +920,29 @@ fn sparse(source: &str, changes: &Value) -> Result<String> {
     Ok(result)
 }
 fn recalculate(source: &str) -> Result<String> {
-    let regex = Regex::new(r"<calcPr\b[^>]*/>")?;
+    static CALC_RE: OnceLock<Regex> = OnceLock::new();
+    let regex = CALC_RE
+        .get_or_init(|| Regex::new(r"(?s)<calcPr\b[^>]*?(?:/>|>.*?</calcPr>)").unwrap());
     if let Some(m) = regex.find(source) {
-        let mut tag = m.as_str().to_string();
+        let matched = m.as_str();
+        let (mut open, suffix) = if matched.ends_with("/>") {
+            (matched.trim_end_matches("/>").to_string(), "/>".to_string())
+        } else if let Some(gt) = matched.find('>') {
+            (matched[..gt].to_string(), matched[gt..].to_string())
+        } else {
+            (matched.to_string(), String::new())
+        };
         for key in ["fullCalcOnLoad", "forceFullCalc", "calcOnSave"] {
-            tag = Regex::new(&format!(r#"\s{}="[^"]*""#, key))?
-                .replace_all(&tag, "")
+            open = Regex::new(&format!(r#"\s{}="[^"]*""#, key))?
+                .replace_all(&open, "")
                 .into_owned();
-            tag = tag.trim_end_matches("/>").to_string() + &format!(" {}=\"1\"/>", key);
+            open.push_str(&format!(" {}=\"1\"", key));
         }
         Ok(format!(
-            "{}{}{}",
+            "{}{}{}{}",
             &source[..m.start()],
-            tag,
+            open,
+            suffix,
             &source[m.end()..]
         ))
     } else {
@@ -742,19 +956,26 @@ fn append_rows(source: &str, groups: &Value) -> Result<String> {
     let mut result = source.to_string();
     let mut appended = String::new();
     let mut last = None;
-    let row_re = Regex::new(r"(?s)<row\b[^>]*>.*?</row>")?;
+    let row_re = row_regex();
+    let mut template_rows: BTreeMap<u64, &str> = BTreeMap::new();
+    for m in row_re.find_iter(source) {
+        if let Some(r_str) = attr(m.as_str(), "r") {
+            if let Ok(r_num) = r_str.parse::<u64>() {
+                template_rows.insert(r_num, m.as_str());
+            }
+        }
+    }
     for row in groups.as_array().ok_or("invalid appended rows")? {
         let from = row["source_row"].as_u64().ok_or("invalid source row")?;
         let to = row["target_row"].as_u64().ok_or("invalid target row")?;
-        let template = row_re
-            .find_iter(source)
-            .find(|m| attr(m.as_str(), "r").as_deref() == Some(&from.to_string()))
+        let template = *template_rows
+            .get(&from)
             .ok_or_else(|| format!("工作表 XML 未找到模板第 {} 行。", from))?;
-        let mut text = template.as_str().to_string();
+        let mut text = template.to_string();
         text = Regex::new(&format!(r#"(<row\b[^>]*\br="){}("[^>]*>)"#, from))?
             .replacen(&text, 1, format!("${{1}}{}${{2}}", to))
             .into_owned();
-        text = Regex::new(&format!(r#"([A-Z]+){}(\")"#, from))?
+        text = Regex::new(&format!(r#"(<c\b[^>]*\br="[A-Z]+){}(\")"#, from))?
             .replace_all(&text, format!("${{1}}{}${{2}}", to))
             .into_owned();
         // Existing required template cells only; sparse insertion isn't allowed.
@@ -783,8 +1004,13 @@ fn append_rows(source: &str, groups: &Value) -> Result<String> {
             .captures(&result)
             .ok_or("工作表 XML 缺少 dimension。")?;
         let m = c.get(1).unwrap();
+        let existing_last = Regex::new(r"(\d+)$")?
+            .captures(m.as_str())
+            .and_then(|caps| caps.get(1))
+            .and_then(|d| d.as_str().parse::<u64>().ok())
+            .unwrap_or(0);
         let replacement = Regex::new(r"\d+$")?
-            .replace(m.as_str(), last.to_string())
+            .replace(m.as_str(), last.max(existing_last).to_string())
             .into_owned();
         result.replace_range(m.range(), &replacement);
     }
@@ -851,6 +1077,7 @@ fn patch_package(payload: &Value) -> Result<Value> {
     };
     let spot_rows = resolve(&payload["spot_rows"])?;
     let dates = resolve(&payload["date_extensions"])?;
+    let row_heights = resolve(&payload["row_heights"])?;
     let replacements = payload["replace_parts"]
         .as_object()
         .cloned()
@@ -896,6 +1123,7 @@ fn patch_package(payload: &Value) -> Result<Value> {
         && append.is_empty()
         && spot_rows.is_empty()
         && dates.is_empty()
+        && row_heights.is_empty()
         && replacements.is_empty()
         && payload["recalculate"] != true
     {
@@ -912,6 +1140,7 @@ fn patch_package(payload: &Value) -> Result<Value> {
             || append.contains_key(&name)
             || spot_rows.contains_key(&name)
             || dates.contains_key(&name)
+            || row_heights.contains_key(&name)
             || replacements.contains_key(&name)
             || (name == "xl/workbook.xml" && payload["recalculate"] == true)
         {
@@ -935,6 +1164,9 @@ fn patch_package(payload: &Value) -> Result<Value> {
             if let Some(values) = changes.get(&name) {
                 text = sparse(&text, values)?;
             }
+            if let Some(heights) = row_heights.get(&name) {
+                text = patch::row_heights(&text, heights)?;
+            }
             if name == "xl/workbook.xml" && payload["recalculate"] == true {
                 text = recalculate(&text)?;
             }
@@ -953,9 +1185,1034 @@ fn patch_package(payload: &Value) -> Result<Value> {
     verify_package(&json!({"original":original,"output":output,"changed_parts":changed}))?;
     Ok(json!({"changed_parts":changed}))
 }
+fn decode_xml_text(buf: &mut String, event: &Event<'_>, reader: &Reader<impl std::io::BufRead>) -> Result<()> {
+    match event {
+        Event::Text(t) => {
+            buf.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0)?);
+        }
+        Event::CData(t) => {
+            buf.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0)?);
+        }
+        Event::GeneralRef(t) => {
+            let name = t.decode()?;
+            let escaped = format!("&{};", name);
+            buf.push_str(&quick_xml::escape::unescape(&escaped)?);
+        }
+        _ => {}
+    }
+    let _ = reader;
+    Ok(())
+}
+
+fn stream_shared_strings(zip: &mut ZipArchive<File>) -> Result<Vec<String>> {
+    let Ok(member) = zip.by_name("xl/sharedStrings.xml") else {
+        return Ok(Vec::new());
+    };
+    let mut reader = Reader::from_reader(BufReader::new(member));
+    let mut buf = Vec::with_capacity(4096);
+    let mut out = Vec::new();
+    let mut in_si = false;
+    let mut in_rph = false;
+    let mut in_t = false;
+    let mut current = String::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(ref e) => match e.local_name().as_ref() {
+                b"si" => {
+                    in_si = true;
+                    current.clear();
+                }
+                b"rPh" if in_si => in_rph = true,
+                b"t" if in_si && !in_rph => in_t = true,
+                _ => {}
+            },
+            Event::Empty(ref e) => {
+                if e.local_name().as_ref() == b"si" {
+                    out.push(String::new());
+                }
+            }
+            Event::End(ref e) => match e.local_name().as_ref() {
+                b"si" => {
+                    in_si = false;
+                    in_rph = false;
+                    in_t = false;
+                    out.push(std::mem::take(&mut current));
+                }
+                b"rPh" => in_rph = false,
+                b"t" => in_t = false,
+                _ => {}
+            },
+            ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) if in_t => {
+                decode_xml_text(&mut current, &ev, &reader)?;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn stream_style_formats(zip: &mut ZipArchive<File>) -> Result<(Vec<u32>, BTreeMap<String, String>)> {
+    let mut format_ids = Vec::new();
+    let mut custom_formats = BTreeMap::new();
+    let Ok(member) = zip.by_name("xl/styles.xml") else {
+        return Ok((vec![0], custom_formats));
+    };
+    let mut reader = Reader::from_reader(BufReader::new(member));
+    let mut buf = Vec::with_capacity(4096);
+    let mut in_cell_xfs = false;
+    loop {
+        buf.clear();
+        let ev = reader.read_event_into(&mut buf)?;
+        match ev {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_start = matches!(ev, Event::Start(_));
+                match e.local_name().as_ref() {
+                    b"numFmt" => {
+                        let (mut id, mut code) = (None, None);
+                        for a in e.attributes() {
+                            let a = a?;
+                            match a.key.as_ref() {
+                                b"numFmtId" => {
+                                    id = Some(
+                                        a.decoded_and_normalized_value(
+                                            quick_xml::XmlVersion::Implicit1_0,
+                                            reader.decoder(),
+                                        )?
+                                        .into_owned(),
+                                    );
+                                }
+                                b"formatCode" => {
+                                    code = Some(
+                                        a.decoded_and_normalized_value(
+                                            quick_xml::XmlVersion::Implicit1_0,
+                                            reader.decoder(),
+                                        )?
+                                        .into_owned(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let (Some(id), Some(code)) = (id, code) {
+                            custom_formats.insert(id, code);
+                        }
+                    }
+                    b"cellXfs" if is_start => in_cell_xfs = true,
+                    b"xf" if in_cell_xfs => {
+                        let mut fid = 0u32;
+                        for a in e.attributes() {
+                            let a = a?;
+                            if a.key.as_ref() == b"numFmtId" {
+                                fid = a
+                                    .decoded_and_normalized_value(
+                                        quick_xml::XmlVersion::Implicit1_0,
+                                        reader.decoder(),
+                                    )?
+                                    .parse::<u32>()?;
+                            }
+                        }
+                        format_ids.push(fid);
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => {
+                if e.local_name().as_ref() == b"cellXfs" {
+                    in_cell_xfs = false;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if format_ids.is_empty() {
+        format_ids.push(0);
+    }
+    Ok((format_ids, custom_formats))
+}
+
+fn scalar_from_xml(kind: &str, raw: &str, inline: &str, strings: &[String]) -> Result<Value> {
+    Ok(match kind {
+        "s" => {
+            if raw.is_empty() {
+                Value::Null
+            } else {
+                let idx = raw.parse::<usize>()?;
+                json!(strings.get(idx).ok_or("shared string out of range")?)
+            }
+        }
+        "b" => {
+            if raw.is_empty() {
+                Value::Null
+            } else {
+                json!(raw.parse::<i32>()? != 0)
+            }
+        }
+        "inlineStr" => json!(inline),
+        "str" | "e" | "d" => {
+            if raw.is_empty() {
+                Value::Null
+            } else {
+                json!(raw)
+            }
+        }
+        _ => {
+            if raw.is_empty() {
+                Value::Null
+            } else if !raw.contains(['.', 'e', 'E']) {
+                match raw.parse::<i64>() {
+                    Ok(value) => json!(value),
+                    Err(_) => {
+                        if !Regex::new(r"^[+-]?[0-9]+$")?.is_match(raw) {
+                            return Err("invalid integer cell value".into());
+                        }
+                        json!({"number_text": raw, "integer": true})
+                    }
+                }
+            } else {
+                let value = raw.parse::<f64>()?;
+                if value.is_finite() {
+                    json!(value)
+                } else {
+                    json!({"number_text": raw, "integer": false})
+                }
+            }
+        }
+    })
+}
+
+fn read_snapshots(payload: &Value) -> Result<Value> {
+    let path = payload["path"].as_str().ok_or("missing path")?;
+    let requested = payload["sheets"]
+        .as_object()
+        .ok_or("missing sheets map")?;
+    let data_only = payload["data_only"].as_bool().unwrap_or(false);
+    let max_col = payload["max_col"].as_u64().and_then(|v| u32::try_from(v).ok());
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let (descriptors, epoch1904) = paths(&mut zip)?;
+    let (format_ids, custom_formats) = stream_style_formats(&mut zip)?;
+    let strings = stream_shared_strings(&mut zip)?;
+    let mut part_by_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut sheetnames: Vec<Value> = Vec::new();
+    for descriptor in descriptors.as_array().unwrap() {
+        if let (Some(n), Some(p)) = (descriptor["name"].as_str(), descriptor["path"].as_str()) {
+            part_by_name.insert(n.to_string(), p.to_string());
+            sheetnames.push(json!(n));
+        }
+    }
+    let mut out_sheets = serde_json::Map::new();
+    for (sheet_name, rows_val) in requested {
+        let part = part_by_name
+            .get(sheet_name)
+            .ok_or_else(|| format!("工作表不存在：{}", sheet_name))?;
+        let target_rows: HashSet<u32> = rows_val
+            .as_array()
+            .ok_or("sheet rows must be an array")?
+            .iter()
+            .filter_map(Value::as_u64)
+            .filter_map(|v| u32::try_from(v).ok())
+            .collect();
+        let max_target_row = target_rows.iter().copied().max().unwrap_or(0);
+        let mut sheet_rows: serde_json::Map<String, Value> = serde_json::Map::new();
+        if max_target_row > 0 {
+            let member = zip.by_name(part).map_err(|_| "工作表部件缺失")?;
+            let mut reader = Reader::from_reader(BufReader::with_capacity(65536, member));
+            let mut buf = Vec::with_capacity(4096);
+            let mut row_counter: u32 = 0;
+            let mut in_target_row = false;
+            let mut col_counter: u32 = 0;
+            let mut in_cell = false;
+            let mut cell_col: u32 = 0;
+            let mut cell_kind = String::new();
+            let mut cell_style: u32 = 0;
+            let mut in_v = false;
+            let mut in_f = false;
+            let mut has_f = false;
+            let mut f_type = String::new();
+            let mut f_si = String::new();
+            let mut f_shared_empty = false;
+            let mut shared_formulas: BTreeMap<String, (String, String)> = BTreeMap::new();
+            let mut in_is = false;
+            let mut in_rph = false;
+            let mut in_t = false;
+            let mut v_text = String::new();
+            let mut f_text = String::new();
+            let mut is_text = String::new();
+            let mut current_row_cells: Vec<Value> = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_event_into(&mut buf)? {
+                    Event::Start(ref e) => match e.local_name().as_ref() {
+                        b"row" => {
+                            let mut parsed_r = None;
+                            for a in e.attributes() {
+                                let a = a?;
+                                if a.key.as_ref() == b"r" {
+                                    parsed_r = Some(std::str::from_utf8(&a.value)?.parse::<u32>()?);
+                                    break;
+                                }
+                            }
+                            row_counter = parsed_r.unwrap_or(row_counter + 1);
+                            if row_counter > max_target_row {
+                                break;
+                            }
+                            col_counter = 0;
+                            in_target_row = target_rows.contains(&row_counter);
+                            if in_target_row {
+                                current_row_cells.clear();
+                            }
+                        }
+                        b"c" if in_target_row || !data_only => {
+                            let mut parsed_col = None;
+                            let mut style = 0u32;
+                            cell_kind.clear();
+                            for a in e.attributes() {
+                                let a = a?;
+                                match a.key.as_ref() {
+                                    b"r" => {
+                                        let (_, c) = position(std::str::from_utf8(&a.value)?)?;
+                                        parsed_col = Some(c);
+                                    }
+                                    b"t" => {
+                                        cell_kind.push_str(std::str::from_utf8(&a.value)?);
+                                    }
+                                    b"s" => {
+                                        style = std::str::from_utf8(&a.value)?.parse::<u32>()?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let c = parsed_col.unwrap_or(col_counter + 1);
+                            col_counter = c;
+                            if in_target_row && max_col.is_some_and(|mc| c > mc) {
+                                in_cell = false;
+                                continue;
+                            }
+                            in_cell = true;
+                            cell_col = c;
+                            cell_style = style;
+                            v_text.clear();
+                            f_text.clear();
+                            is_text.clear();
+                            has_f = false;
+                            f_type.clear();
+                            f_si.clear();
+                            f_shared_empty = false;
+                        }
+                        b"v" if in_cell && in_target_row => in_v = true,
+                        b"f" if in_cell && !data_only => {
+                            in_f = true;
+                            has_f = true;
+                            f_type.clear();
+                            f_si.clear();
+                            for a in e.attributes() {
+                                let a = a?;
+                                match a.key.as_ref() {
+                                    b"t" => {
+                                        f_type = std::str::from_utf8(&a.value)?.to_string();
+                                        if matches!(a.value.as_ref(), b"array" | b"dataTable") {
+                                            f_shared_empty = true;
+                                        }
+                                    }
+                                    b"si" => {
+                                        f_si = std::str::from_utf8(&a.value)?.to_string();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        b"is" if in_cell && in_target_row => in_is = true,
+                        b"rPh" if in_is => in_rph = true,
+                        b"t" if in_is && !in_rph => in_t = true,
+                        _ => {}
+                    },
+                    Event::Empty(ref e) => match e.local_name().as_ref() {
+                        b"row" => {
+                            let mut parsed_r = None;
+                            for a in e.attributes() {
+                                let a = a?;
+                                if a.key.as_ref() == b"r" {
+                                    parsed_r = Some(std::str::from_utf8(&a.value)?.parse::<u32>()?);
+                                    break;
+                                }
+                            }
+                            row_counter = parsed_r.unwrap_or(row_counter + 1);
+                            if row_counter > max_target_row {
+                                break;
+                            }
+                        }
+                        b"c" if in_target_row => {
+                            let mut parsed_col = None;
+                            let mut style = 0u32;
+                            let mut kind = String::new();
+                            for a in e.attributes() {
+                                let a = a?;
+                                match a.key.as_ref() {
+                                    b"r" => {
+                                        let (_, c) = position(std::str::from_utf8(&a.value)?)?;
+                                        parsed_col = Some(c);
+                                    }
+                                    b"s" => {
+                                        style = std::str::from_utf8(&a.value)?.parse::<u32>()?;
+                                    }
+                                    b"t" => {
+                                        kind.push_str(std::str::from_utf8(&a.value)?);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let c = parsed_col.unwrap_or(col_counter + 1);
+                            col_counter = c;
+                            if max_col.is_some_and(|mc| c > mc) {
+                                continue;
+                            }
+                            current_row_cells.push(json!([c, Value::Null, kind, style]));
+                        }
+                        b"f" if in_cell && !data_only => {
+                            has_f = true;
+                            f_type.clear();
+                            f_si.clear();
+                            for a in e.attributes() {
+                                let a = a?;
+                                match a.key.as_ref() {
+                                    b"t" => {
+                                        f_type = std::str::from_utf8(&a.value)?.to_string();
+                                    }
+                                    b"si" => {
+                                        f_si = std::str::from_utf8(&a.value)?.to_string();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if f_type != "shared" {
+                                f_shared_empty = true;
+                            }
+                        }
+                        _ => {}
+                    },
+                    Event::End(ref e) => match e.local_name().as_ref() {
+                        b"row" if in_target_row => {
+                            in_target_row = false;
+                            sheet_rows.insert(
+                                row_counter.to_string(),
+                                Value::Array(std::mem::take(&mut current_row_cells)),
+                            );
+                        }
+                        b"c" if in_cell => {
+                            in_cell = false;
+                            in_v = false;
+                            in_f = false;
+                            in_is = false;
+                            in_rph = false;
+                            in_t = false;
+                            if !data_only && has_f && f_type == "shared" && !f_text.is_empty() {
+                                let coord = format!("{}{}", column(cell_col), row_counter);
+                                shared_formulas.insert(f_si.clone(), (coord, f_text.clone()));
+                            }
+                            if !in_target_row {
+                                continue;
+                            }
+                            if !data_only && has_f {
+                                if f_shared_empty {
+                                    current_row_cells.push(json!([
+                                        cell_col,
+                                        Value::Null,
+                                        "f_complex",
+                                        cell_style
+                                    ]));
+                                } else if f_type == "shared" {
+                                    if !f_text.is_empty() {
+                                        current_row_cells.push(json!([
+                                            cell_col,
+                                            format!("={f_text}"),
+                                            "f",
+                                            cell_style
+                                        ]));
+                                    } else if let Some((origin, text)) = shared_formulas.get(&f_si)
+                                    {
+                                        let coord = format!("{}{}", column(cell_col), row_counter);
+                                        let translated = translate(text, origin, &coord)?;
+                                        current_row_cells.push(json!([
+                                            cell_col,
+                                            format!("={translated}"),
+                                            "f",
+                                            cell_style
+                                        ]));
+                                    } else {
+                                        current_row_cells.push(json!([
+                                            cell_col,
+                                            Value::Null,
+                                            "f_complex",
+                                            cell_style
+                                        ]));
+                                    }
+                                } else {
+                                    current_row_cells.push(json!([
+                                        cell_col,
+                                        format!("={f_text}"),
+                                        "f",
+                                        cell_style
+                                    ]));
+                                }
+                            } else {
+                                let val = scalar_from_xml(&cell_kind, &v_text, &is_text, &strings)?;
+                                current_row_cells.push(json!([
+                                    cell_col,
+                                    val,
+                                    cell_kind,
+                                    cell_style
+                                ]));
+                            }
+                        }
+                        b"v" => in_v = false,
+                        b"f" => in_f = false,
+                        b"is" => {
+                            in_is = false;
+                            in_rph = false;
+                            in_t = false;
+                        }
+                        b"rPh" => in_rph = false,
+                        b"t" => in_t = false,
+                        _ => {}
+                    },
+                    ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) if in_cell => {
+                        if in_v {
+                            decode_xml_text(&mut v_text, &ev, &reader)?;
+                        } else if in_f {
+                            decode_xml_text(&mut f_text, &ev, &reader)?;
+                        } else if in_t {
+                            decode_xml_text(&mut is_text, &ev, &reader)?;
+                        }
+                    }
+                    Event::Eof => break,
+                    _ => {}
+                }
+            }
+        }
+        out_sheets.insert(sheet_name.clone(), Value::Object(sheet_rows));
+    }
+    Ok(json!({
+        "epoch1904": epoch1904,
+        "sheetnames": sheetnames,
+        "format_ids": format_ids,
+        "custom_formats": custom_formats,
+        "sheets": out_sheets,
+    }))
+}
+
+fn scan_spot(payload: &Value) -> Result<Value> {
+    let path = payload["path"].as_str().ok_or("missing path")?;
+    let wanted: Vec<&str> = payload["sheets"]
+        .as_array()
+        .ok_or("missing sheets array")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let (descriptors, epoch1904) = paths(&mut zip)?;
+    let (format_ids, custom_formats) = stream_style_formats(&mut zip)?;
+    let strings = stream_shared_strings(&mut zip)?;
+    let mut part_by_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut sheetnames: Vec<Value> = Vec::new();
+    for descriptor in descriptors.as_array().unwrap() {
+        if let (Some(n), Some(p)) = (descriptor["name"].as_str(), descriptor["path"].as_str()) {
+            part_by_name.insert(n.to_string(), p.to_string());
+            sheetnames.push(json!(n));
+        }
+    }
+    let mut out_sheets = serde_json::Map::new();
+    for sheet_name in wanted {
+        let Some(part) = part_by_name.get(sheet_name) else {
+            continue;
+        };
+        let member = zip.by_name(part).map_err(|_| "工作表部件缺失")?;
+        let mut reader = Reader::from_reader(BufReader::with_capacity(65536, member));
+        let mut buf = Vec::with_capacity(4096);
+        let mut shared: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut max_row: u32 = 0;
+        let mut row_counter: u32 = 0;
+        let mut col_counter: u32 = 0;
+        let mut in_sheet_data = false;
+        let mut in_row = false;
+        let mut in_cell = false;
+        let mut cell_col: u32 = 0;
+        let mut cell_style: u32 = 0;
+        let mut cell_kind = String::new();
+        let mut in_v = false;
+        let mut in_f = false;
+        let mut has_f = false;
+        let mut f_type = String::new();
+        let mut f_si = String::new();
+        let mut in_is = false;
+        let mut in_rph = false;
+        let mut in_t = false;
+        let mut v_text = String::new();
+        let mut f_text = String::new();
+        let mut is_text = String::new();
+
+        // Inherited style indices (-1 = "General", updated whenever style_id != 0, matching ReadOnlyCell.has_style).
+        let mut inherited_a: i64 = -1;
+        let mut inherited_b_y: [i64; 24] = [-1; 24];
+        let mut prev_emitted_b_y: Option<[i64; 24]> = None;
+
+        // Per-row scratch buffers
+        let mut row_a_val = Value::Null;
+        let mut row_a_kind = String::new();
+        let mut row_a_style: u32 = 0;
+        let mut row_b_y: Vec<Value> = vec![Value::Null; 24];
+        let mut row_has_content = false;
+        let mut emitted_rows: Vec<Value> = Vec::new();
+
+        loop {
+            buf.clear();
+            let ev = reader.read_event_into(&mut buf)?;
+            match ev {
+                Event::Start(ref e) | Event::Empty(ref e) => {
+                    let is_empty = matches!(ev, Event::Empty(_));
+                    match e.local_name().as_ref() {
+                        b"dimension" => {
+                            for a in e.attributes() {
+                                let a = a?;
+                                if a.key.as_ref() == b"ref" {
+                                    let r = std::str::from_utf8(&a.value)?;
+                                    let end_part = r.rsplit(':').next().unwrap_or(r);
+                                    if let Ok((dr, _)) = position(end_part) {
+                                        max_row = max_row.max(dr);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        b"sheetData" => in_sheet_data = !is_empty,
+                        b"row" if in_sheet_data => {
+                            let mut parsed_r = None;
+                            for a in e.attributes() {
+                                let a = a?;
+                                if a.key.as_ref() == b"r" {
+                                    parsed_r = Some(std::str::from_utf8(&a.value)?.parse::<u32>()?);
+                                    break;
+                                }
+                            }
+                            row_counter = parsed_r.unwrap_or(row_counter + 1);
+                            max_row = max_row.max(row_counter);
+                            col_counter = 0;
+                            if !is_empty && row_counter >= 2 {
+                                in_row = true;
+                                row_a_val = Value::Null;
+                                row_a_kind.clear();
+                                row_a_style = 0;
+                                for slot in &mut row_b_y {
+                                    *slot = Value::Null;
+                                }
+                                row_has_content = false;
+                            }
+                        }
+                        b"c" if in_sheet_data => {
+                            let mut parsed_pos = None;
+                            let mut style = 0u32;
+                            cell_kind.clear();
+                            for a in e.attributes() {
+                                let a = a?;
+                                match a.key.as_ref() {
+                                    b"r" => {
+                                        parsed_pos = Some(position(std::str::from_utf8(&a.value)?)?);
+                                    }
+                                    b"t" => {
+                                        cell_kind.push_str(std::str::from_utf8(&a.value)?);
+                                    }
+                                    b"s" => {
+                                        style = std::str::from_utf8(&a.value)?.parse::<u32>()?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let (r, c) = parsed_pos.unwrap_or((row_counter, col_counter + 1));
+                            col_counter = c;
+                            max_row = max_row.max(r);
+                            if in_row {
+                                if c == 1 && style != 0 {
+                                    inherited_a = style as i64;
+                                } else if (2..=25).contains(&c) && style != 0 {
+                                    inherited_b_y[(c - 2) as usize] = style as i64;
+                                }
+                            }
+                            if !is_empty {
+                                in_cell = true;
+                                cell_col = c;
+                                cell_style = style;
+                                has_f = false;
+                                f_type.clear();
+                                f_si.clear();
+                                v_text.clear();
+                                f_text.clear();
+                                is_text.clear();
+                            }
+                        }
+                        b"v" if in_cell && !is_empty => in_v = true,
+                        b"f" if in_cell => {
+                            has_f = true;
+                            f_type.clear();
+                            f_si.clear();
+                            for a in e.attributes() {
+                                let a = a?;
+                                match a.key.as_ref() {
+                                    b"t" => {
+                                        f_type = std::str::from_utf8(&a.value)?.to_string();
+                                    }
+                                    b"si" => {
+                                        f_si = std::str::from_utf8(&a.value)?.to_string();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !is_empty {
+                                in_f = true;
+                            }
+                        }
+                        b"is" if in_cell && !is_empty => in_is = true,
+                        b"rPh" if in_is && !is_empty => in_rph = true,
+                        b"t" if in_is && !in_rph && !is_empty => in_t = true,
+                        _ => {}
+                    }
+                }
+                Event::End(ref e) => match e.local_name().as_ref() {
+                    b"sheetData" => in_sheet_data = false,
+                    b"row" if in_row => {
+                        in_row = false;
+                        let fmts_json = if prev_emitted_b_y.as_ref() == Some(&inherited_b_y) {
+                            Value::Null
+                        } else {
+                            prev_emitted_b_y = Some(inherited_b_y);
+                            json!(inherited_b_y.as_slice())
+                        };
+                        emitted_rows.push(json!([
+                            row_counter,
+                            row_a_val,
+                            row_a_kind,
+                            row_a_style,
+                            row_has_content,
+                            inherited_a,
+                            row_b_y,
+                            fmts_json,
+                        ]));
+                        row_a_val = Value::Null;
+                        row_a_kind = String::new();
+                        row_b_y = vec![Value::Null; 24];
+                    }
+                    b"c" if in_cell => {
+                        in_cell = false;
+                        in_v = false;
+                        in_f = false;
+                        in_is = false;
+                        in_rph = false;
+                        in_t = false;
+                        if has_f && f_type == "shared" && !f_text.is_empty() {
+                            let coord = format!("{}{}", column(cell_col), row_counter);
+                            shared.insert(f_si.clone(), (coord, f_text.clone()));
+                        }
+                        if in_row {
+                            let val = if has_f {
+                                if f_type == "shared" {
+                                    if !f_text.is_empty() {
+                                        json!(format!("={}", f_text))
+                                    } else if let Some((origin, text)) = shared.get(&f_si) {
+                                        let coord = format!("{}{}", column(cell_col), row_counter);
+                                        json!(format!("={}", translate(text, origin, &coord)?))
+                                    } else {
+                                        json!("=")
+                                    }
+                                } else {
+                                    json!(format!("={}", f_text))
+                                }
+                            } else {
+                                scalar_from_xml(&cell_kind, &v_text, &is_text, &strings)?
+                            };
+                            let non_empty = !val.is_null() && val.as_str() != Some("");
+                            if non_empty {
+                                row_has_content = true;
+                            }
+                            if cell_col == 1 {
+                                row_a_val = val;
+                                row_a_kind = if has_f {
+                                    "f".to_string()
+                                } else {
+                                    cell_kind.clone()
+                                };
+                                row_a_style = cell_style;
+                            } else if (2..=25).contains(&cell_col) {
+                                row_b_y[(cell_col - 2) as usize] = val;
+                            }
+                        }
+                    }
+                    b"v" => in_v = false,
+                    b"f" => in_f = false,
+                    b"is" => {
+                        in_is = false;
+                        in_rph = false;
+                        in_t = false;
+                    }
+                    b"rPh" => in_rph = false,
+                    b"t" => in_t = false,
+                    _ => {}
+                },
+                ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) if in_cell => {
+                    if in_v {
+                        decode_xml_text(&mut v_text, &ev, &reader)?;
+                    } else if in_f {
+                        decode_xml_text(&mut f_text, &ev, &reader)?;
+                    } else if in_t {
+                        decode_xml_text(&mut is_text, &ev, &reader)?;
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        out_sheets.insert(
+            sheet_name.to_string(),
+            json!({
+                "max_row": max_row,
+                "rows": emitted_rows,
+                "final_a_style": inherited_a,
+                "final_styles": inherited_b_y.as_slice(),
+            }),
+        );
+    }
+    Ok(json!({
+        "epoch1904": epoch1904,
+        "sheetnames": sheetnames,
+        "format_ids": format_ids,
+        "custom_formats": custom_formats,
+        "sheets": out_sheets,
+    }))
+}
+
+fn scan_transaction(payload: &Value) -> Result<Value> {
+    let path = payload["path"].as_str().ok_or("missing path")?;
+    let sheet_name = payload["sheet"].as_str().ok_or("missing sheet")?;
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let (descriptors, epoch1904) = paths(&mut zip)?;
+    let (format_ids, custom_formats) = stream_style_formats(&mut zip)?;
+    let strings = stream_shared_strings(&mut zip)?;
+    let mut target_part: Option<String> = None;
+    for descriptor in descriptors.as_array().unwrap() {
+        if descriptor["name"].as_str() == Some(sheet_name) {
+            target_part = descriptor["path"].as_str().map(str::to_string);
+            break;
+        }
+    }
+    let Some(part) = target_part else {
+        return Ok(json!({"sheet_missing": true}));
+    };
+    let member = zip.by_name(&part).map_err(|_| "工作表部件缺失")?;
+    let mut reader = Reader::from_reader(BufReader::with_capacity(65536, member));
+    let mut buf = Vec::with_capacity(4096);
+    let mut shared: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut row_counter: u32 = 0;
+    let mut col_counter: u32 = 0;
+    let mut in_sheet_data = false;
+    let mut in_row = false;
+    let mut in_cell = false;
+    let mut cell_col: u32 = 0;
+    let mut cell_style: u32 = 0;
+    let mut cell_kind = String::new();
+    let mut in_v = false;
+    let mut in_f = false;
+    let mut has_f = false;
+    let mut f_type = String::new();
+    let mut f_si = String::new();
+    let mut in_is = false;
+    let mut in_rph = false;
+    let mut in_t = false;
+    let mut v_text = String::new();
+    let mut f_text = String::new();
+    let mut is_text = String::new();
+    let mut row_cells: Vec<Value> = Vec::new();
+    let mut rows_out: Vec<Value> = Vec::new();
+
+    loop {
+        buf.clear();
+        let ev = reader.read_event_into(&mut buf)?;
+        match ev {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(ev, Event::Empty(_));
+                match e.local_name().as_ref() {
+                    b"sheetData" => in_sheet_data = !is_empty,
+                    b"row" if in_sheet_data => {
+                        let mut parsed_r = None;
+                        for a in e.attributes() {
+                            let a = a?;
+                            if a.key.as_ref() == b"r" {
+                                parsed_r = Some(std::str::from_utf8(&a.value)?.parse::<u32>()?);
+                                break;
+                            }
+                        }
+                        row_counter = parsed_r.unwrap_or(row_counter + 1);
+                        col_counter = 0;
+                        if !is_empty {
+                            in_row = true;
+                            row_cells.clear();
+                        }
+                    }
+                    b"c" if in_sheet_data => {
+                        let mut parsed_pos = None;
+                        let mut style = 0u32;
+                        cell_kind.clear();
+                        for a in e.attributes() {
+                            let a = a?;
+                            match a.key.as_ref() {
+                                b"r" => {
+                                    parsed_pos = Some(position(std::str::from_utf8(&a.value)?)?);
+                                }
+                                b"t" => {
+                                    cell_kind.push_str(std::str::from_utf8(&a.value)?);
+                                }
+                                b"s" => {
+                                    style = std::str::from_utf8(&a.value)?.parse::<u32>()?;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let (_, c) = parsed_pos.unwrap_or((row_counter, col_counter + 1));
+                        col_counter = c;
+                        if is_empty {
+                            if in_row && (3..=15).contains(&c) {
+                                row_cells.push(json!([c, Value::Null, cell_kind, style]));
+                            }
+                        } else {
+                            in_cell = true;
+                            cell_col = c;
+                            cell_style = style;
+                            has_f = false;
+                            f_type.clear();
+                            f_si.clear();
+                            v_text.clear();
+                            f_text.clear();
+                            is_text.clear();
+                        }
+                    }
+                    b"v" if in_cell && !is_empty => in_v = true,
+                    b"f" if in_cell => {
+                        has_f = true;
+                        f_type.clear();
+                        f_si.clear();
+                        for a in e.attributes() {
+                            let a = a?;
+                            match a.key.as_ref() {
+                                b"t" => {
+                                    f_type = std::str::from_utf8(&a.value)?.to_string();
+                                }
+                                b"si" => {
+                                    f_si = std::str::from_utf8(&a.value)?.to_string();
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !is_empty {
+                            in_f = true;
+                        }
+                    }
+                    b"is" if in_cell && !is_empty => in_is = true,
+                    b"rPh" if in_is && !is_empty => in_rph = true,
+                    b"t" if in_is && !in_rph && !is_empty => in_t = true,
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => match e.local_name().as_ref() {
+                b"sheetData" => in_sheet_data = false,
+                b"row" if in_row => {
+                    in_row = false;
+                    if !row_cells.is_empty() {
+                        rows_out.push(json!([row_counter, std::mem::take(&mut row_cells)]));
+                    }
+                }
+                b"c" if in_cell => {
+                    in_cell = false;
+                    in_v = false;
+                    in_f = false;
+                    in_is = false;
+                    in_rph = false;
+                    in_t = false;
+                    if has_f && f_type == "shared" && !f_text.is_empty() {
+                        let coord = format!("{}{}", column(cell_col), row_counter);
+                        shared.insert(f_si.clone(), (coord, f_text.clone()));
+                    }
+                    if in_row && (3..=15).contains(&cell_col) {
+                        let cached = scalar_from_xml(&cell_kind, &v_text, &is_text, &strings)?;
+                        if has_f {
+                            if matches!(f_type.as_str(), "array" | "dataTable") {
+                                row_cells.push(json!([
+                                    cell_col,
+                                    Value::Null,
+                                    "f_complex",
+                                    cell_style,
+                                    cached,
+                                    cell_kind,
+                                ]));
+                            } else {
+                                let fval = if f_type == "shared" {
+                                    if !f_text.is_empty() {
+                                        format!("={}", f_text)
+                                    } else if let Some((origin, text)) = shared.get(&f_si) {
+                                        let coord = format!("{}{}", column(cell_col), row_counter);
+                                        format!("={}", translate(text, origin, &coord)?)
+                                    } else {
+                                        "=".to_string()
+                                    }
+                                } else {
+                                    format!("={}", f_text)
+                                };
+                                row_cells.push(json!([
+                                    cell_col,
+                                    fval,
+                                    "f",
+                                    cell_style,
+                                    cached,
+                                    cell_kind,
+                                ]));
+                            }
+                        } else {
+                            row_cells.push(json!([cell_col, cached, cell_kind, cell_style]));
+                        }
+                    }
+                }
+                b"v" => in_v = false,
+                b"f" => in_f = false,
+                b"is" => {
+                    in_is = false;
+                    in_rph = false;
+                    in_t = false;
+                }
+                b"rPh" => in_rph = false,
+                b"t" => in_t = false,
+                _ => {}
+            },
+            ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) if in_cell => {
+                if in_v {
+                    decode_xml_text(&mut v_text, &ev, &reader)?;
+                } else if in_f {
+                    decode_xml_text(&mut f_text, &ev, &reader)?;
+                } else if in_t {
+                    decode_xml_text(&mut is_text, &ev, &reader)?;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(json!({
+        "epoch1904": epoch1904,
+        "format_ids": format_ids,
+        "custom_formats": custom_formats,
+        "rows": rows_out,
+    }))
+}
+
 pub fn execute(payload: &Value) -> Result<Value> {
     match payload["action"].as_str().unwrap_or("") {
-        "capabilities" => Ok(json!({"transaction":true,"inspection":true,"patch_package":true})),
+        "capabilities" => Ok(json!({"transaction":true,"inspection":true,"patch_package":true,"read_snapshots":true,"scan_spot":true,"scan_transaction":true,"row_heights":true})),
         "fingerprint" => {
             transaction::fingerprint(Path::new(payload["path"].as_str().ok_or("missing path")?))
         }
@@ -966,6 +2223,9 @@ pub fn execute(payload: &Value) -> Result<Value> {
             Ok(json!({"sheets":paths,"epoch1904":epoch}))
         }
         "inspect" => inspect(payload),
+        "read_snapshots" => read_snapshots(payload),
+        "scan_spot" => scan_spot(payload),
+        "scan_transaction" => scan_transaction(payload),
         "patch_sparse_xml" => Ok(
             json!({"xml":sparse(payload["xml"].as_str().ok_or("missing xml")?,&payload["changes"])?}),
         ),
@@ -984,5 +2244,115 @@ pub fn execute(payload: &Value) -> Result<Value> {
         "patch_package" => patch_package(payload),
         "verify_package" => verify_package(payload),
         other => Err(format!("unknown workbook action: {}", other).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_xlsxwriter::{Format, Formula, Workbook};
+
+    #[test]
+    fn read_snapshots_streams_selected_rows_and_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("snap.xlsx");
+        let mut book = Workbook::new();
+        let ws = book.add_worksheet();
+        ws.set_name("整合数据").unwrap();
+        let fmt = Format::new().set_num_format("0.00");
+        ws.write_string(0, 0, "日期").unwrap();
+        ws.write_string(0, 1, "电价").unwrap();
+        for r in 1..=200 {
+            ws.write_string(r, 0, format!("2026-01-{:02}", (r % 28) + 1)).unwrap();
+            ws.write_number_with_format(r, 1, r as f64 * 1.5, &fmt).unwrap();
+        }
+        book.save(&file).unwrap();
+
+        let res = read_snapshots(&json!({
+            "path": file.to_string_lossy(),
+            "sheets": { "整合数据": [1, 2, 201] }
+        }))
+        .unwrap();
+        let rows = res["sheets"]["整合数据"].as_object().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows["1"][0][1], "日期");
+        assert_eq!(rows["1"][1][1], "电价");
+        assert_eq!(rows["2"][1][1], 1.5);
+        assert_eq!(rows["201"][1][1], 300.0);
+        let style_idx = rows["201"][1][3].as_u64().unwrap() as usize;
+        let fid = res["format_ids"][style_idx].as_u64().unwrap();
+        assert!(fid == 2 || res["custom_formats"][fid.to_string()] == "0.00");
+    }
+
+    #[test]
+    fn scan_spot_and_scan_transaction_stream_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let spot_file = dir.path().join("spot.xlsx");
+        let mut book = Workbook::new();
+        let ws = book.add_worksheet();
+        ws.set_name("日前价格").unwrap();
+        let date_fmt = Format::new().set_num_format("yyyy/mm/dd");
+        let price_fmt = Format::new().set_num_format("0.0000");
+        ws.write_string(0, 0, "日期").unwrap();
+        ws.write_number_with_format(1, 0, 46300.0, &date_fmt).unwrap();
+        for c in 1..=24u16 {
+            ws.write_number_with_format(1, c, c as f64 * 10.0, &price_fmt).unwrap();
+        }
+        ws.write_string(2, 26, "tail-note").unwrap();
+        book.save(&spot_file).unwrap();
+
+        let res = scan_spot(&json!({
+            "path": spot_file.to_string_lossy(),
+            "sheets": ["日前价格", "实时价格"]
+        }))
+        .unwrap();
+        let sheet = &res["sheets"]["日前价格"];
+        assert_eq!(sheet["max_row"], 3);
+        let rows = sheet["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], 2);
+        assert_eq!(rows[0][1], 46300);
+        assert_eq!(rows[0][4], true);
+        assert_eq!(rows[0][6][0], 10);
+        assert_eq!(rows[1][0], 3);
+        assert_eq!(rows[1][4], true);
+
+        let tx_file = dir.path().join("tx.xlsx");
+        let mut tx = Workbook::new();
+        let tws = tx.add_worksheet();
+        tws.set_name("交易系统信息收集表").unwrap();
+        tws.write_number_with_format(0, 2, 46300.0, &date_fmt).unwrap();
+        tws.write_string(0, 3, "统调").unwrap();
+        tws.write_formula(0, 4, Formula::new("=1+2").set_result("3")).unwrap();
+        tws.write_number(0, 9, 46297.0).unwrap();
+        tws.write_string(0, 10, "统调").unwrap();
+        tx.save(&tx_file).unwrap();
+
+        let tx_res = scan_transaction(&json!({
+            "path": tx_file.to_string_lossy(),
+            "sheet": "交易系统信息收集表"
+        }))
+        .unwrap();
+        let tx_rows = tx_res["rows"].as_array().unwrap();
+        assert_eq!(tx_rows.len(), 1);
+        assert_eq!(tx_rows[0][0], 1);
+        let cells = tx_rows[0][1].as_array().unwrap();
+        let e_cell = cells.iter().find(|c| c[0] == 5).unwrap();
+        assert_eq!(e_cell[1], "=1+2");
+        assert_eq!(e_cell[2], "f");
+        assert_eq!(e_cell[4], 3);
+
+        let snap_data_only = read_snapshots(&json!({
+            "path": tx_file.to_string_lossy(),
+            "sheets": { "交易系统信息收集表": [1] },
+            "data_only": true,
+            "max_col": 15
+        }))
+        .unwrap();
+        let snap_cells = snap_data_only["sheets"]["交易系统信息收集表"]["1"]
+            .as_array()
+            .unwrap();
+        let snap_e = snap_cells.iter().find(|c| c[0] == 5).unwrap();
+        assert_eq!(snap_e[1], 3);
     }
 }

@@ -186,7 +186,7 @@ def _compare_previous_day(report, previous):
     previous_market = previous.get("market_cards") or []
     dates = [report["report_date_label"], previous["report_date_label"]]
     result = None
-    if backend_mode() != "python":
+    if backend_mode() == "rust":
         result = invoke("market_payload", "day_comparisons", dict(
             cards=_comparison_inputs(cards), previous_cards=_comparison_inputs(previous["cards"]),
             market=_comparison_inputs(market), previous_market=_comparison_inputs(previous_market),
@@ -276,7 +276,7 @@ def _adopt_realtime_detail_source(
 def _check_realtime_detail_totals(
     detail_report: dict[str, Any], unit_rows: list[dict[str, Any]],
 ) -> tuple[float, float]:
-    if backend_mode() != "python":
+    if backend_mode() == "rust":
         result = invoke("market_payload", "realtime_totals", {
             "cards": _comparison_inputs(detail_report.get("realtime", {}).get("cards", [])),
             "units": [row.get("realtime") for row in unit_rows],
@@ -378,6 +378,8 @@ def run_pipeline(
         company_clearing_xlsx_path,
         realtime_day_ahead_path=realtime_detail_xlsx_path,
     )
+    for warning in report.get("warnings", []):
+        progress(warning)
     realtime_energy_source = report.get("realtime_energy_comparison_source_path")
     if realtime_energy_source:
         progress(f"实时电能指标的同日日前对比来源：{realtime_energy_source}")
@@ -413,6 +415,8 @@ def run_pipeline(
         comparison_report = parse_day_ahead_comparison_workbook(
             comparison_clearing_xlsx_path
         )
+        for warning in comparison_report.get("warnings", []):
+            progress(warning)
         detected_comparison_date = date.fromisoformat(comparison_report["report_date"])
         if detected_comparison_date != comparison_date:
             raise ValueError(
@@ -444,6 +448,8 @@ def run_pipeline(
             f"{len(missing_realtime_rows)} 台机组缺少实时出清电量。"
         )
     detail_report = parse_daily_report_workbook(realtime_detail_xlsx_path)
+    for warning in detail_report.get("warnings", []):
+        progress(warning)
     if date.fromisoformat(detail_report["report_date"]) != realtime_market_date:
         raise ValueError(
             f"D-2 收益表日期为 {detail_report['report_date']}，应为 {realtime_market_date.isoformat()}。"

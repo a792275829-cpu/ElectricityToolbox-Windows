@@ -36,8 +36,9 @@ class DesktopUIRpcTests(unittest.TestCase):
     def test_bootstrap_and_navigation_save(self) -> None:
         boot = self.service.call("ui.bootstrap", {})
         ids = {tool["id"] for tool in boot["catalog"]}
-        self.assertEqual(len(ids), 16)
+        self.assertEqual(len(ids), 17)
         self.assertIn("online-energy", ids)
+        self.assertIn("power-adjust", ids)
         self.assertIn("wps-writer", ids)
         self.assertIn("initial", boot)
         self.assertIn("directories", boot)

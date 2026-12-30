@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import copy
 import json
 import math
 import os
@@ -749,12 +750,28 @@ def build_company_blocks(detail_rows: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def write_summary_sheet(ws, detail_rows: list[dict[str, Any]]) -> None:
+    _write_blocks(ws, build_company_blocks(detail_rows))
+
+
+def _write_blocks(ws, blocks, *, native=False):
     title_fill = PatternFill("solid", fgColor="EDEDED")
     header_fill = PatternFill("solid", fgColor="F6F6F6")
     thin = Side(style="thin", color="000000")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    blocks = build_company_blocks(detail_rows)
+    # Register the data style once. The existing Python writer also reuses it.
+    prototype = openpyxl.cell.cell.Cell(ws, row=1, column=1)
+    prototype.alignment = Alignment(horizontal="center", vertical="center")
+    prototype.border = border
+    bodies = None
+    if native and blocks and all(
+            value is None or (type(value) in (int, float) and abs(value) < 2 ** 53)
+            for block in blocks for row in block["rows"] for value in row):
+        bodies = invoke("market_payload", "online_energy_rows", {
+            "style": prototype.style_id, "blocks": [block["rows"] for block in blocks],
+        })
+        if bodies is not None and (len(bodies) != len(blocks) or any(len(b) != 24 for b in bodies)):
+            raise ValueError("上网电量汇总的机组分组或小时数不匹配")
     current_row = 1
     max_columns = max((len(block["units"]) for block in blocks), default=1)
 
@@ -785,17 +802,66 @@ def write_summary_sheet(ws, detail_rows: list[dict[str, Any]]) -> None:
             cell.border = border
 
         current_row += 1
-        for values in block["rows"]:
-            for col, value in enumerate(values, start=1):
-                cell = ws.cell(current_row, col, value)
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-                cell.border = border
-            current_row += 1
+        if bodies is not None:
+            # Reserve the correct worksheet dimension without allocating 24 rows.
+            ws.cell(current_row + 23, unit_count)
+            current_row += 24
+        else:
+            for values in block["rows"]:
+                for col, value in enumerate(values, start=1):
+                    ws.cell(current_row, col, value)._style = copy(prototype._style)
+                current_row += 1
 
         current_row += 1
 
     for col in range(1, max_columns + 1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(col)].width = 12
+    return bodies
+
+
+class _SummaryDocument:
+    """Write native rows between openpyxl headers in a single-sheet package."""
+
+    def __init__(self, book, bodies):
+        self.book = book
+        self.bodies = bodies
+
+    def save(self, path):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
+        from openpyxl.worksheet._writer import WorksheetWriter
+        from openpyxl.writer.excel import ExcelWriter
+        from openpyxl.xml.functions import fromstring
+        bodies = self.bodies
+
+        class SummaryWriter(WorksheetWriter):
+            def write_rows(self):
+                xf = self.xf.send(True)
+                with xf.element("sheetData"):
+                    for number, row in self.rows():
+                        block, offset = divmod(number - 1, 27)
+                        if offset > 1:
+                            continue
+                        self.write_row(xf, row, number)
+                        if offset == 1:
+                            for xml in bodies[block]:
+                                xf.write(fromstring(xml))
+                self.xf.send(None)
+
+        class SummaryArchive(ExcelWriter):
+            def write_worksheet(self, ws):
+                ws._drawing = SpreadsheetDrawing()
+                writer = SummaryWriter(ws)
+                try:
+                    writer.write()
+                    ws._rels = writer._rels
+                    self._archive.write(writer.out, ws.path[1:])
+                    self.manifest.append(ws)
+                finally:
+                    writer.cleanup()
+
+        with ZipFile(path, "w", ZIP_DEFLATED, allowZip64=True) as archive:
+            SummaryArchive(self.book, archive).write_data()
 
 
 def save_excel(run_date: str, detail_rows: list[dict[str, Any]], output_dir: Path) -> Path:
@@ -805,14 +871,16 @@ def save_excel(run_date: str, detail_rows: list[dict[str, Any]], output_dir: Pat
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "汇总"
-    write_summary_sheet(ws, detail_rows)
+    from toolbox_native_excel import backend_mode
+    bodies = _write_blocks(ws, build_company_blocks(detail_rows), native=backend_mode() != "python")
+    document = wb if bodies is None else _SummaryDocument(wb, bodies)
 
     try:
-        save_office_atomic(wb, path)
+        save_office_atomic(document, path)
         return path
     except PermissionError:
         fallback = output_dir / f"上网电量汇总_{run_date}_{datetime.now().strftime('%H%M%S')}.xlsx"
-        save_office_atomic(wb, fallback)
+        save_office_atomic(document, fallback)
         return fallback
 
 

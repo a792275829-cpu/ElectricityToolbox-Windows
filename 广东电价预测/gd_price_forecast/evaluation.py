@@ -50,11 +50,31 @@ def _evaluate_predictions_python(
 
 def make_date_splits(identity, holdout_days=14, validation_days=7, n_splits=3):
     from .data import _invoke_forecast as invoke
-    result = invoke("forecast", "splits", {"dates": pd.to_datetime(identity["日期"]).dt.strftime("%Y-%m-%d").tolist(),
+    from toolbox_native_domain import backend_mode
+    if backend_mode() == "python":
+        return _make_date_splits_python(identity, holdout_days, validation_days, n_splits)
+    # Fold boundaries are daily. Return only day indices over IPC and expand
+    # them against the original order, including shuffled or incomplete days.
+    dates = pd.to_datetime(identity["日期"])
+    compact = not dates.hasnans and dates.dt.tz is None and dates.dt.normalize().equals(dates)
+    if compact:
+        codes, unique = pd.factorize(dates, sort=True)
+        keys = unique.strftime("%Y-%m-%d").tolist()
+    else:
+        keys = dates.dt.strftime("%Y-%m-%d").tolist()
+    result = invoke("forecast", "splits", {"dates": keys,
         "holdout_days": holdout_days, "validation_days": validation_days, "n_splits": n_splits})
     if result is None:
         return _make_date_splits_python(identity, holdout_days, validation_days, n_splits)
-    return [(np.array(a, dtype=np.intp), np.array(b, dtype=np.intp)) for a, b in result["folds"]], np.array(result["holdout"], dtype=np.intp)
+
+    def rows(indices):
+        if not compact:
+            return np.asarray(indices, dtype=np.intp)
+        selected = np.zeros(len(keys), dtype=bool)
+        selected[indices] = True
+        return np.flatnonzero(selected[codes])
+
+    return [(rows(a), rows(b)) for a, b in result["folds"]], rows(result["holdout"])
 
 
 def evaluate_predictions(y_true, y_pred, identity):

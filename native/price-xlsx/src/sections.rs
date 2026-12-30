@@ -4,6 +4,7 @@ mod ocr;
 mod radial;
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
+use calamine::{open_workbook, Reader as CalamineReader, Xlsx};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -34,20 +35,34 @@ fn s(v: &Value) -> String {
 fn sub(pattern: &str, replacement: &str, input: &str) -> String {
     regex(pattern).replace_all(input, replacement).into_owned()
 }
+fn re_voltage() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)([0-9]+)\s*[_-]?\s*k\s*v").unwrap())
+}
+fn re_time_header() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d{2}:\d{2}$").unwrap())
+}
 fn price_name(v: &Value) -> String {
+    static RE_OTHER: OnceLock<Regex> = OnceLock::new();
+    static RE_P500: OnceLock<Regex> = OnceLock::new();
+    static RE_500: OnceLock<Regex> = OnceLock::new();
+    static RE_220: OnceLock<Regex> = OnceLock::new();
+    static RE_HASH: OnceLock<Regex> = OnceLock::new();
+    static RE_BUS: OnceLock<Regex> = OnceLock::new();
     let mut t = s(v);
-    t = sub(r"^其他", "", &t);
+    t = RE_OTHER.get_or_init(|| Regex::new(r"^其他").unwrap()).replace_all(&t, "").into_owned();
     for x in ["开关站", "换流站", "站", "变"] {
         t = t.replace(x, "");
     }
-    for p in [
-        r"(?i)\(500kV\)",
-        r"(?i)500\s*kV.*$",
-        r"(?i)220\s*kV.*$",
-        r"#.*$",
-        r"\d+母$",
+    for re in [
+        RE_P500.get_or_init(|| Regex::new(r"(?i)\(500kV\)").unwrap()),
+        RE_500.get_or_init(|| Regex::new(r"(?i)500\s*kV.*$").unwrap()),
+        RE_220.get_or_init(|| Regex::new(r"(?i)220\s*kV.*$").unwrap()),
+        RE_HASH.get_or_init(|| Regex::new(r"#.*$").unwrap()),
+        RE_BUS.get_or_init(|| Regex::new(r"\d+母$").unwrap()),
     ] {
-        t = sub(p, "", &t);
+        t = re.replace_all(&t, "").into_owned();
     }
     t.trim().into()
 }
@@ -55,14 +70,27 @@ fn node_key(v: &Value) -> String {
     let t = price_name(v).trim_end_matches(['.', '。', ' ']).to_string();
     sub(r"电厂$", "厂", &sub(r"核电厂$", "核电", &t))
 }
+fn node_voltage(raw: &str) -> Option<u64> {
+    re_voltage()
+        .captures_iter(raw)
+        .last()
+        .and_then(|c| c[1].parse::<u64>().ok())
+}
 fn node_name(v: &Value) -> String {
-    let t = sub(r"\s*#\d+[A-Za-z]?\s*$", "", &s(v));
-    let t = sub(
-        r"(?i)((?:500|220)\s*[_-]?\s*k\s*v)\d+[A-Za-z]?\s*$",
-        "$1",
-        t.trim(),
-    );
-    sub(r"(?i)(500|220)\s*[_-]?\s*k\s*v", "${1}kV", t.trim())
+    static RE_HASH: OnceLock<Regex> = OnceLock::new();
+    static RE_BRANCH: OnceLock<Regex> = OnceLock::new();
+    static RE_KV: OnceLock<Regex> = OnceLock::new();
+    let t = RE_HASH
+        .get_or_init(|| Regex::new(r"\s*#\d+[A-Za-z]?\s*$").unwrap())
+        .replace_all(&s(v), "")
+        .into_owned();
+    let t = RE_BRANCH
+        .get_or_init(|| Regex::new(r"(?i)((?:500|220)\s*[_-]?\s*k\s*v)\d+[A-Za-z]?\s*$").unwrap())
+        .replace_all(t.trim(), "$1")
+        .into_owned();
+    RE_KV
+        .get_or_init(|| Regex::new(r"(?i)(500|220)\s*[_-]?\s*k\s*v").unwrap())
+        .replace_all(t.trim(), "${1}kV")
         .trim()
         .into()
 }
@@ -162,6 +190,10 @@ impl TopologyMatcher {
         if let Some(found) = self.cache.get(&raw) {
             return found.clone();
         }
+        if !matches!(node_voltage(&raw), None | Some(500)) {
+            self.cache.insert(raw, None);
+            return None;
+        }
         let found = self.exact.get(&price_name(value)).cloned().or_else(|| {
             self.ordered
                 .iter()
@@ -235,7 +267,7 @@ fn dedupe(p: &Value) -> Result<Value> {
         .as_array()
         .map(|nodes| TopologyMatcher::new(nodes));
     let mut seen = HashSet::new();
-    let mut groups: Vec<(String, Value, Vec<Value>)> = vec![];
+    let mut groups: Vec<(String, Value, Vec<Value>, bool)> = vec![];
     let mut group_keys: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut sheets = vec![];
     let mut kept = 0;
@@ -261,17 +293,23 @@ fn dedupe(p: &Value) -> Result<Value> {
                     headers = Some(sheet["headers"].clone());
                     title = s(&sheet["name"]);
                 }
+                let is_500kv = node_voltage(&text(name)) == Some(500);
                 let k = (n.clone(), key(item));
                 if let Some(&i) = group_keys.get(&k) {
-                    groups[i].2.push(prices);
+                    if is_500kv && !groups[i].3 {
+                        groups[i].2 = vec![prices];
+                        groups[i].3 = true;
+                    } else if is_500kv == groups[i].3 {
+                        groups[i].2.push(prices);
+                    }
                     removed += 1;
                 } else {
                     group_keys.insert(k, groups.len());
-                    groups.push((n, item.clone(), vec![prices]));
+                    groups.push((n, item.clone(), vec![prices], is_500kv));
                     kept += 1;
                 }
             } else {
-                if !regex(r"(?i)500\s*[_-]?\s*k\s*v").is_match(&text(name)) {
+                if node_voltage(&text(name)) != Some(500) {
                     removed += 1;
                     continue;
                 }
@@ -292,7 +330,7 @@ fn dedupe(p: &Value) -> Result<Value> {
     }
     if !groups.is_empty() {
         let mut rows = vec![];
-        for (n, item, prices) in groups {
+        for (n, item, prices, _) in groups {
             let mut row = vec![json!(n), item];
             row.extend(mean(&prices)?.as_array().unwrap().clone());
             rows.push(json!(row));
@@ -300,6 +338,188 @@ fn dedupe(p: &Value) -> Result<Value> {
         sheets.push(json!({"name":title,"headers":headers,"rows":rows}));
     }
     Ok(json!({"sheets":sheets,"kept":kept,"removed":removed}))
+}
+
+fn cell_is_empty(cell: &calamine::Data) -> bool {
+    match cell {
+        calamine::Data::Empty => true,
+        calamine::Data::String(s) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn dedupe_workbook(p: &Value) -> Result<Value> {
+    let path = p["path"].as_str().ok_or("missing path")?;
+    let mut book: Xlsx<_> = open_workbook(path)?;
+    let sheet_names = book.sheet_names().to_vec();
+    let time_re = re_time_header();
+    let mut matcher = p["nodes"]
+        .as_array()
+        .map(|nodes| TopologyMatcher::new(nodes));
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    let mut groups: Vec<(String, Value, Vec<Value>, bool)> = vec![];
+    let mut group_keys: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut sheets = vec![];
+    let mut kept = 0usize;
+    let mut removed = 0usize;
+    let mut headers: Option<Vec<String>> = None;
+    let mut title = String::new();
+    let mut raw_rows: usize = 0;
+    let mut processed_sheets: usize = 0;
+
+    fn get_cell(row: &[calamine::Data], col: usize, offset: usize) -> Option<&calamine::Data> {
+        col.checked_sub(offset).and_then(|i| row.get(i))
+    }
+
+    for name in &sheet_names {
+        let range = book.worksheet_range(name)?;
+        if let Some((_, _)) = range.start() {
+            if let Some((end_r, _)) = range.end() {
+                raw_rows += end_r as usize;
+            }
+        }
+        let Some((row_offset, col_offset)) = range.start() else {
+            continue;
+        };
+        if row_offset > 0 {
+            continue;
+        }
+        let col_offset = col_offset as usize;
+        let mut rows_iter = range.rows();
+        let Some(header_row) = rows_iter.next() else {
+            continue;
+        };
+        let mut header_vals = vec![Value::Null; col_offset];
+        for cell in header_row {
+            header_vals.push(
+                crate::cell_value(cell).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+            );
+        }
+        let cleaned: Vec<String> = header_vals.iter().map(s).collect();
+        let Some(node_col) = cleaned.iter().position(|h| h == "节点名称") else {
+            continue;
+        };
+        let Some(item_col) = cleaned.iter().position(|h| h == "数据项") else {
+            continue;
+        };
+        let mut time_cols = Vec::new();
+        let mut time_headers: Vec<String> = Vec::new();
+        for (idx, h) in cleaned.iter().enumerate() {
+            if time_re.is_match(h) {
+                time_cols.push(idx);
+                time_headers.push(h.clone());
+            }
+        }
+        if time_cols.is_empty() {
+            continue;
+        }
+        processed_sheets += 1;
+        let mut output = vec![];
+        for raw_row in rows_iter {
+            let node_cell = get_cell(raw_row, node_col, col_offset);
+            let node_val = match node_cell {
+                Some(c) => crate::cell_value(c)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+                None => Value::Null,
+            };
+            if node_val.is_null() || s(&node_val).is_empty() {
+                if raw_row.iter().all(cell_is_empty) {
+                    continue;
+                }
+            }
+            if let Some(matcher) = &mut matcher {
+                let Some(n) = matcher.matching(&node_val) else {
+                    removed += 1;
+                    continue;
+                };
+                if let Some(h) = &headers {
+                    if h != &time_headers {
+                        return Err("包含拓扑节点的工作表分时时间列不一致，无法合并".into());
+                    }
+                } else {
+                    headers = Some(time_headers.clone());
+                    title = name.clone();
+                }
+                let item = match get_cell(raw_row, item_col, col_offset) {
+                    Some(c) => crate::cell_value(c)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+                    None => Value::Null,
+                };
+                let mut price_vec = Vec::with_capacity(time_cols.len());
+                for &tc in &time_cols {
+                    let v = match get_cell(raw_row, tc, col_offset) {
+                        Some(c) => crate::cell_value(c)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+                        None => Value::Null,
+                    };
+                    price_vec.push(v);
+                }
+                let prices = Value::Array(price_vec);
+                let is_500kv = node_voltage(&text(&node_val)) == Some(500);
+                let k = (n.clone(), key(&item));
+                if let Some(&i) = group_keys.get(&k) {
+                    if is_500kv && !groups[i].3 {
+                        groups[i].2 = vec![prices];
+                        groups[i].3 = true;
+                    } else if is_500kv == groups[i].3 {
+                        groups[i].2.push(prices);
+                    }
+                    removed += 1;
+                } else {
+                    group_keys.insert(k, groups.len());
+                    groups.push((n, item, vec![prices], is_500kv));
+                    kept += 1;
+                }
+            } else {
+                if node_voltage(&text(&node_val)) != Some(500) {
+                    removed += 1;
+                    continue;
+                }
+                let item = match get_cell(raw_row, item_col, col_offset) {
+                    Some(c) => crate::cell_value(c)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+                    None => Value::Null,
+                };
+                let mut full_row = Vec::with_capacity(2 + time_cols.len());
+                full_row.push(json!(node_name(&node_val)));
+                full_row.push(item);
+                for &tc in &time_cols {
+                    let v = match get_cell(raw_row, tc, col_offset) {
+                        Some(c) => crate::cell_value(c)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+                        None => Value::Null,
+                    };
+                    full_row.push(v);
+                }
+                let k: Vec<_> = full_row[1..].iter().map(key).collect();
+                if !seen.insert(k) {
+                    removed += 1;
+                    continue;
+                }
+                output.push(Value::Array(full_row));
+                kept += 1;
+            }
+        }
+        if !output.is_empty() {
+            sheets.push(json!({"name": name, "headers": time_headers, "rows": output}));
+        }
+    }
+    if !groups.is_empty() {
+        let mut rows = vec![];
+        for (n, item, prices, _) in groups {
+            let mut row = vec![json!(n), item];
+            row.extend(mean(&prices)?.as_array().unwrap().clone());
+            rows.push(json!(row));
+        }
+        sheets.push(json!({"name": title, "headers": headers, "rows": rows}));
+    }
+    Ok(json!({
+        "sheets": sheets,
+        "kept": kept,
+        "removed": removed,
+        "processed_sheets": processed_sheets,
+        "raw_stats": {"rows": raw_rows, "sheets": sheet_names.len()},
+    }))
 }
 fn match_indices(nodes: &[Value], rows: &[Value]) -> BTreeMap<String, usize> {
     let voltage = regex(r"(?i)([0-9]+)[_\s]*k\s*v");
@@ -346,7 +566,10 @@ fn matched<'a>(nodes: &[Value], rows: &'a [Value]) -> BTreeMap<String, &'a Value
 }
 fn windows(records: &[Value], times: &[Value]) -> String {
     let index: BTreeMap<_, _> = times.iter().enumerate().map(|(i, t)| (s(t), i)).collect();
-    let mut indexes: Vec<_> = records.iter().map(|r| index[&s(&r["time"])]).collect();
+    let mut indexes: Vec<_> = records
+        .iter()
+        .filter_map(|r| index.get(&s(&r["time"])).copied())
+        .collect();
     indexes.sort();
     if indexes.is_empty() {
         return String::new();
@@ -651,6 +874,7 @@ pub fn execute(p: &Value) -> Result<Value> {
         "topology" => topology(p["text"].as_str().ok_or("missing topology text")?),
         "classify" => classify(p),
         "dedupe" => dedupe(p),
+        "dedupe_workbook" => dedupe_workbook(p),
         "analyze" => analyze(p),
         "match_indices" => Ok(json!(match_indices(
             p["nodes"].as_array().ok_or("missing nodes")?,
@@ -666,5 +890,39 @@ pub fn execute(p: &Value) -> Result<Value> {
             p["time_headers"].as_array().ok_or("missing time headers")?,
         )),
         _ => Err("unknown sections action".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voltage_uses_final_label_and_prioritizes_500kv_in_dedupe() {
+        assert_eq!(node_voltage("广南站500kV_1母"), Some(500));
+        assert_eq!(node_voltage("500kV广南变220kV#1"), Some(220));
+        assert_eq!(node_voltage("1500kV站"), Some(1500));
+        assert_eq!(node_voltage("广南站"), None);
+
+        let payload = json!({
+            "nodes": ["广南"],
+            "sheets": [{
+                "name": "2026-12-21",
+                "headers": ["00:00", "00:15"],
+                "rows": [
+                    ["广南站", "节点电价", 100.0, 200.0],
+                    ["广南500kV_220kV", "节点电价", 999.0, 999.0],
+                    ["广南500kV_1母", "节点电价", 300.0, 400.0],
+                    ["广南500kV_2母", "节点电价", 320.0, 440.0],
+                ]
+            }]
+        });
+        let result = dedupe(&payload).unwrap();
+        assert_eq!(result["kept"], 1);
+        assert_eq!(result["removed"], 3);
+        let row = &result["sheets"][0]["rows"][0];
+        assert_eq!(row[0], "广南");
+        assert_eq!(row[2], 310.0);
+        assert_eq!(row[3], 420.0);
     }
 }

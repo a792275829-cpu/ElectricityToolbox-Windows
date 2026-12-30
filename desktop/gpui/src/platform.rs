@@ -127,13 +127,17 @@ impl SingleInstanceGuard {
         #[cfg(windows)]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+                FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
             };
             let wide = to_wide(OsStr::new(title));
             unsafe {
                 let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
                 if !hwnd.is_null() {
-                    ShowWindow(hwnd, SW_RESTORE);
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        ShowWindow(hwnd, SW_SHOW);
+                    }
                     SetForegroundWindow(hwnd);
                 }
             }
@@ -156,14 +160,100 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// Schedule a local file, directory, or URL to open with the system default handler.
-pub fn open_path_or_url(target: &str) -> Result<(), String> {
-    if target.trim().is_empty() || target.contains('\0') {
+const RELEASE_URL_PREFIXES: [&str; 2] = [
+    "https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases",
+    "https://github.com/a792275829-cpu/electricity_toolbox-Windows/releases",
+];
+
+const BLOCKED_LOCAL_EXTENSIONS: [&str; 21] = [
+    "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "js", "jse", "scr", "hta", "lnk",
+    "url", "pif", "wsf", "wsh", "reg", "msc", "cpl", "chm",
+];
+
+pub fn validate_release_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err("发布页面地址无效".into());
+    }
+    let Some(rest) = RELEASE_URL_PREFIXES
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))
+    else {
+        return Err("发布页面地址无效".into());
+    };
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return Err("发布页面地址无效".into());
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err("发布页面地址无效".into());
+    }
+    if rest
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err("发布页面地址无效".into());
+    }
+    Ok(())
+}
+
+pub fn validate_open_target(target: &str) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
         return Err("打开目标无效".into());
     }
+    let is_http = trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    if is_http {
+        if trimmed.chars().any(|c| c.is_whitespace()) {
+            return Err("打开链接格式无效".into());
+        }
+        return Ok(());
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("出于安全限制，不允许直接打开网络共享路径".into());
+    }
+    // Reject arbitrary URI schemes (e.g. file://, ms-msdt:, javascript:)
+    if let Some(colon) = trimmed.find(':') {
+        let is_windows_drive = colon == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic();
+        if !is_windows_drive {
+            return Err("不支持打开该类型的链接协议".into());
+        }
+    }
+    let stripped_path = trimmed.trim_end_matches(['.', ' ']);
+    if let Some(ext) = Path::new(stripped_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    {
+        if BLOCKED_LOCAL_EXTENSIONS.contains(&ext.as_str()) {
+            return Err("出于安全限制，不允许直接执行程序或脚本文件".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn open_release_url(url: &str) -> Result<(), String> {
+    validate_release_url(url)?;
+    open_path_or_url(url)
+}
+
+/// Schedule a local file, directory, or URL to open with the system default handler.
+pub fn open_path_or_url(target: &str) -> Result<(), String> {
+    validate_open_target(target)?;
     #[cfg(windows)]
     {
-        let target = to_wide(OsStr::new(target));
+        let target = to_wide(OsStr::new(target.trim()));
         std::thread::Builder::new()
             .name("toolbox-open-target".into())
             .spawn(move || open_shell_target(&target))
@@ -281,4 +371,42 @@ pub fn pick_directory(
 ) -> impl std::future::Future<Output = Option<PathBuf>> {
     let dialog = file_dialog(window, title, initial_dir, &[]);
     async move { dialog.pick_folder().await.map(|folder| folder.path().to_owned()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_url_validation_blocks_traversal_and_untrusted_hosts() {
+        assert!(validate_release_url(
+            "https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases/tag/v0.1.55"
+        )
+        .is_ok());
+        assert!(validate_release_url(
+            "https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases"
+        )
+        .is_ok());
+        assert!(validate_release_url(
+            "https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases/../../evil/repo"
+        )
+        .is_err());
+        assert!(validate_release_url(
+            "https://github.com/a792275829-cpu/ElectricityToolbox-Windows/releases-evil"
+        )
+        .is_err());
+        assert!(validate_release_url("https://evil.example.com/releases").is_err());
+        assert!(validate_release_url("ms-msdt:id").is_err());
+    }
+
+    #[test]
+    fn open_target_validation_blocks_executables_unc_and_non_http_schemes() {
+        assert!(validate_open_target(r"C:\Users\demo\report.xlsx").is_ok());
+        assert!(validate_open_target("https://example.com/docs").is_ok());
+        assert!(validate_open_target(r"C:\Users\demo\payload.exe").is_err());
+        assert!(validate_open_target(r"C:\Users\demo\run.ps1").is_err());
+        assert!(validate_open_target(r"\\attacker\share\doc.xlsx").is_err());
+        assert!(validate_open_target("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_open_target("ms-msdt:/id").is_err());
+    }
 }

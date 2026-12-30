@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT / '广东运行日报PDF解析'))
 from gd_pdf_tool import parser as p
 from toolbox_native_domain import invoke
 from test_daily_pdf_parser import sample_chart
+TOOLBOX_TEST_TAGS = ()
 
 class PdfNativeDomainTests(unittest.TestCase):
     def test_strict_domain_registered(self):
@@ -85,6 +86,19 @@ class PdfNativeDomainTests(unittest.TestCase):
                 expected = p._score_quote_chart_candidate(image)
             with patch.dict(os.environ, {'TOOLBOX_DOMAIN_BACKEND':'rust'}):
                 self.assertEqual(expected,p._score_quote_chart_candidate(image))
+
+    def test_candidate_transport_cleans_up_on_failure_and_keeps_small_crops_inline(self):
+        def fail(domain, action, payload):
+            raw = Path(payload["pixels_path"])
+            self.assertEqual(raw.stat().st_size, 600 * 300 * 3)
+            raise ValueError("injected")
+        with patch.object(p, "_invoke_native_domain", side_effect=fail) as native:
+            with self.assertRaisesRegex(p.ParseError, "injected"):
+                p._score_quote_chart_candidate(Image.new("RGB", (600, 300)))
+            self.assertFalse(Path(native.call_args.args[2]["pixels_path"]).exists())
+        with patch.object(p, "_invoke_native_domain", return_value=0.) as native:
+            p._score_quote_chart_candidate(Image.new("RGB", (100, 100)))
+            self.assertIsInstance(native.call_args.args[2]["pixels"], str)
 
     def test_native_errors_are_not_swallowed_by_pdf_engine_fallbacks(self):
         from types import SimpleNamespace

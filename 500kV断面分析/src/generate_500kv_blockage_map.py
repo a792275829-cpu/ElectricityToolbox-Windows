@@ -125,6 +125,7 @@ def _run_pipeline(
             analysis_path=analysis_result.output_path,
             output_path=html_path,
             analysis_data=analysis_result.data,
+            raw_stats=dedupe_result.raw_stats,
             processed_stats={"rows": dedupe_result.kept_rows, "sheets": len(dedupe_result.cleaned.worksheets)},
             threshold=threshold,
             maintenance_data=maintenance_data,

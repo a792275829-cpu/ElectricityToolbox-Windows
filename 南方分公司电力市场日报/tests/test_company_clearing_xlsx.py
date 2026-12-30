@@ -27,6 +27,8 @@ import openpyxl  # noqa: E402
 
 from gd_power_report import company_clearing_xlsx as MODULE  # noqa: E402
 from gd_power_report import workbook_reader  # noqa: E402
+from gd_power_report.print_tables import split_print_table_blocks  # noqa: E402
+from gd_power_report.report import _prepare_appendix_for_display  # noqa: E402
 
 
 def report_sheet(title: str = MODULE.SHEET_NAME):
@@ -802,6 +804,50 @@ class AppendixRangeTests(unittest.TestCase):
         sheet["A31"] = "合计"
         day_range, _ = MODULE._appendix_ranges(sheet)
         self.assertEqual(day_range, "A6:Q66")
+
+
+class NewTemplateTests(unittest.TestCase):
+    def test_wide_recap_preserves_notes_hours_and_visible_merge_geometry(self):
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "新"
+        workbook.create_sheet("新快报")
+        cells = {
+            "A2": date(2027, 1, 10), "A4": date(2027, 1, 10),
+            "A6": "南方分公司", "K6": "日前出清", "Q6": "当日合计", "U7": "盈亏",
+            "A8": "火电机组合计", "U8": 20,
+            "A30": "新能源", "M30": "日前全电量", "U31": "盈亏",
+            "A32": "分公司", "U32": 5, "B37": "1、测试备注。",
+            "A43": "时刻", "B43": "分公司火电", "A71": "合计",
+            "A73": date(2027, 1, 10), "A77": "分公司火电", "A85": "分公司新能源",
+        }
+        for coordinate, value in cells.items():
+            sheet[coordinate] = value
+        for hour in range(24):
+            sheet.cell(47 + hour, 1, f"{hour}:00")
+        sheet.merge_cells("A43:A46")
+        sheet.row_dimensions[45].hidden = True
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "※改新版-出清情况（分公司2026.12.23).xlsx"
+            workbook.save(source)
+            self.assertEqual(MODULE.infer_report_date(source), date(2027, 1, 10))
+            result = MODULE.parse_daily_report_workbook(source)
+        day = result["appendices"]["day_ahead"]
+        self.assertEqual((result["source_sheet"], result["realtime_date"]), ("新", "2027-01-10"))
+        self.assertIn("2026-12-23", result["warnings"][0])
+        self.assertEqual((day["range"], result["appendices"]["realtime"]["range"]), ("A4:U71", "A73:U89"))
+        self.assertEqual((len(day["rows"]), len(day["column_widths"])), (67, 21))
+        self.assertEqual(day["rows"][33]["cells"][1]["value"], "1、测试备注。")
+        block = _prepare_appendix_for_display(day, "day_ahead")["blocks"][0]
+        self.assertEqual(block["rows"][33]["cells"][1]["colspan"], 20)
+        sections = split_print_table_blocks([block])
+        notes = next(section for section in sections if section["rows"][0].get("source_note"))
+        self.assertEqual(notes["header_rows"], 0)
+        self.assertEqual(notes["rows"], block["rows"][33:38])
+        self.assertEqual([row for section in sections for row in section["rows"]], block["rows"])
+        self.assertEqual(day["rows"][39]["cells"][0]["rowspan"], 3)
+        self.assertEqual([row["cells"][0]["value"] for row in day["rows"][-25:-1]], [f"{h}:00" for h in range(24)])
+        self.assertEqual(MODULE._day_ahead_company_profit(sheet), 25)
 
 
 class OperationTests(unittest.TestCase):

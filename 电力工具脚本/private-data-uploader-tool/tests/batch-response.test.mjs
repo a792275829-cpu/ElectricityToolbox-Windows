@@ -17,6 +17,16 @@ test('documented empty results remain valid', () => {
   }
 });
 
+test('nonempty responses require an identifiable success receipt', () => {
+  for (const items of [[{}], [{ date: ' ', dataType: null }], [{ date: '2026-11-09' }, {}]]) {
+    for (const payload of [items, { retCode: 'T200', data: items }]) {
+      assert.throws(() => parseImportResponse(payload), /成功记录缺少日期和数据类型/);
+    }
+  }
+  assert.equal(parseImportResponse([{ dataType: 'TRADE' }]).succeeded.length, 1);
+  assert.equal(parseImportResponse([{ detail: '模板不匹配' }]).failed.length, 1);
+});
+
 for (const [index, payload] of [null, {}, true, 'ok', { data: [] },
   { retCode: 'T200' }, { retCode: 'T200', data: null },
   { retCode: 'T200', data: { unexpected: 'schema' } },

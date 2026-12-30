@@ -5,6 +5,17 @@ import pandas as pd
 from toolbox_calendar import CALENDAR_SOURCES, load_calendars
 
 
+def calendar_config():
+    """Send the same validated built-in or user-replaced years to Rust."""
+    calendars = load_calendars()
+    return {
+        "years": sorted(calendars),
+        "adjusted": sorted(d.isoformat() for cal in calendars.values() for d in cal.adjusted_workdays),
+        "periods": [(kind, start.isoformat(), end.isoformat())
+                    for _, cal in sorted(calendars.items()) for kind, start, end in cal.periods],
+    }
+
+
 def calendar_features(dates: pd.Series) -> pd.DataFrame:
     calendars = load_calendars()
     periods = [

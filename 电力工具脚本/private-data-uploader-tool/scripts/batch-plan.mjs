@@ -197,9 +197,16 @@ export function summarizeImport(payload) {
   const succeeded = [];
   const failed = [];
   for (const item of items) {
-    const detail = item?.detail;
-    if (detail) failed.push({ date: item?.date ?? '', dataType: item?.dataType ?? '', detail: String(detail) });
-    else succeeded.push({ date: item?.date ?? '', dataType: item?.dataType ?? '' });
+    const { date = '', dataType = '', detail } = item;
+    if (detail) {
+      failed.push({ date: date ?? '', dataType: dataType ?? '', detail: String(detail) });
+    } else {
+      const hasIdentity = [date, dataType].some((value) => typeof value === 'string' && value.trim() !== '');
+      if (!hasIdentity) {
+        throw new Error('上传接口结果格式异常，成功记录缺少日期和数据类型；请求可能已提交，请核对网站状态后再重试。');
+      }
+      succeeded.push({ date: date ?? '', dataType: dataType ?? '' });
+    }
   }
   return { items, succeeded, failed };
 }

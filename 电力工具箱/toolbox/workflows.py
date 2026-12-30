@@ -43,6 +43,8 @@ def validate(paths, tool_id, action, values):
             ("review_fingerprint", "复盘文件核对记录"), ("output_file", "汇总输出路径"),
             ("output_review", "汇总目标核对记录"),
         )})
+    if tool_id == "power-adjust" and "fetch_dates" in values:
+        fields["fetch_dates"] = {"default": [], "kind": "files", "label": "补抓日期"}
     if set(values) - fields.keys():
         raise ValueError("包含未知参数")
     p = {k: values.get(k, f["default"]) for k, f in fields.items()}
@@ -114,6 +116,20 @@ def plan(paths, tool_id, action, p):
         return [(commands.dated_range_script(paths.online_energy,
                 day("start_date").isoformat(), day("end_date").isoformat()),
                 paths.online_energy_dir)]
+    if tool_id == "power-adjust":
+        start, end = day("start_date"), day("end_date")
+        if "fetch_dates" in p:
+            dates = sorted({parse_date_input(value).isoformat() for value in p["fetch_dates"]})
+            if not dates:
+                raise ValueError("补抓日期必须是非空日期列表")
+            if dates[0] < start.isoformat() or dates[-1] > end.isoformat():
+                raise ValueError("补抓日期必须在开始和结束日期之间")
+            p["fetch_dates"] = dates
+        selected = [label for key, label in (("guihu", "归湖"), ("tuolian", "鮀莲"), ("haifeng", "海风"))
+                    if p.get(f"{key}_selected")]
+        if not selected:
+            raise ValueError("请至少选择一个抓取场站")
+        return []
     if tool_id == "wind-forecast":
         return [(commands.dated_script(paths.wind_forecast, normalize_date_input(str(p["run_date"]))),
                 paths.wind_forecast_dir)]
@@ -395,6 +411,18 @@ def execute(paths, tool_id, action, p):
         return dict(outputs=outputs, missing=list(missing))
     elif tool_id == "wps-writer":
         return execute_wps(action, p, log, paths=paths)
+    elif tool_id == "power-adjust" and action == "fetch":
+        module = load_module("toolbox_power_adjust_fetch", paths.power_adjust_fetch)
+        selected = [label for key, label in (("guihu", "归湖"), ("tuolian", "鮀莲"), ("haifeng", "海风"))
+                    if p.get(f"{key}_selected")]
+        return module.run_fetch(
+            paths.workspace,
+            str(p["start_date"]),
+            str(p["end_date"]),
+            stations=selected,
+            fetch_dates=p.get("fetch_dates"),
+            log=log,
+        )
     return dict(message="任务已完成")
 
 

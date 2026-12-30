@@ -42,12 +42,12 @@
 
 ## 工具一览
 
-内置 **16 个电力业务工具**，点击名称可直达对应操作说明与口径约定：
+内置 **17 个电力业务工具**，点击名称可直达对应操作说明与口径约定：
 
 | 业务场景 | 工具 | 主要用途 |
 | --- | --- | --- |
 | **数据采集与工作簿更新** | [导出上网电量](docs/windows-user-guide.md#1-导出上网电量) · [风力预测截图](docs/windows-user-guide.md#风力预测截图)<br>[市场表更新](docs/windows-user-guide.md#2-市场表更新) · [现货价格分析表更新](docs/windows-user-guide.md#现货价格分析表更新)<br>[交易系统信息更新](docs/windows-user-guide.md#21-交易系统信息更新) · [功率调整收益统计表更新](docs/windows-user-guide.md#22-功率调整收益统计表更新) | 抓取上网电量、风力预测与现货市场数据，自动备份并接续更新年度/专题 Excel 工作簿 |
-| **电价与断面分析** | [广东电价预测](docs/windows-user-guide.md#3-广东电价预测) · [电力交易分析](docs/windows-user-guide.md#4-电力交易分析)<br>[500kV 断面分析](docs/windows-user-guide.md#5-500kv断面分析) | 维护电价数据总表与 D+1~D+15 递推预测，批量生成出力受限报告及 500kV 拓扑断面交互网页 |
+| **电价与断面分析** | [功率调整助手](docs/windows-user-guide.md#3a-功率调整助手) · [广东电价预测](docs/windows-user-guide.md#3-广东电价预测)<br>[电力交易分析](docs/windows-user-guide.md#4-电力交易分析) · [500kV 断面分析](docs/windows-user-guide.md#5-500kv断面分析) | 现货价格概率分析、申报系数推荐与收益统计复算；维护电价数据总表与 D+1~D+15 递推预测，批量生成出力受限报告及 500kV 拓扑断面交互网页 |
 | **日报解析与报告生成** | [广东运行日报解析上传](docs/windows-user-guide.md#6-广东运行日报解析上传) · [南方分公司电力市场日报](docs/windows-user-guide.md#6a-南方分公司电力市场日报)<br>[生产经营报告生成](docs/windows-user-guide.md#8-生成报告) | 解析运行日报 PDF 报价分布并上传，自动合成市场日报 PDF（手机/打印版）及每日早报 Word |
 | **数据上传与 WPS 写入** | [出清结果汇总上传](docs/windows-user-guide.md#7-出清结果汇总上传) · [私有数据批量上传](docs/windows-user-guide.md#9-私有数据批量上传)<br>[集团每日数据上传](docs/windows-user-guide.md#10-上传集团每日数据) · [WPS/KDocs 写入](docs/windows-user-guide.md#11-wps-写入工具) | 出清文件自动归类汇总与批量上传、集团每日数据上报，以及本地/在线表格定向写入金山文档 |
 

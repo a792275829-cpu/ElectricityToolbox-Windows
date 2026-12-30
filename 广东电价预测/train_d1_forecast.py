@@ -12,7 +12,7 @@ from sklearn.metrics import mean_absolute_error
 
 from gd_price_forecast.data import TARGET, load_model_data, split_labeled_prediction_dates
 from gd_price_forecast.evaluation import make_date_splits
-from gd_price_forecast.features import build_features
+from gd_price_forecast.features import build_features, incremental_base, incremental_day
 from gd_price_forecast.modeling import fit_model, predict_model, run_experiments
 from gd_price_forecast.reporting import write_price_workbook
 from gd_price_forecast.paths import DEFAULT_MASTER_WORKBOOK as DEFAULT_INPUT, DEFAULT_OUTPUT_DIR, resolve_paths
@@ -23,6 +23,7 @@ from gd_price_forecast.future_inputs import (
 )
 
 from toolbox_cancellation import TaskCancelled, checkpoint
+from toolbox_native_domain import with_native_session
 from toolbox_storage import prediction_filename
 from toolbox_task_output import record_task_output
 
@@ -125,6 +126,7 @@ def _recursive_prediction(
     feature_options: dict[str, Any] | None = None,
     prepared_features: tuple[pd.DataFrame, pd.DataFrame] | None = None,
     later_model: tuple[Any, float, dict[str, Any]] | None = None,
+    later_features: tuple[pd.DataFrame, pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
     working = frame.copy()
     dates = prediction_dates or sorted(
@@ -135,11 +137,20 @@ def _recursive_prediction(
     # depends on counts over the entire input and keeps its original path.
     bounded = options.get("exogenous_mode", "legacy") != "legacy"
     historical_dates = pd.DatetimeIndex(working["日期"].unique()).sort_values()
+    base = incremental_base(working, dates, later_model[2] if later_model else options,
+                            later_features if later_model else prepared_features)
     outputs = []
     for index, day in enumerate(dates):
         checkpoint()
         day_model, day_weight, day_options = later_model if index and later_model is not None else (model, blend_weight, options)
-        if index == 0 and prepared_features is not None:
+        step = None
+        if index and base is not None:
+            step = incremental_day(working, base, len(working) - (len(dates) - index) * 96)
+            if step is None:
+                base = None
+        if step is not None:
+            X, identity = step
+        elif index == 0 and prepared_features is not None:
             X, identity = prepared_features
         else:
             window = working
@@ -166,6 +177,7 @@ def _recursive_prediction(
     return pd.concat(outputs, ignore_index=True) if outputs else pd.DataFrame(columns=["日期", "时刻", "预测日前电价"])
 
 
+@with_native_session
 def run_pipeline(
     input_path: Path | str,
     output_dir: Path | str,
@@ -189,7 +201,7 @@ def run_pipeline(
     source = load_model_data(input_path)
     if as_of is not None:
         source = source.loc[source['日期'].le(pd.Timestamp(as_of).normalize())].copy()
-    labeled_source, _ = split_labeled_prediction_dates(source)
+    labeled_source, _ = split_labeled_prediction_dates(source, _normalized=source)
     if labeled_source.empty:
         raise ValueError('没有完整96点日前电价标签')
     if as_of is not None and labeled_source['日期'].max() != pd.Timestamp(as_of).normalize():
@@ -280,18 +292,22 @@ def run_pipeline(
     checkpoint()
     final_model = fit_model(X.iloc[final_train], y.iloc[final_train], best_config)
     later_model = None
+    later_features = None
     if published and forecast_days > 1:
         later_options = dict(exogenous_mode='lagged')
         later_months = 3 if training_months in (None, 0) else months
         later_weight = .25 if blend_weight is None else weight
-        later_X, later_y, later_identity = build_features(source, **later_options)
+        # Include the forecast tail to retain D+1's verified supply for D+2.
+        # training_indices still excludes all dates on or after target_day.
+        later_X, later_y, later_identity = build_features(frame, **later_options)
+        later_features = later_X, later_identity
         later_train = training_indices(later_identity, later_y, target_day, later_months)
         checkpoint()
         later_model = (fit_model(later_X.iloc[later_train], later_y.iloc[later_train], best_config),
                        later_weight, later_options)
     future = _recursive_prediction(
         frame, final_model, weight, prediction_dates=prediction_dates, feature_options=feature_options,
-        prepared_features=(X_all, identity_all), later_model=later_model,
+        prepared_features=(X_all, identity_all), later_model=later_model, later_features=later_features,
     )
     expected_points = 96 * forecast_days
     if len(future) != expected_points or not np.isfinite(future['预测日前电价']).all():

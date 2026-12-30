@@ -89,9 +89,9 @@ impl Pilot {
     fn sidebar(&self, height: Pixels, p: Palette, cx: &Context<Self>) -> impl IntoElement {
         let compact = height < px(800.);
         // Leave space for search, the three group headings and both footer rows.
-        let item_height = ((f32::from(height) - 216.) / TOOL_IDS.len() as f32)
+        let item_height = ((f32::from(height) - 246.) / TOOL_IDS.len() as f32)
             .floor()
-            .clamp(24., 34.);
+            .clamp(24., 32.);
         let mut navigation = column()
             .id("tool-modules")
             .overflow_y_scroll()
@@ -758,6 +758,9 @@ impl Pilot {
         if self.current == "wps-writer" {
             return self.wps_dock(actions, workspace::button_palette(p), cx);
         }
+        if self.current == "power-adjust" {
+            return self.power_adjust_dock(actions, workspace::button_palette(p), cx);
+        }
         if self.current == REPORT {
             actions = actions.child(
                 button(
@@ -1214,21 +1217,27 @@ impl Render for Pilot {
                                 cx,
                             ))
                         })
-                        .when(self.current != "wps-writer", |page| {
-                            page.child(
-                                column()
-                                    .id(SharedString::from(format!("form-{}", self.current)))
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .px(padding)
-                                    .py(px(20.))
-                                    .when(short, |canvas| canvas.py(px(10.)))
-                                    .when(self.ready, |canvas| {
-                                        canvas.child(self.workspace_form(short, p, cx))
-                                    }),
-                            )
+                        .when(self.ready && self.current == "power-adjust", |page| {
+                            page.child(self.render_power_adjust(padding, p, cx))
                         })
+                        .when(
+                            self.current != "wps-writer" && self.current != "power-adjust",
+                            |page| {
+                                page.child(
+                                    column()
+                                        .id(SharedString::from(format!("form-{}", self.current)))
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .px(padding)
+                                        .py(px(20.))
+                                        .when(short, |canvas| canvas.py(px(10.)))
+                                        .when(self.ready, |canvas| {
+                                            canvas.child(self.workspace_form(short, p, cx))
+                                        }),
+                                )
+                            },
+                        )
                         .when(self.ready, |page| page.child(self.dock(padding, p, cx))),
                 )
             })
@@ -1246,6 +1255,7 @@ impl Render for Pilot {
                 root.child(self.task_record(p, cx))
             })
             .children(self.wps_overlay(p, cx))
+            .children(self.power_adjust_overlay(p, cx))
             .when_some(self.wind_preview.as_ref(), |root, path| {
                 root.child(
                     overlay(p).child(

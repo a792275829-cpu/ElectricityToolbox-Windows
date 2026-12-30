@@ -7,11 +7,15 @@ pub fn redact(text: &str) -> String {
     let patterns = PATTERNS.get_or_init(|| {
         vec![
             (
-                Regex::new(r"(?im)(authorization|cookie|set-cookie)\s*[:=][^\n]+").unwrap(),
+                Regex::new(r"(?im)(authorization|cookie|set-cookie)\s*[:=：][^\n]+").unwrap(),
                 "$1: [已隐藏]",
             ),
             (
-                Regex::new(r#"(?i)(["']?(?:password|passwd|username|access_token|refresh_token|token|secret|密码|账号)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&}\n]+)"#).unwrap(),
+                Regex::new(r#"(?i)(["']?(?:password_dpapi|password|passwd|pwd|username|access_token|refresh_token|api_key|apikey|x-auth-token|jsessionid|token|secret|密码|账号)["']?\s*[:=：]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,;&}\n]+)"#).unwrap(),
+                "$1[已隐藏]",
+            ),
+            (
+                Regex::new(r"(?i)\b(Bearer\s+)\S+").unwrap(),
                 "$1[已隐藏]",
             ),
             (
@@ -19,7 +23,7 @@ pub fn redact(text: &str) -> String {
                 "$1[已隐藏]",
             ),
             (
-                Regex::new(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@").unwrap(),
+                Regex::new(r"(?i)((?:https?|socks5h?)://)[^\s/@]+:[^\s/]+@").unwrap(),
                 "$1[已隐藏]@",
             ),
         ]
@@ -55,5 +59,8 @@ mod tests {
         );
         assert_eq!(redact("--password secret"), "--password [已隐藏]");
         assert_eq!(redact("密码: mypwd"), "密码: [已隐藏]");
+        assert_eq!(redact("密码：mypwd"), "密码：[已隐藏]");
+        assert_eq!(redact(r#"{"password": "a\"secret"}"#), r#"{"password": [已隐藏]}"#);
+        assert_eq!(redact("Bearer tok_12345"), "Bearer [已隐藏]");
     }
 }

@@ -238,14 +238,20 @@ fn panel_tab(label: &'static str, selected: bool, p: Palette) -> Stateful<Div> {
 }
 
 impl Pilot {
-    pub fn close_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.system.panel.take() == Some(Panel::Settings(SettingsTab::Account)) {
+            if self.system.show_password {
+                self.system.show_password = false;
+                self.system
+                    .password
+                    .update(cx, |input, cx| input.set_masked(true, window, cx));
+            }
             self.schedule_account(Duration::from_millis(500), true, window, cx);
         }
         cx.notify();
     }
 
-    pub fn open_panel(&mut self, panel: Panel, window: &Window, cx: &mut Context<Self>) {
+    pub fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         if self.system.panel != Some(panel) {
             self.close_panel(window, cx);
         }
@@ -358,7 +364,10 @@ impl Pilot {
         cx: &mut Context<Self>,
     ) -> bool {
         self.system.account_timer.take();
-        if !self.system.account_dirty || self.account_values(cx).is_none() {
+        if self.backend.is_disconnected()
+            || !self.system.account_dirty
+            || self.account_values(cx).is_none()
+        {
             return false;
         }
         self.system.shutdown_after_account_save = true;
@@ -428,7 +437,11 @@ impl Pilot {
                             "retry": true,
                         });
                         if shutting_down {
-                            view.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
+                            if view.backend.is_disconnected() {
+                                view.shutdown(window, cx);
+                            } else {
+                                view.open_panel(Panel::Settings(SettingsTab::Account), window, cx);
+                            }
                         }
                     }
                 }
@@ -496,7 +509,9 @@ impl Pilot {
         let error = self.system.credentials["kind"] == "error";
         let manual = self.system.credentials["kind"] == "manual";
         let has_update = !self.system.release.is_null();
-        let (label, dot) = if self.system.installing {
+        let (label, dot) = if self.backend.is_disconnected() {
+            ("服务已断开".into(), p.danger)
+        } else if self.system.installing {
             let text = if self.system.committing_install {
                 "正在提交更新…".into()
             } else if self.system.cancelling_install {
@@ -590,7 +605,9 @@ impl Pilot {
                             .iter()
                             .map(|line| logs::LogEntry::new("", text(line)))
                             .collect();
-                        if !entries.is_empty() {
+                        if !entries.is_empty()
+                            && view.logs.get(&task_id).is_none_or(|cur| cur.is_empty())
+                        {
                             view.logs.insert(task_id, entries);
                         }
                     }
@@ -1504,7 +1521,7 @@ impl Pilot {
     fn open_release_page(&mut self, cx: &mut Context<Self>) {
         let page = text(&self.system.release["page"]);
         let result = if !page.is_empty() {
-            crate::platform::open_path_or_url(page)
+            crate::platform::open_release_url(page)
         } else {
             updater::open_releases()
         };
@@ -1618,6 +1635,8 @@ impl Pilot {
     fn update_blocked(&self, cx: &App) -> Option<&'static str> {
         if self.system.installing {
             Some("更新正在进行中。")
+        } else if self.system.account_dirty || self.system.saving {
+            Some("账号设置正在保存或尚未保存，请稍候再更新。")
         } else if self.submitting || rows(&self.tasks).iter().any(active) {
             Some("当前有任务正在运行，请等待任务完成后再更新。")
         } else if self.wps.saving || self.wps_dirty(cx) {
@@ -1736,7 +1755,7 @@ impl Pilot {
                         view.system.committing_install = false;
                         view.system.cancel_install = None;
                         match outcome {
-                            Ok(true) => view.shutdown(window, cx),
+                            Ok(true) => view.exit_for_update(window, cx),
                             Ok(false) => {
                                 view.system.update_error = false;
                                 view.system.version_status = "已取消本次更新下载。".into();

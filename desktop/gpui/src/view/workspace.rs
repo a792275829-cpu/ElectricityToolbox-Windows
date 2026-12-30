@@ -23,6 +23,7 @@ pub(super) fn nav_icon(id: &str) -> &'static str {
         "guangdong-price" => "M1 11l4-4 3 3 6-7m-4 0h4v4",
         "summary-upload" => "M2 6V2h12v4M4 5h5M8 14V8m-3 3 3-3 3 3",
         "daily-pdf-parser" => "M4 2h5l4 4v8H4zM9 2v4h4M6 9h5m-5 2.5h3",
+        "power-adjust" => "M2 4h3m3 0h6M2 8h7m3 0h2M2 12h4m3 0h5M5 2.5v3M9 6.5v3M6 10.5v3",
         "trade-analysis" => "M1 8h3l2-6 4 12 2-6h3",
         "section-analysis" => "M6 2h4v4H6zM2 11h4v3H2zm8 0h4v3h-4zM8 6v2.5M4 11V8.5h8V11",
         "market-report" => "M2 3h12v10H2zM5 6h2v3H5zm5 0h1m-1 3h1",
@@ -343,6 +344,8 @@ impl Pilot {
             status = status.child(div().text_color(rgb(p.danger)).child("服务已断开"));
         } else if tool == "wps-writer" {
             status = status.child(div().text_color(rgb(p.muted)).child(self.wps_status()));
+        } else if tool == "power-adjust" {
+            // The station and editable coefficients are already visible in the workspace.
         } else if tool == MARKET_TABLE {
             let (label, color) = if text(&self.forms.value(tool, "workbook", cx)).is_empty() {
                 ("请选择市场 Excel", p.secondary)
@@ -384,21 +387,21 @@ impl Pilot {
                 } else {
                     "m4 10 4-4 4 4"
                 };
-                bar.child(div().mx_1().w(px(1.)).h(px(14.)).bg(rgb(p.border)))
-                    .child(
-                        control("task-details", label.into(), p, false, false)
-                            .aria_expanded(self.logs_open)
-                            .border_0()
-                            .px_1()
-                            .gap_1()
-                            .text_size(px(13.))
-                            .text_color(rgb(p.secondary))
-                            .child(label)
-                            .child(icon(arrow, p.secondary))
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.toggle_log(window, cx)),
-                            ),
-                    )
+                bar.when(tool != "power-adjust", |bar| {
+                    bar.child(div().mx_1().w(px(1.)).h(px(14.)).bg(rgb(p.border)))
+                })
+                .child(
+                    control("task-details", label.into(), p, false, false)
+                        .aria_expanded(self.logs_open)
+                        .border_0()
+                        .px_1()
+                        .gap_1()
+                        .text_size(px(13.))
+                        .text_color(rgb(p.secondary))
+                        .child(label)
+                        .child(icon(arrow, p.secondary))
+                        .on_click(cx.listener(|view, _, window, cx| view.toggle_log(window, cx))),
+                )
             })
     }
 
@@ -558,7 +561,7 @@ fn activity_title(task: &Value, tool: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::{activity_message, activity_title, detail_label};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[test]
     fn details_are_available_even_when_a_task_has_no_log() {

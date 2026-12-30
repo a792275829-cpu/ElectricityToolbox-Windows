@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub enum Notice {
@@ -132,7 +132,11 @@ impl Backend {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
                     if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                        if let Some(sender) = responses.lock().unwrap().remove(&id) {
+                        if let Some(sender) = responses
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&id)
+                        {
                             let _ = sender.send(value);
                         }
                     } else if let Some(event) = value.get("event") {
@@ -143,7 +147,7 @@ impl Backend {
                 }
             }
             {
-                let mut responses = responses.lock().unwrap();
+                let mut responses = responses.lock().unwrap_or_else(|e| e.into_inner());
                 stream_closed.store(true, Ordering::Release);
                 responses.clear();
             }
@@ -169,15 +173,23 @@ impl Backend {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_disconnected() {
                 return Err("任务服务已退出".into());
             }
             pending.insert(id, tx);
         }
         let payload = json!({"id": id, "method": method, "params": params}).to_string() + "\n";
-        if let Err(error) = self.input.lock().unwrap().write_all(payload.as_bytes()) {
-            self.pending.lock().unwrap().remove(&id);
+        if let Err(error) = self
+            .input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_all(payload.as_bytes())
+        {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             if error.kind() == std::io::ErrorKind::BrokenPipe {
                 self.disconnected.store(true, Ordering::Release);
             }
@@ -185,7 +197,10 @@ impl Backend {
         }
         let timeout = Duration::from_secs(30);
         let response = rx.recv_timeout(timeout).map_err(|e| {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             e.to_string()
         })?;
         if let Some(error) = response.get("error") {
@@ -199,17 +214,61 @@ impl Backend {
         self.request("ping", json!({}))
     }
 
-    #[allow(dead_code)]
     pub fn try_wait(&self) -> std::io::Result<Option<ExitStatus>> {
-        self.child.lock().unwrap().try_wait()
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait()
+    }
+
+    pub fn wait_for_exit(&self, timeout: Duration) -> std::io::Result<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "等待任务服务进程退出超时，请稍后重试。",
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
     }
 
     pub fn wait(&self) -> std::io::Result<ExitStatus> {
-        self.child.lock().unwrap().wait()
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).wait()
     }
 
     #[allow(dead_code)]
     pub fn kill(&self) -> std::io::Result<()> {
-        self.child.lock().unwrap().kill()
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).kill()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_exit_times_out_after_shutdown_acknowledgement() {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$request = [Console]::ReadLine() | ConvertFrom-Json; \
+             @{id = $request.id; result = ($request.method -eq 'shutdown')} | ConvertTo-Json -Compress; \
+             Start-Sleep -Seconds 60",
+        ]);
+        hide_console(&mut command);
+        let backend = Backend::spawn(command, |_| {}).unwrap();
+        let acknowledged = backend.request("shutdown", json!({"cancel": true}));
+        let result = backend.wait_for_exit(Duration::from_millis(50));
+        let still_running = backend.try_wait();
+        backend.kill().unwrap();
+        backend.wait_for_exit(Duration::from_secs(5)).unwrap();
+        assert_eq!(acknowledged.unwrap(), true);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(still_running.unwrap().is_none());
     }
 }

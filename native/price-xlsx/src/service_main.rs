@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod http_client;
 mod market;
+mod power_adjust;
 mod service_adapter;
 mod service_books;
 mod service_catalog;
@@ -9,6 +10,7 @@ mod service_config;
 mod service_diagnostics;
 mod service_files;
 mod service_history;
+mod service_maintenance;
 mod service_queue;
 mod service_validation;
 mod service_wps;
@@ -63,6 +65,7 @@ struct State {
     queue: service_queue::Queue,
     updates: update_client::Checks,
     history: Option<service_history::History>,
+    power_adjust: power_adjust::Session,
     notify: Option<mpsc::SyncSender<()>>,
     tasks: HashMap<String, Task>,
     order: Vec<String>,
@@ -78,10 +81,11 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 fn redact(text: &str) -> String {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| vec![
-        (Regex::new(r"(?im)(authorization|cookie|set-cookie)\s*[:=][^\n]+").unwrap(), "$1: [已隐藏]"),
-        (Regex::new(r#"(?i)(["']?(?:password|passwd|username|access_token|refresh_token|token|secret|密码|账号)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&}\n]+)"#).unwrap(), "$1[已隐藏]"),
+        (Regex::new(r"(?im)(authorization|cookie|set-cookie)\s*[:=：][^\n]+").unwrap(), "$1: [已隐藏]"),
+        (Regex::new(r#"(?i)(["']?(?:password_dpapi|password|passwd|pwd|username|access_token|refresh_token|api_key|apikey|x-auth-token|jsessionid|token|secret|密码|账号)["']?\s*[:=：]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,;&}\n]+)"#).unwrap(), "$1[已隐藏]"),
+        (Regex::new(r"(?i)\b(Bearer\s+)\S+").unwrap(), "$1[已隐藏]"),
         (Regex::new(r#"(?i)(--(?:password|username|token|secret)\s+)(?:"[^"]*"|'[^']*'|\S+)"#).unwrap(), "$1[已隐藏]"),
-        (Regex::new(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@").unwrap(), "$1[已隐藏]@"),
+        (Regex::new(r"(?i)((?:https?|socks5h?)://)[^\s/@]+:[^\s/]+@").unwrap(), "$1[已隐藏]@"),
     ]);
     let mut result = text.to_string();
     for (pattern, replacement) in patterns {
@@ -267,7 +271,17 @@ fn transition(
         v["outputs"] = json!(outputs);
         v["warnings"] = result["warnings"]
             .as_array()
-            .map(|a| json!(a))
+            .map(|a| {
+                Value::Array(
+                    a.iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(|s| json!(redact(s)))
+                                .unwrap_or_else(|| item.clone())
+                        })
+                        .collect(),
+                )
+            })
             .unwrap_or(json!([]));
         v["message"] = json!(redacted_error
             .clone()
@@ -806,25 +820,19 @@ fn call(
             .ok_or(service_history::UNAVAILABLE)?
             .page(params),
         "tasks.maintenance" => {
-            let mut result = client.call(config, method, params)?;
-            if let Some(removed) = result.as_object_mut().and_then(|row| row.remove("removed")) {
-                let ids: std::collections::HashSet<_> = removed
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                if !ids.is_empty() {
-                    let mut state = shared.lock().unwrap();
-                    state
-                        .tasks
-                        .retain(|id, task| !ids.contains(id.as_str()) || active(&task.value));
-                    state.order.retain(|id| !ids.contains(id.as_str()));
-                    state.completed.retain(|id| !ids.contains(id.as_str()));
-                    state
-                        .requests
-                        .retain(|_, (_, id)| !ids.contains(id.as_str()));
-                }
+            let (result, removed) = service_maintenance::maintain(&config.data_root(), params)?;
+            if !removed.is_empty() {
+                let ids: std::collections::HashSet<&str> =
+                    removed.iter().map(String::as_str).collect();
+                let mut state = shared.lock().unwrap();
+                state
+                    .tasks
+                    .retain(|id, task| !ids.contains(id.as_str()) || active(&task.value));
+                state.order.retain(|id| !ids.contains(id.as_str()));
+                state.completed.retain(|id| !ids.contains(id.as_str()));
+                state
+                    .requests
+                    .retain(|_, (_, id)| !ids.contains(id.as_str()));
             }
             Ok(result)
         }
@@ -944,6 +952,13 @@ fn call(
             checks.check(service_catalog::version(config))
         }
         "updates.status" => Ok(shared.lock().unwrap().updates.status()),
+        value if value.starts_with("power_adjust.") => {
+            shared
+                .lock()
+                .unwrap()
+                .power_adjust
+                .call(config, method, params)
+        }
         value if value.starts_with("updates.") => {
             Err("Windows 版请运行新版安装程序进行更新".into())
         }
@@ -954,6 +969,13 @@ fn call(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| s == "--power-adjust-book") {
+        if let Err(error) = power_adjust::station_book::run() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).is_some_and(|s| s == "--prepare-workspace") {
         if let Err(error) = workspace::command(&args[2..]) {
             eprintln!("工作区初始化失败：{}", redact(&error.to_string()));
