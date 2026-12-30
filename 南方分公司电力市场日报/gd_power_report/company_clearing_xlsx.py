@@ -21,7 +21,8 @@ from toolbox_native_domain import backend_mode, invoke, with_native_session
 from toolbox_native_excel import native_session_ready
 from openpyxl.cell.cell import MergedCell
 from openpyxl.styles.colors import COLOR_INDEX
-from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
+from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 
 
 SHEET_NAME = "新快报"
@@ -34,6 +35,8 @@ DAY_NARRATIVE_LABEL = "日前市场简析／日前简析"
 FALLBACK_SHEET_PREFIX = "快报"
 DAY_AHEAD_RANGE = "A6:Q66"
 REALTIME_RANGE = "A68:Q84"
+NEW_DAY_AHEAD_RANGE = "A4:U71"
+NEW_REALTIME_RANGE = "A73:U89"
 ERROR_VALUES = {"#DIV/0!", "#REF!", "#NAME?", "#VALUE!", "#N/A", "#NUM!", "#NULL!"}
 WORKBOOK_DATE_RE = re.compile(r"分公司(?P<year>\d{4})\.(?P<month>\d{1,2})\.(?P<day>\d{1,2})")
 
@@ -69,6 +72,27 @@ def _number_format_info(number_format: Any) -> tuple[int, Any, bool]:
 def _is_day_narrative(value: Any) -> bool:
     text = str(value or "")
     return any(marker in text for marker in DAY_NARRATIVE_MARKERS)
+
+
+def _is_new_report_layout(sheet: Any) -> bool:
+    if sheet.title != ENERGY_METRICS_SHEET_NAME:
+        return False
+    headers = (
+        ("A6", "南方分公司"), ("K6", "日前出清"),
+        ("Q6", "当日合计"), ("U7", "盈亏"),
+        ("A30", "新能源"), ("M30", "日前全电量"), ("U31", "盈亏"),
+        ("A43", "时刻"), ("B43", "分公司火电"),
+    )
+    if not isinstance(sheet, ReadOnlyWorksheet):
+        return all(_normalized_label(sheet[address].value) == label for address, label in headers)
+    rows = list(sheet.iter_rows(min_row=6, max_row=43, max_col=21, values_only=True))
+    if len(rows) != 38:
+        return False
+    return all(
+        _normalized_label(rows[row - 6][column - 1]) == label
+        for address, label in headers
+        for column, row, _, _ in (range_boundaries(address),)
+    )
 
 
 def _looks_like_benefit_template(sheet: Any) -> bool:
@@ -147,6 +171,8 @@ def _select_report_sheet_light(workbook: Any) -> Any | None:
     falls back to the full parser instead of guessing.
     """
     names = list(workbook.sheetnames)
+    if ENERGY_METRICS_SHEET_NAME in names and _is_new_report_layout(workbook[ENERGY_METRICS_SHEET_NAME]):
+        return workbook[ENERGY_METRICS_SHEET_NAME]
     if SHEET_NAME in names:
         return workbook[SHEET_NAME]
     for name in REPORT_SHEET_ALIASES:
@@ -194,6 +220,8 @@ def _select_report_sheet(workbook: Any, preferred: str | None = None) -> Any:
         if preferred not in workbook.sheetnames:
             raise ValueError(f"出清情况 Excel 缺少工作表：{preferred}")
         return workbook[preferred]
+    if ENERGY_METRICS_SHEET_NAME in workbook.sheetnames and _is_new_report_layout(workbook[ENERGY_METRICS_SHEET_NAME]):
+        return workbook[ENERGY_METRICS_SHEET_NAME]
     if SHEET_NAME in workbook.sheetnames:
         return workbook[SHEET_NAME]
     for name in REPORT_SHEET_ALIASES:
@@ -256,7 +284,8 @@ def _difference(current: float | None, comparison: float | None) -> float | None
 def _day_ahead_energy_metrics(workbook: Any) -> tuple[float | None, float | None]:
     """Read day-ahead energy price and fee from the day recap company row."""
 
-    sheet = next(
+    new_sheet = workbook[ENERGY_METRICS_SHEET_NAME] if ENERGY_METRICS_SHEET_NAME in workbook.sheetnames else None
+    sheet = new_sheet if new_sheet is not None and _is_new_report_layout(new_sheet) else next(
         (workbook[name] for name in (SHEET_NAME, ENERGY_METRICS_SHEET_NAME, "分公司")
          if name in workbook.sheetnames and _find_company_summary_row(workbook[name]) is not None),
         None,
@@ -358,7 +387,8 @@ def _energy_comparison_metrics(
 
 def _workbook_energy_date(workbook: Any, source: Path) -> date | None:
     if ENERGY_METRICS_SHEET_NAME in workbook.sheetnames:
-        detected = _as_date(workbook[ENERGY_METRICS_SHEET_NAME]["A6"].value)
+        sheet = workbook[ENERGY_METRICS_SHEET_NAME]
+        detected = _day_sheet_date(sheet) if _is_new_report_layout(sheet) else _as_date(sheet["A6"].value)
         if detected is not None:
             return detected
     if "分公司" in workbook.sheetnames:
@@ -768,9 +798,20 @@ def _cell_style(
     return ";".join(rules)
 
 
-def _table_model(sheet: Any, cell_range: str, theme_colors: list[str]) -> dict[str, Any]:
+def _table_model(
+    sheet: Any, cell_range: str, theme_colors: list[str], *, visible_only: bool = False
+) -> dict[str, Any]:
     min_col, min_row, max_col, max_row = range_boundaries(cell_range)
-    merge_by_anchor: dict[tuple[int, int], tuple[int, int]] = {}
+    visible_rows = [row for row in range(min_row, max_row + 1) if not sheet.row_dimensions[row].hidden]
+    hidden_columns = {
+        column
+        for dimension in sheet.column_dimensions.values()
+        if visible_only and dimension.hidden
+        for first in (dimension.min or column_index_from_string(dimension.index),)
+        for column in range(first, (dimension.max or first) + 1)
+    }
+    columns = [column for column in range(min_col, max_col + 1) if column not in hidden_columns]
+    merge_by_anchor: dict[tuple[int, int], tuple[int, int, int, int]] = {}
     merged_children: set[tuple[int, int]] = set()
     for merged in sheet.merged_cells.ranges:
         if (
@@ -779,29 +820,34 @@ def _table_model(sheet: Any, cell_range: str, theme_colors: list[str]) -> dict[s
             and merged.min_col >= min_col
             and merged.max_col <= max_col
         ):
-            anchor = (merged.min_row, merged.min_col)
-            merge_by_anchor[anchor] = (
-                merged.max_row - merged.min_row + 1,
-                merged.max_col - merged.min_col + 1,
+            merge_rows = [
+                row for row in range(merged.min_row, merged.max_row + 1)
+                if not visible_only or row in visible_rows
+            ]
+            merge_columns = [
+                column for column in range(merged.min_col, merged.max_col + 1)
+                if column not in hidden_columns
+            ]
+            if not merge_rows or not merge_columns:
+                continue
+            anchor = (merge_rows[0], merge_columns[0])
+            merge_by_anchor[anchor] = (merged.min_row, merged.min_col, len(merge_rows), len(merge_columns))
+            merged_children.update(
+                (row, column) for row in merge_rows for column in merge_columns
+                if (row, column) != anchor
             )
-            for row in range(merged.min_row, merged.max_row + 1):
-                for column in range(merged.min_col, merged.max_col + 1):
-                    if (row, column) != anchor:
-                        merged_children.add((row, column))
 
     rows: list[dict[str, Any]] = []
     # Cache is scoped to this single table parse, so it never leaks across
     # workbooks (theme_colors is constant within one _table_model call).
     border_cache: dict = {}
-    for row in range(min_row, max_row + 1):
-        if sheet.row_dimensions[row].hidden:
-            continue
+    for row in visible_rows:
         cells: list[dict[str, Any]] = []
-        for column in range(min_col, max_col + 1):
+        for column in columns:
             if (row, column) in merged_children:
                 continue
-            cell = sheet.cell(row, column)
-            rowspan, colspan = merge_by_anchor.get((row, column), (1, 1))
+            source_row, source_column, rowspan, colspan = merge_by_anchor.get((row, column), (row, column, 1, 1))
+            cell = sheet.cell(source_row, source_column)
             cells.append(
                 {
                     "value": _display_value(cell.value, cell.number_format),
@@ -814,7 +860,7 @@ def _table_model(sheet: Any, cell_range: str, theme_colors: list[str]) -> dict[s
         rows.append({"cells": cells, "height": round(float(height), 1) if height else None})
 
     widths = []
-    for column in range(min_col, max_col + 1):
+    for column in columns:
         width = sheet.column_dimensions[get_column_letter(column)].width or 9
         widths.append(max(64, min(210, round(float(width) * 7 + 10))))
     return {
@@ -853,10 +899,26 @@ def _report_date_from_sheet(sheet: Any, source: Path) -> date:
     detected = _day_sheet_date(sheet)
     if detected:
         return detected
+    if filename_date := _filename_report_date(source):
+        return filename_date
+    raise ValueError("无法从“新快报”工作表识别报告日期。")
+
+
+def _filename_report_date(source: Path) -> date | None:
     match = WORKBOOK_DATE_RE.search(source.name)
     if match:
-        return date(int(match["year"]), int(match["month"]), int(match["day"]))
-    raise ValueError("无法从“新快报”工作表识别报告日期。")
+        try:
+            return date(int(match["year"]), int(match["month"]), int(match["day"]))
+        except ValueError:
+            return None
+    return None
+
+
+def _workbook_date_warnings(source: Path, report_date: date, sheet_name: str) -> list[str]:
+    filename_date = _filename_report_date(source)
+    if filename_date is not None and filename_date != report_date:
+        return [f"出清情况 Excel 文件名日期为 {filename_date}，采用“{sheet_name}”工作表日期 {report_date}。"]
+    return []
 
 
 @reuse_workbook_inputs
@@ -927,6 +989,10 @@ def infer_day_ahead_comparison_date(path: str | Path) -> date:
     workbook = load_comparison_workbook(source)
     if "分公司" not in workbook.sheetnames:
         raise ValueError("D 日前对比表缺少“分公司”工作表。")
+    if ENERGY_METRICS_SHEET_NAME in workbook.sheetnames:
+        sheet = workbook[ENERGY_METRICS_SHEET_NAME]
+        if _is_new_report_layout(sheet):
+            return _report_date_from_sheet(sheet, source)
     candidates = [
         ("分公司", "A2"),
         ("日报", "A1"),
@@ -1359,6 +1425,10 @@ def _legacy_quick_report_profit(workbook: Any) -> float | None:
 def _day_ahead_company_profit(sheet: Any) -> float | None:
     """Return thermal plus renewable profit from the day-ahead recap."""
 
+    if _is_new_report_layout(sheet):
+        thermal = _number(sheet["U8"].value)
+        renewable = _number(sheet["U32"].value)
+        return thermal + renewable if thermal is not None and renewable is not None else None
     day_range, _ = _appendix_ranges(sheet)
     _, start, _, end = range_boundaries(day_range)
     renewable_marker = next(
@@ -1400,7 +1470,8 @@ def _realtime_company_profit(sheet: Any, thermal_row: int) -> float | None:
 
     _, realtime_range = _appendix_ranges(sheet)
     _, start, _, end = range_boundaries(realtime_range)
-    thermal = _number(sheet.cell(thermal_row, 15).value)
+    profit_column = 19 if _is_new_report_layout(sheet) else 15
+    thermal = _number(sheet.cell(thermal_row, profit_column).value)
     renewable_row = next(
         (
             row
@@ -1411,13 +1482,17 @@ def _realtime_company_profit(sheet: Any, thermal_row: int) -> float | None:
     )
     if renewable_row is None:
         return thermal
-    renewable = _number(sheet.cell(renewable_row, 15).value)
+    renewable = _number(sheet.cell(renewable_row, profit_column).value)
     if thermal is None or renewable is None:
         return None
     return thermal + renewable
 
 
 def _comparison_day_ahead_profit(workbook: Any) -> float | None:
+    if ENERGY_METRICS_SHEET_NAME in workbook.sheetnames:
+        sheet = workbook[ENERGY_METRICS_SHEET_NAME]
+        if _is_new_report_layout(sheet):
+            return _day_ahead_company_profit(sheet)
     for name in (SHEET_NAME, *REPORT_SHEET_ALIASES):
         if name not in workbook.sheetnames:
             continue
@@ -1444,11 +1519,15 @@ def parse_day_ahead_comparison_workbook(path: str | Path) -> dict[str, Any]:
     if "分公司" not in workbook.sheetnames:
         raise ValueError("D 日前对比表缺少“分公司”工作表。")
     sheet = workbook["分公司"]
+    new_sheet = workbook[ENERGY_METRICS_SHEET_NAME] if ENERGY_METRICS_SHEET_NAME in workbook.sheetnames else None
+    new_layout = new_sheet is not None and _is_new_report_layout(new_sheet)
+    if new_layout:
+        sheet = new_sheet
     summary_row = _find_company_summary_row(sheet)
     if summary_row is None:
         raise ValueError("D 日前对比表的“分公司”工作表缺少分公司汇总行。")
 
-    recap_sheet = next(
+    recap_sheet = sheet if new_layout else next(
         (
             workbook[name]
             for name in (SHEET_NAME, *REPORT_SHEET_ALIASES)
@@ -1462,10 +1541,12 @@ def parse_day_ahead_comparison_workbook(path: str | Path) -> dict[str, Any]:
     energy = comparison_metrics["energy"] or recap_metrics["energy"]
     capacity_energy_price = recap_metrics["capacity_energy_price"]
     report_date = infer_day_ahead_comparison_date(source)
+    warnings = _workbook_date_warnings(source, report_date, sheet.title)
     return {
         "report_date": report_date.isoformat(),
         "report_date_label": _date_label(report_date),
         "source_path": str(source),
+        "warnings": warnings,
         "operations": _operations(workbook),
         "market_cards": [
             _market_average_price_card(
@@ -1507,11 +1588,11 @@ def find_company_clearing_workbook(
     directory = Path(search_dir) if search_dir else Path.home() / "Downloads"
     if not directory.is_dir():
         return None
-    pattern = f"出清情况（分公司{analysis_date.year}.{analysis_date.month}.{analysis_date.day}*.xlsx"
     candidates = [
         path
-        for path in directory.glob(pattern)
+        for path in directory.glob("*出清情况（分公司*.xlsx")
         if path.is_file() and not path.name.startswith("~$")
+        and _filename_report_date(path) == analysis_date
     ]
     return max(candidates, key=lambda path: (path.stat().st_mtime, path.name)) if candidates else None
 
@@ -1963,6 +2044,9 @@ def _native_timeline(sheet):
     mode = backend_mode()
     if mode == "python" or (mode == "auto" and not native_session_ready()):
         return None
+    if _is_new_report_layout(sheet):
+        # The legacy timeline infers a 60-row recap and a Q-column boundary.
+        return None
     cache = sheet_timeline_cache()
     if cache is not None and sheet in cache:
         return cache[sheet]
@@ -2402,6 +2486,17 @@ def _summary_cards(
 
 
 def _day_appendix_model(sheet: Any, day_range: str, theme_colors: list[str]) -> dict[str, Any]:
+    if _is_new_report_layout(sheet):
+        table = _table_model(sheet, day_range, theme_colors, visible_only=True)
+        table["preserve_source_rows"] = True
+        table["header_rows"] = sum(not sheet.row_dimensions[row].hidden for row in range(4, 8))
+        source_rows = (row for row in range(4, 72) if not sheet.row_dimensions[row].hidden)
+        for source_row, row in zip(source_rows, table["rows"]):
+            if source_row in {30, 31, 42, 43, 44, 45, 46}:
+                row["subtable_header"] = True
+            if 37 <= source_row <= 41:
+                row["source_note"] = True
+        return table
     table = _table_model(sheet, day_range, theme_colors)
     if ENERGY_METRICS_SHEET_NAME not in sheet.parent.sheetnames:
         return table
@@ -2452,6 +2547,8 @@ def _appendix_ranges(sheet: Any) -> tuple[str, str]:
 
 
 def _reference_appendix_ranges(sheet: Any) -> tuple[str, str]:
+    if _is_new_report_layout(sheet):
+        return NEW_DAY_AHEAD_RANGE, NEW_REALTIME_RANGE
     time_rows = _time_rows(sheet)
     first_time_row = min(time_rows) if time_rows else 68
 
@@ -2529,6 +2626,7 @@ def parse_realtime_report_workbook_for_date(
         workbook[name]
         for name in workbook.sheetnames
         if name == SHEET_NAME
+        or _is_new_report_layout(workbook[name])
         or (
             name.strip().startswith(FALLBACK_SHEET_PREFIX)
             and _looks_like_report_sheet(workbook[name])
@@ -2572,7 +2670,8 @@ def parse_daily_report_workbook(
     workbook = load_workbook(source, data_only=True, read_only=False)
     sheet = _select_report_sheet(workbook, sheet_name)
     theme_colors = _theme_colors(workbook)
-    report_date = _as_date(sheet["A6"].value) or infer_report_date(source)
+    report_date = _report_date_from_sheet(sheet, source)
+    warnings = _workbook_date_warnings(source, report_date, sheet.title)
 
     previous_source = Path(previous_path).resolve() if previous_path else find_previous_workbook(source, report_date)
     previous_workbook = None
@@ -2581,7 +2680,7 @@ def parse_daily_report_workbook(
         try:
             previous_workbook = load_comparison_workbook(previous_source)
             previous_sheet = _select_report_sheet(previous_workbook)
-            previous_date = _as_date(previous_sheet["A6"].value)
+            previous_date = _day_sheet_date(previous_sheet)
             if previous_date is None:
                 match = WORKBOOK_DATE_RE.search(previous_source.name)
                 if match:
@@ -2650,6 +2749,7 @@ def parse_daily_report_workbook(
             else None
         ),
         "previous_path": str(previous_source) if previous_source else None,
+        "warnings": warnings,
         "market": {
             "day_ahead": _market_cards_from_quick(
                 workbook,
@@ -2694,7 +2794,10 @@ def parse_daily_report_workbook(
         "strategies": strategies,
         "appendices": {
             "day_ahead": _day_appendix_model(sheet, day_ahead_appendix_range, theme_colors),
-            "realtime": _table_model(sheet, realtime_appendix_range, theme_colors),
+            "realtime": _table_model(
+                sheet, realtime_appendix_range, theme_colors,
+                visible_only=_is_new_report_layout(sheet),
+            ),
         },
     }
 

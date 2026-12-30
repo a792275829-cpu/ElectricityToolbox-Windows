@@ -100,8 +100,8 @@ class MaintenanceDocumentationTests(unittest.TestCase):
     def test_project_structure_covers_all_catalog_tool_ids(self):
         catalog_text = (ROOT / "电力工具箱/toolbox/tool_metadata.py").read_text(encoding="utf-8")
         tool_ids = re.findall(r'ToolMetadata\(\s*"([^"]+)"', catalog_text)
-        self.assertEqual(len(tool_ids), 16)
-        self.assertEqual(len(set(tool_ids)), 16)
+        self.assertEqual(len(tool_ids), 17)
+        self.assertEqual(len(set(tool_ids)), 17)
         structure_text = (ROOT / "docs/project-structure.md").read_text(encoding="utf-8")
         missing = [tid for tid in tool_ids if f"`{tid}`" not in structure_text]
         self.assertEqual(

@@ -189,6 +189,7 @@ pub fn directory(cfg: &Config, tool: &str) -> Result<PathBuf, String> {
         "wind-forecast" => "风力预测截图",
         "report" => return Ok(data.join("每日生产经营情况汇报自动生成工具").join("输出")),
         "market-report" => return Ok(data.join("南方分公司电力市场日报").join("输出")),
+        "power-adjust" => return Ok(data.join("功率调整助手")),
         _ => return Err("该工具没有独立输出目录".into()),
     };
     let conf = read(&data.join(module).join("config.json"))?;

@@ -74,6 +74,12 @@ def desktop_catalog(paths):
         "wps-writer": ([f("config", "写入配置", "json", ""),
                         f("selected_indexes", "执行配置序号（从 1 开始，用逗号分隔）", default="1"),
                         f("operation", "在线文档读取参数", "json", "{}")], [("preview", "预览"), ("run", "写入并回读"), ("login", "登录 WPS"), ("status", "刷新登录状态"), ("inspect", "读取文档信息")]),
+        "power-adjust": ([f("start_date", "开始日期", "date", yesterday),
+                          f("end_date", "结束日期", "date", yesterday),
+                          f("guihu_selected", "抓取归湖", "boolean", True),
+                          f("tuolian_selected", "抓取鮀莲", "boolean", True),
+                          f("haifeng_selected", "抓取海风", "boolean", True)],
+                         [("fetch", "开始抓取"), ("login", "登录")]),
     }
     for tool_id, contract in TOOL_CONTRACTS.items():
         forms[tool_id] = (contract.fields(day), contract.actions)
@@ -86,6 +92,7 @@ def desktop_catalog(paths):
         "transaction-info": "来源口径：日前 D、实际 D-3；目标 Sheet1。优先补已有日期组空值，保留非空值与公式，再从表尾接续。",
         "power-benefit": "归湖、鮀莲按 0–23 点更新 C 原始功率、J 申报功率、K 日前电量、L 日前电价、M 上网电量和 N 实时电价。默认覆盖已有数值并保留公式，取消覆盖后只补空白。海风在所选日期范围内覆盖 C 原始功率、R 申报功率、N 上网电量、M 日前电价和 O 实时电价中已完整发布的值及公式，开始日期必填。",
         "report": "三个 Excel 来源日期依次为 D-1、D、D-2。",
+        "power-adjust": "数据隔离保存在用户数据目录「功率调整助手/」。自动复用清能统一账号并自动发现归湖、鮀莲、海风三场站；清能数据按场站保存为可编辑的 Excel，缺失时自动联网补抓；申报表 .xls 走纯 Rust BIFF8 原地补丁并执行写后回读校验。",
     }
     return [dict(id=t.tool_id, name=t.name, category=t.category, description=t.description,
                  fields=forms[t.tool_id][0], actions=[dict(id=k, label=v) for k, v in forms[t.tool_id][1]],

@@ -437,6 +437,7 @@ class DesktopUI:
                 "wind-forecast": lambda: self.paths.wind_forecast_output_dir,
                 "report": lambda: data_path(self.paths.report_root / "输出"),
                 "market-report": lambda: self.paths.market_report_output_dir,
+                "power-adjust": lambda: data_path(self.paths.power_adjust_dir),
             }
             if tool in directories:
                 return str(Path(directories[tool]()).expanduser().resolve())

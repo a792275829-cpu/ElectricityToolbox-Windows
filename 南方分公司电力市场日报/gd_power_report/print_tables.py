@@ -12,22 +12,23 @@ def split_print_table_blocks(
     """Give each day-recap subtable its own repeatable header without changing cells."""
     result: list[dict[str, Any]] = []
     for block in deepcopy(blocks):
-        if block.get("block_kind") != "day-recap":
+        if block.get("block_kind") not in {"day-recap", "day-source"}:
             result.append(block)
             continue
 
         rows = block.get("rows", [])
         header_rows = int(block.get("header_rows") or 0)
-        starts = [
-            index
-            for index in range(header_rows, len(rows))
-            if index > 0
-            and rows[index].get("subtable_header")
-            and (
-                index == header_rows
-                or not rows[index - 1].get("subtable_header")
-            )
-        ]
+        # Notes need a separate table so the preceding thead cannot repeat above them.
+        starts = []
+        for index in range(max(1, header_rows), len(rows)):
+            row = rows[index]
+            previous = rows[index - 1]
+            if row.get("source_note") and not previous.get("source_note"):
+                starts.append(index)
+            elif row.get("subtable_header") and (
+                index == header_rows or not previous.get("subtable_header")
+            ):
+                starts.append(index)
         if not starts:
             result.append(block)
             continue

@@ -10,6 +10,7 @@ STATE_DIRS = {
     "transaction-info": "交易系统信息更新", "power-benefit": "功率调整收益统计表更新", "spot-price": "现货价格更新",
     "daily-pdf-parser": "广东运行日报PDF解析", "report": "每日生产经营情况汇报自动生成工具/scripts",
     "market-report": "南方分公司电力市场日报/.state", "guangdong-price": "广东电价预测",
+    "power-adjust": "功率调整助手",
 }
 
 

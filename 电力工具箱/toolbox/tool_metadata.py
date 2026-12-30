@@ -20,6 +20,7 @@ TOOL_METADATA = (
     ToolMetadata("guangdong-price", "广东电价预测", "数据采集", "抓取广东现货数据并运行日前电价预测（D+1 至 D+15）"),
     ToolMetadata("summary-upload", "出清结果汇总上传", "数据采集", "共用复盘目录，汇总电量或上传出清结果"),
     ToolMetadata("daily-pdf-parser", "广东运行日报解析上传", "数据采集", "解析运行日报并上传 PDF 与报价容量 Excel"),
+    ToolMetadata("power-adjust", "功率调整助手", "分析与报告", "清能电价分析、调整系数推荐与申报表导出"),
     ToolMetadata("trade-analysis", "出力受限分析", "分析与报告", "批量生成出力受限分析报告"),
     ToolMetadata("section-analysis", "500kV断面分析", "分析与报告", "清洗节点电价并生成拓扑断面分析网页"),
     ToolMetadata("market-report", "南方分公司电力市场日报", "分析与报告", "生成手机预览版与打印版 PDF"),

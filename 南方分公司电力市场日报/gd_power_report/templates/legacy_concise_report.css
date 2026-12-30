@@ -81,6 +81,8 @@ h3 { margin:11px 0 7px; color:var(--navy); font-size:18.5px; line-height:1.35; }
 .legacy-table-block--realtime-recap .appendix-table tbody tr { height:28.05px !important; }
 .appendix-table tbody tr.subtable-header { height:auto !important; }
 .appendix-table td { height:inherit; padding:.22px .3px; background:#fff !important; font-size:9pt !important; line-height:1.012; white-space:pre-line; }
+.legacy-table-block--day-source .appendix-table th,
+.legacy-table-block--day-source .appendix-table td { font-size:7.2pt !important; line-height:1.15; }
 .appendix-table tbody tr:nth-child(even):not(.subtable-header) td { background:#f5f7fa !important; }
 .appendix-table tbody td:first-child { background:#eaf1f8 !important; font-weight:700; }
 .appendix-table tbody tr.subtable-header td { height:auto !important; background:#dce6f2 !important; font-weight:700; }

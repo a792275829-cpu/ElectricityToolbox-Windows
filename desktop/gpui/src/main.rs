@@ -7,6 +7,7 @@ mod logs;
 mod market;
 mod paths;
 mod platform;
+mod power_adjust;
 mod redaction;
 mod rpc;
 mod system;
@@ -38,13 +39,14 @@ const SOURCES: [(&str, &str, i64); 3] = [
     ("previous_report", "D-1 日收益表", -1),
     ("d2_report", "D-2 日收益表", -2),
 ];
-const TOOL_IDS: [&str; 16] = [
+const TOOL_IDS: [&str; 17] = [
     "daily-pdf-parser",
     "group-upload",
     "guangdong-price",
     "market-report",
     "market-table",
     "online-energy",
+    "power-adjust",
     "power-benefit",
     "private-batch-upload",
     "report",
@@ -78,6 +80,7 @@ struct Pilot {
     forms: ToolForms,
     system: SystemPanel,
     wps: Wps,
+    power_adjust: power_adjust::PowerAdjustState,
     request: HashMap<String, (Value, String)>,
     date_picker: Option<dates::DatePicker>,
     date_errors: HashMap<EntityId, String>,
@@ -323,6 +326,7 @@ impl Pilot {
             forms: ToolForms::default(),
             system: SystemPanel::new(window, cx),
             wps: Wps::default(),
+            power_adjust: power_adjust::PowerAdjustState::new(window, cx),
             request: HashMap::new(),
             date_picker: None,
             date_errors: HashMap::new(),
@@ -454,6 +458,7 @@ impl Pilot {
                             view.scroll_log_to_bottom(window);
                         }
                         view.observe_wps(window, cx);
+                        view.observe_power_adjust(window, cx);
                     }
                     Err(error) if !view.closing => view.error = error,
                     _ => {}
@@ -488,6 +493,8 @@ impl Pilot {
         if tool == "wps-writer" {
             self.open_wps_workspace(window, cx);
             self.load_wps_recovery(window, cx);
+        } else if tool == "power-adjust" {
+            self.open_power_adjust(window, cx);
         }
         cx.notify();
     }
@@ -516,6 +523,8 @@ impl Pilot {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current == "wps-writer" {
             self.submit_wps(window, cx);
+        } else if self.current == "power-adjust" {
+            // Each power-adjust tab exposes explicit primary actions in the page and dock.
         } else {
             let action = self.main_action().to_owned();
             self.start_action(&action, window, cx);
@@ -1100,6 +1109,10 @@ impl Pilot {
             return true;
         }
         if key.key == "escape" && self.close_wps_panel() {
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && self.close_power_adjust_popups() {
             cx.notify();
             return true;
         }

@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod http_client;
 mod market;
+mod power_adjust;
 mod service_adapter;
 mod service_books;
 mod service_catalog;
@@ -64,6 +65,7 @@ struct State {
     queue: service_queue::Queue,
     updates: update_client::Checks,
     history: Option<service_history::History>,
+    power_adjust: power_adjust::Session,
     notify: Option<mpsc::SyncSender<()>>,
     tasks: HashMap<String, Task>,
     order: Vec<String>,
@@ -950,6 +952,13 @@ fn call(
             checks.check(service_catalog::version(config))
         }
         "updates.status" => Ok(shared.lock().unwrap().updates.status()),
+        value if value.starts_with("power_adjust.") => {
+            shared
+                .lock()
+                .unwrap()
+                .power_adjust
+                .call(config, method, params)
+        }
         value if value.starts_with("updates.") => {
             Err("Windows 版请运行新版安装程序进行更新".into())
         }
@@ -960,6 +969,13 @@ fn call(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| s == "--power-adjust-book") {
+        if let Err(error) = power_adjust::station_book::run() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).is_some_and(|s| s == "--prepare-workspace") {
         if let Err(error) = workspace::command(&args[2..]) {
             eprintln!("工作区初始化失败：{}", redact(&error.to_string()));

@@ -80,6 +80,18 @@ class ToolPaths:
         return self.power_benefit_update.parent
 
     @property
+    def power_adjust_dir(self) -> Path:
+        return self.workspace / "功率调整助手"
+
+    @property
+    def power_adjust_fetch(self) -> Path:
+        return self.power_adjust_dir / "fetch_power_adjust.py"
+
+    @property
+    def power_adjust_export(self) -> Path:
+        return self.power_adjust_dir / "export_templates.py"
+
+    @property
     def trade_analysis(self) -> Path:
         return (
             self.workspace

@@ -10,8 +10,8 @@ CANCEL_FILE_ENV = "TOOLBOX_TASK_CANCEL_FILE"
 CANCEL_EXIT_CODE = 130
 COOPERATIVE_TOOLS = frozenset({
     "daily-pdf-parser", "group-upload", "guangdong-price", "market-table",
-    "power-benefit", "private-batch-upload", "spot-price", "summary-upload",
-    "transaction-info", "wps-writer",
+    "power-adjust", "power-benefit", "private-batch-upload", "spot-price",
+    "summary-upload", "transaction-info", "wps-writer",
 })
 _check = ContextVar("toolbox_cancellation_check", default=None)
 
@@ -41,7 +41,7 @@ class CancellationToken:
 
 
 def uses_checkpoints(tool_id, action):
-    return tool_id in COOPERATIVE_TOOLS and action in {"run", "update", "predict", "preview"}
+    return tool_id in COOPERATIVE_TOOLS and action in {"run", "update", "predict", "preview", "fetch"}
 
 
 def run_with_checkpoint(check, run):
