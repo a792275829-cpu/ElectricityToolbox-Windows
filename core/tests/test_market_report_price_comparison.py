@@ -22,6 +22,36 @@ import test_market_report_optimizations as helpers
 
 
 class MarketPriceComparisonTests(unittest.TestCase):
+    def test_main_quick_report_precedes_same_day_realtime_copy(self):
+        workbook = Workbook()
+        day = date(2027, 1, 1)
+        recap = workbook.active
+        recap.title = "新快报"
+        recap["A6"] = day
+        quick = workbook.create_sheet("快报")
+        quick.merge_cells("A42:AG42")
+        quick["A42"] = (
+            "日前简析：\n1. 全省日前出清均价120.50元/兆瓦时，环比下降30.25元/兆瓦时。"
+            "\n2. 汕头厂：当日策略。"
+        )
+        quick["A43"] = "实时简析：全天实时均价200元/兆瓦时。"
+        quick["A44"] = day
+        snapshot = workbook.create_sheet("快报(实时) (2)")
+        snapshot["A42"] = "日前简析：全省日前均价500元/兆瓦时。\n2. 汕头厂：旧策略。"
+        snapshot["A43"] = day
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "current.xlsx"
+            workbook.save(path)
+            report = clearing.parse_daily_report_workbook(path)
+            price = next(card for card in report["market"]["day_ahead"]
+                         if card["label"] == "全省日前均价")
+            self.assertEqual((price["value"], price["delta"]), (120.5, -30.25))
+            self.assertEqual(report["strategies"], [{"plant": "汕头厂", "text": "当日策略。"}])
+
+        quick["A44"] = date(2026, 12, 31)
+        self.assertEqual(clearing._dated_day_narrative(workbook, day), snapshot["A42"].value)
+        workbook.close()
+
     def test_narrative_price_and_change_variants(self):
         for change, expected in (
             ("环比上涨22.57元/兆瓦时", 22.57),
