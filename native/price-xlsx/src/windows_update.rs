@@ -1,7 +1,7 @@
 //! Detached Windows installer transaction. No process discovery or forced app exit.
 #[cfg(windows)]
 mod implementation {
-    use crate::windows_update_progress::Progress;
+    use crate::windows_update_progress::{Progress, WindowWait, WINDOW_READY_TIMEOUT_MS};
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -470,6 +470,33 @@ mod implementation {
             restore_registry_key(&None,&key).unwrap();
             assert!(!command(&reg).args(["query",&key]).status().unwrap().success(),"rollback created an originally absent key");
         }
+        #[test]
+        fn read_startup_error_matches_token_and_redacts_secrets() {
+            let dir = std::env::temp_dir().join(format!("toolbox-startup-err-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("state")).unwrap();
+            let plan = relaunch_plan(&dir);
+            fs::write(
+                dir.join("state/startup-error.json"),
+                serde_json::to_vec(&json!({
+                    "token": "test-token",
+                    "error": "初始化失败 password=super-secret-value\n详情"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let summary = read_startup_error(&plan).unwrap();
+            assert!(summary.contains("初始化失败"), "{summary}");
+            assert!(!summary.contains("super-secret-value"), "{summary}");
+            assert!(!summary.contains('\n'), "{summary}");
+            fs::write(
+                dir.join("state/startup-error.json"),
+                serde_json::to_vec(&json!({"token": "other-token", "error": "stale"})).unwrap(),
+            )
+            .unwrap();
+            assert!(read_startup_error(&plan).is_none());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
     /// A missing bundled Python does not kill the Tauri host: it stays alive and
     /// only shows a startup-failure window. Verifying that the relaunched process
@@ -511,8 +538,42 @@ mod implementation {
             Err(format!("更新后的内置运行环境不完整：{}；请重新安装完整发行版", problems.join("、")))
         }
     }
-    fn install(plan: &Plan, cache: &Path, progress: &Progress) -> Result<(u32, &'static str, Option<String>), String> {
+    const STARTUP_ERROR_FILE: &str = "state/startup-error.json";
+
+    fn log_stage(started: Instant, message: &str) {
+        eprintln!(
+            "[windows-update +{:.1}s] {}",
+            started.elapsed().as_secs_f32(),
+            crate::redact(message)
+        );
+    }
+
+    fn read_startup_error(plan: &Plan) -> Option<String> {
+        let path = plan.app_home.join(STARTUP_ERROR_FILE);
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 8 * 1024 {
+            return None;
+        }
+        let value: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        if value["token"].as_str() != Some(plan.token.as_str()) {
+            return None;
+        }
+        let text = value["error"].as_str()?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let clean = crate::redact(text).replace(['\r', '\n'], " ");
+        let summary: String = clean.chars().take(240).collect();
+        Some(summary)
+    }
+
+    fn clear_startup_error(plan: &Plan) {
+        let _ = fs::remove_file(plan.app_home.join(STARTUP_ERROR_FILE));
+    }
+
+    fn install(plan: &Plan, cache: &Path, progress: &Progress, started: Instant) -> Result<(u32, &'static str, Option<String>), String> {
         progress.set(if plan.staging_dir.is_some() { "正在校验增量补丁和程序文件…" } else { "正在校验完整安装包…" });
+        let verify_started = Instant::now();
         // Keep the verified file locked against writes/deletion until NSIS exits.
         let mut installer = fs::OpenOptions::new().read(true).share_mode(1).open(&plan.installer).map_err(|e| e.to_string())?;
         let mut digest = Sha256::new();
@@ -528,6 +589,10 @@ mod implementation {
             crate::windows_delta::stage_path(&plan.target_dir,stage,&plan.token)?;
             crate::windows_delta::verify_prepared(&plan.installer,&plan.target_dir,stage,&plan.version)?;
         }
+        log_stage(
+            started,
+            &format!("安装包校验完成（耗时 {:.1}s）", verify_started.elapsed().as_secs_f32()),
+        );
         let directory = plan.app_home.join(RECOVERY_DIR);
         let _lock = Transaction::lock(&directory)?;
         if directory.join(JOURNAL_FILE).exists() { return Err("上次更新尚未完成恢复，请重新登录 Windows".into()); }
@@ -537,6 +602,7 @@ mod implementation {
         let mut transaction = Transaction::prepare(plan, cache, &directory)?;
         progress.set(if plan.staging_dir.is_some() { "正在切换到新版本…" } else { "正在安装新版本…" });
         let outcome = (|| -> Result<(u32, &'static str), String> {
+            let apply_started = Instant::now();
             move_installation(&plan.target_dir, &backup).map_err(|e| format!("旧程序目录暂不能替换，未开始安装：{e}"))?;
             let target_text = plan.target_dir.to_str().ok_or("安装路径编码无效")?;
             if target_text.contains(['"', '\r', '\n']) { return Err("安装路径包含无效字符".into()); }
@@ -554,6 +620,10 @@ mod implementation {
                 let status = child.child.wait().map_err(|e| e.to_string())?;
                 if !status.success() { return Err(format!("Windows 安装程序退出码 {}", status.code().unwrap_or(-1))); }
             }
+            log_stage(
+                started,
+                &format!("新版本文件替换完成（耗时 {:.1}s）", apply_started.elapsed().as_secs_f32()),
+            );
             let manifest: Value = serde_json::from_slice(&fs::read(plan.target_dir.join("payload/manifest.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             if manifest["version"] != plan.version || !plan.target_dir.join("electricity-toolbox.exe").is_file() {
                 return Err("安装后的版本或程序文件校验失败".into());
@@ -563,7 +633,7 @@ mod implementation {
             let mut healthy_child = None;
             let relaunched = if manifest["update_window_ready"] == true || matches!(manifest["layout"].as_u64(), Some(2 | 3)) {
                 let event = progress.ready_name().ok_or("无法创建主窗口健康确认事件")?;
-                let child = launch_healthy(plan, progress, event)?;
+                let child = launch_healthy(plan, progress, event, started)?;
                 let pid = child.id();
                 healthy_child = Some(child);
                 (pid, "spawn")
@@ -581,8 +651,10 @@ mod implementation {
         let (pid, relaunched_by) = match outcome {
             Ok(value) => value,
             Err(error) => {
+                log_stage(started, &format!("安装或健康检查失败，开始回滚：{error}"));
                 transaction.complete(&directory).and_then(|_| Transaction::forget(&directory))
                     .map_err(|e| format!("{error}；恢复尚未完成，请重新登录 Windows：{e}"))?;
+                log_stage(started, "旧程序与注册表回滚完成");
                 return Err(format!("{error}；已恢复旧程序，配置和数据保留"));
             }
         };
@@ -591,19 +663,77 @@ mod implementation {
         Ok((pid, relaunched_by, cleanup))
     }
 
-    fn launch_healthy(plan: &Plan, progress: &Progress, event: &str) -> Result<std::process::Child, String> {
+    fn launch_healthy(plan: &Plan, progress: &Progress, event: &str, started: Instant) -> Result<std::process::Child, String> {
+        clear_startup_error(plan);
+        let launch_started = Instant::now();
         let mut child = launch_command(plan.target_dir.join("electricity-toolbox.exe"), plan, Some(event))
             .spawn().map_err(|e| format!("新版启动失败：{e}"))?;
+        let pid = child.id();
+        log_stage(started, &format!("已启动新版主程序（PID {pid}），等待工作区同步和主窗口就绪"));
         let healthy = (|| {
-            if progress.wait_for_window(child.id()) != Some(true) {
-                return Err("新版未确认业务后台和主窗口就绪".to_owned());
+            match progress.wait_for_window(pid) {
+                WindowWait::Ready => {
+                    log_stage(
+                        started,
+                        &format!("新版已确认主窗口就绪（启动耗时 {:.1}s）", launch_started.elapsed().as_secs_f32()),
+                    );
+                }
+                WindowWait::Exited => {
+                    let exit_code = {
+                        let wait_deadline = Instant::now() + Duration::from_millis(200);
+                        loop {
+                            match child.try_wait() {
+                                Ok(Some(status)) => break status.code(),
+                                Ok(None) if Instant::now() < wait_deadline => thread::sleep(Duration::from_millis(10)),
+                                _ => break None,
+                            }
+                        }
+                    };
+                    let detail = read_startup_error(plan);
+                    clear_startup_error(plan);
+                    let code_text = exit_code.map(|c| format!("（退出码 {c}）")).unwrap_or_default();
+                    let message = match detail {
+                        Some(summary) => format!("新版在确认就绪前退出{code_text}：{summary}"),
+                        None => format!("新版未确认业务后台和主窗口就绪（进程提前退出{code_text}）"),
+                    };
+                    log_stage(
+                        started,
+                        &format!("等待就绪失败（耗时 {:.1}s）：{message}", launch_started.elapsed().as_secs_f32()),
+                    );
+                    return Err(message);
+                }
+                WindowWait::TimedOut => {
+                    let detail = read_startup_error(plan);
+                    clear_startup_error(plan);
+                    let seconds = WINDOW_READY_TIMEOUT_MS / 1000;
+                    let message = match detail {
+                        Some(summary) => format!("新版等待主窗口就绪超时（{seconds} 秒），启动报错：{summary}"),
+                        None => format!("新版未确认业务后台和主窗口就绪（等待超过 {seconds} 秒）"),
+                    };
+                    log_stage(started, &message);
+                    return Err(message);
+                }
+                WindowWait::Unavailable => {
+                    return Err("新版未确认业务后台和主窗口就绪".to_owned());
+                }
             }
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                    return Err("新版在启动健康观察期内退出".to_owned());
+                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    let code_text = status.code().map(|c| format!("（退出码 {c}）")).unwrap_or_default();
+                    let detail = read_startup_error(plan);
+                    clear_startup_error(plan);
+                    let message = match detail {
+                        Some(summary) => format!("新版在启动健康观察期内退出{code_text}：{summary}"),
+                        None => format!("新版在启动健康观察期内退出{code_text}"),
+                    };
+                    log_stage(started, &message);
+                    return Err(message);
                 }
-                if Instant::now() >= deadline { return Ok(()); }
+                if Instant::now() >= deadline {
+                    clear_startup_error(plan);
+                    return Ok(());
+                }
                 thread::sleep(Duration::from_millis(50));
             }
         })();
@@ -763,12 +893,21 @@ mod implementation {
                 return Err(format!("无法隔离更新助手的日志句柄：{}", std::io::Error::last_os_error()));
             }
         }
+        let started = Instant::now();
         let cache = path.parent().ok_or("更新计划路径无效")?.canonicalize().map_err(|e| e.to_string())?;
         let plan: Plan = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let handles = validate(&plan, &cache)?;
         if plan.app_home.join(RECOVERY_DIR).join(JOURNAL_FILE).exists() {
             return Err("上次更新尚未完成恢复，请重新登录 Windows".into());
         }
+        log_stage(
+            started,
+            &format!(
+                "计划校验通过：目标版本 {}（模式 {}）",
+                plan.version,
+                if plan.is_delta() { "delta" } else { "full" }
+            ),
+        );
         report(&cache, &plan, json!({"state":"ready","version":plan.version}))?;
         let mut exited = false;
         let outcome = (|| -> Result<(u32, &'static str, Option<String>), String> {
@@ -781,6 +920,7 @@ mod implementation {
                     _ => thread::sleep(Duration::from_millis(20)),
                 }
             }
+            log_stage(started, "已收到提交指令，等待旧进程退出");
             let progress = Progress::start(&plan.token);
             let deadline = Instant::now() + Duration::from_millis(plan.wait_timeout_ms);
             loop {
@@ -789,11 +929,13 @@ mod implementation {
                 if Instant::now() >= deadline { return Err("旧程序尚未完全退出，未替换程序".into()); }
                 thread::sleep(Duration::from_millis(20));
             }
+            log_stage(started, "旧进程已全部退出，开始执行更新");
             report(&cache, &plan, json!({"state":"installing","version":plan.version}))?;
-            install(&plan, &cache, &progress)
+            install(&plan, &cache, &progress, started)
         })();
         match outcome {
             Ok((pid, relaunched_by, warning)) => {
+                log_stage(started, &format!("更新成功（新进程 PID {pid}，方式 {relaunched_by}）"));
                 report(&cache, &plan, json!({"state":"succeeded","version":plan.version,"relaunch_pid":pid,
                     "relaunch_via":relaunched_by,"cleanup_warning":warning}))
             }

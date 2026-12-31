@@ -263,9 +263,11 @@ impl Pilot {
                         }
                         if let Some(event_name) = ready_event.clone() {
                             let service = view.backend.clone();
+                            let boot_home = view.paths.app_home.clone();
                             window.on_next_frame(move |window, _| {
                                 let event_name = event_name.clone();
                                 let service = service.clone();
+                                let boot_home = boot_home.clone();
                                 window.on_next_frame(move |window, cx| {
                                     window
                                         .spawn(cx, async move |cx| {
@@ -275,6 +277,11 @@ impl Pilot {
                                                 })
                                                 .await;
                                             if !ping_ok {
+                                                platform::record_startup_error(
+                                                    Some(&boot_home),
+                                                    "gpui-ready",
+                                                    "业务后台 ping 健康检查未通过",
+                                                );
                                                 return;
                                             }
                                             for _ in 0..25 {
@@ -284,6 +291,7 @@ impl Pilot {
                                                     })
                                                     .unwrap_or(false);
                                                 if visible {
+                                                    platform::clear_startup_error(&boot_home);
                                                     platform::signal_update_ready(&event_name);
                                                     return;
                                                 }
@@ -291,6 +299,11 @@ impl Pilot {
                                                     .timer(std::time::Duration::from_millis(80))
                                                     .await;
                                             }
+                                            platform::record_startup_error(
+                                                Some(&boot_home),
+                                                "gpui-ready",
+                                                "主窗口在 2 秒内未进入可见状态",
+                                            );
                                         })
                                         .detach();
                                 });
@@ -298,6 +311,11 @@ impl Pilot {
                         }
                     }
                     Err(error) => {
+                        platform::record_startup_error(
+                            Some(&view.paths.app_home),
+                            "gpui-bootstrap",
+                            &error,
+                        );
                         eprintln!("工具箱启动失败：{error}");
                         view.error = error;
                     }
@@ -1177,7 +1195,11 @@ fn run_smoke_check(backend: &Arc<Backend>) -> Result<(), String> {
     Ok(())
 }
 
-fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
+fn run(
+    args: &[std::ffi::OsString],
+    smoke: bool,
+    resolved_home: &mut Option<PathBuf>,
+) -> Result<(), String> {
     let mut source = None;
     let mut isolated = false;
     let mut isolated_home = None;
@@ -1229,6 +1251,7 @@ fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
         ToolPaths::installed(root, isolated, isolated_home)?
     };
     let title = paths.window_title();
+    *resolved_home = Some(paths.app_home.clone());
 
     let _instance_guard = if smoke {
         None
@@ -1314,7 +1337,9 @@ fn run(args: &[std::ffi::OsString], smoke: bool) -> Result<(), String> {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let smoke = args.iter().any(|arg| arg == "--smoke");
-    if let Err(err) = run(&args, smoke) {
+    let mut resolved_home = None;
+    if let Err(err) = run(&args, smoke, &mut resolved_home) {
+        platform::record_startup_error(resolved_home.as_deref(), "gpui-startup", &err);
         if smoke {
             eprintln!("GPUI_SMOKE_ERR={err}");
         } else {

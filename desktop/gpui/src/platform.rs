@@ -28,6 +28,82 @@ fn to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+const STARTUP_LOG_MAX_BYTES: u64 = 512 * 1024;
+const READY_EVENT_PREFIX: &str = r"Local\ElectricityToolbox.UpdateReady.";
+
+fn fallback_app_home() -> Option<PathBuf> {
+    std::env::var_os("TOOLBOX_APP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|root| PathBuf::from(root).join("com.electricity.toolbox"))
+        })
+}
+
+fn update_ready_token() -> Option<String> {
+    let raw = std::env::var_os("TOOLBOX_UPDATE_READY_EVENT")?;
+    let name = raw.to_str()?;
+    let token = name.strip_prefix(READY_EVENT_PREFIX)?;
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+pub fn record_startup_error(app_home: Option<&Path>, stage: &str, error: &str) {
+    let Some(home) = app_home.map(Path::to_path_buf).or_else(fallback_app_home) else {
+        return;
+    };
+    let clean = crate::redaction::redact(error).replace(['\r', '\n'], " ");
+    let _ = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let dir = home.join("logs");
+        std::fs::create_dir_all(&dir)?;
+        let log_path = dir.join("desktop-startup.log");
+        if std::fs::metadata(&log_path)
+            .map(|m| m.len() >= STARTUP_LOG_MAX_BYTES)
+            .unwrap_or(false)
+        {
+            let rotated = dir.join("desktop-startup.log.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(&log_path, &rotated);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
+        writeln!(file, "[{now}] [ERROR] [{stage}] {clean}")?;
+        Ok(())
+    })();
+
+    if let Some(token) = update_ready_token() {
+        let _ = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let dir = home.join("state");
+            std::fs::create_dir_all(&dir)?;
+            let target = dir.join("startup-error.json");
+            let tmp = dir.join("startup-error.tmp");
+            let summary: String = clean.chars().take(600).collect();
+            let payload = serde_json::json!({
+                "token": token,
+                "stage": stage,
+                "error": summary,
+            });
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(serde_json::to_string(&payload).unwrap_or_default().as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            let _ = std::fs::remove_file(&target);
+            std::fs::rename(&tmp, &target)?;
+            Ok(())
+        })();
+    }
+}
+
+pub fn clear_startup_error(app_home: &Path) {
+    let _ = std::fs::remove_file(app_home.join("state/startup-error.json"));
+}
+
 pub fn show_startup_error(error: &str) {
     #[cfg(windows)]
     {
@@ -408,5 +484,28 @@ mod tests {
         assert!(validate_open_target(r"\\attacker\share\doc.xlsx").is_err());
         assert!(validate_open_target("file:///C:/Windows/System32/cmd.exe").is_err());
         assert!(validate_open_target("ms-msdt:/id").is_err());
+    }
+
+    #[test]
+    fn startup_error_log_redacts_secrets_and_clear_removes_state_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "toolbox-gpui-startup-log-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        std::fs::write(dir.join("state/startup-error.json"), "{}").unwrap();
+        record_startup_error(
+            Some(&dir),
+            "gpui-startup",
+            "准备失败 password=secret-token\n第二行",
+        );
+        let content = std::fs::read_to_string(dir.join("logs/desktop-startup.log")).unwrap();
+        assert!(content.contains("[gpui-startup]"), "{content}");
+        assert!(content.contains("准备失败"), "{content}");
+        assert!(!content.contains("secret-token"), "{content}");
+        clear_startup_error(&dir);
+        assert!(!dir.join("state/startup-error.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
