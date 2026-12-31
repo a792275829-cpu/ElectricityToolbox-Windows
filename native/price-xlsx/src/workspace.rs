@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs::{self, File},
-    io::{self, Error, Result},
+    fs::{self, File, OpenOptions},
+    io::{self, Error, Read, Result, Write},
     os::windows::{fs::MetadataExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
@@ -16,6 +16,43 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 type Files = BTreeMap<String, String>;
+
+const STARTUP_LOG_MAX_BYTES: u64 = 512 * 1024;
+
+pub(crate) fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub(crate) fn append_startup_log(home: &Path, level: &str, source: &str, message: &str) {
+    let _ = (|| -> Result<()> {
+        let dir = home.join("logs");
+        fs::create_dir_all(&dir)?;
+        let log_path = dir.join("desktop-startup.log");
+        if fs::metadata(&log_path)
+            .map(|m| m.len() >= STARTUP_LOG_MAX_BYTES)
+            .unwrap_or(false)
+        {
+            let rotated = dir.join("desktop-startup.log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&log_path, &rotated);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let clean = crate::redact(message).replace(['\r', '\n'], " ");
+        writeln!(file, "[{timestamp}] [{level}] [{source}] {clean}")?;
+        Ok(())
+    })();
+}
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
@@ -36,6 +73,25 @@ fn safe(root: &Path, name: &str) -> Result<PathBuf> {
     }
     Ok(path)
 }
+fn safe_cached(root: &Path, name: &str, verified_dirs: &mut HashSet<PathBuf>) -> Result<PathBuf> {
+    if !valid_name(name) {
+        return Err(Error::other("工作区包含无效相对路径"));
+    }
+    let mut path = root.to_owned();
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let is_leaf = parts.peek().is_none();
+        if !is_leaf && verified_dirs.contains(&path) {
+            continue;
+        }
+        let info = metadata(&path)?;
+        if !is_leaf && info.is_some_and(|m| m.is_dir()) {
+            verified_dirs.insert(path.clone());
+        }
+    }
+    Ok(path)
+}
 fn read(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
@@ -44,24 +100,49 @@ fn save(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 fn copy(source: &Path, target: &Path, replace: bool, expected: Option<&str>) -> Result<()> {
+    copy_with_options(source, target, replace, expected, true).map(|_| ())
+}
+fn copy_with_options(
+    source: &Path,
+    target: &Path,
+    replace: bool,
+    expected: Option<&str>,
+    sync: bool,
+) -> Result<u64> {
     let parent = target
         .parent()
         .ok_or_else(|| Error::other("无效目标路径"))?;
     fs::create_dir_all(parent)?;
+    let mut reader = File::open(source)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
-    io::copy(&mut File::open(source)?, &mut tmp)?;
-    tmp.as_file().sync_all()?;
-    if let Some(hash) = expected {
-        if digest(&mut File::open(tmp.path())?)? != hash {
+    let mut hash = expected.map(|_| Sha256::new());
+    let mut buf = [0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let count = reader.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        if let Some(digest) = &mut hash {
+            digest.update(&buf[..count]);
+        }
+        tmp.write_all(&buf[..count])?;
+        written += count as u64;
+    }
+    if let (Some(expected), Some(digest)) = (expected, hash) {
+        if format!("{:x}", digest.finalize()) != expected {
             return Err(Error::other("工作区文件复制校验失败"));
         }
+    }
+    if sync {
+        tmp.as_file().sync_all()?;
     }
     if replace {
         tmp.persist(target)?;
     } else {
         tmp.persist_noclobber(target)?;
     }
-    Ok(())
+    Ok(written)
 }
 fn digest(file: &mut File) -> Result<String> {
     let mut hash = Sha256::new();
@@ -141,6 +222,7 @@ struct Change {
     name: String,
     target: PathBuf,
     original: Option<String>,
+    original_sig: Option<Value>,
     replacement: Option<PathBuf>,
 }
 fn install(payload: &Path, home: &Path, mut manifest: Value) -> Result<()> {
@@ -182,13 +264,16 @@ fn install(payload: &Path, home: &Path, mut manifest: Value) -> Result<()> {
     }
     let app = safe(home, "app")?;
     let source = safe(payload, "app")?;
+    let mut app_dirs = HashSet::new();
+    let mut source_dirs = HashSet::new();
+    let mut backup_dirs = HashSet::new();
     let mut signatures = json!({});
     let mut changes = Vec::new();
     let mut conflict = false;
     for name in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-        let target = safe(&app, name)?;
+        let target = safe_cached(&app, name, &mut app_dirs)?;
         let expected = new.get(name);
-        let original = if target.try_exists()? {
+        let (original, original_sig) = if target.try_exists()? {
             let (hash, sig) = inspect(&target, old.get(name), &previous["file_signatures"][name])?;
             if Some(&hash) == expected {
                 if let Some(sig) = sig {
@@ -197,14 +282,14 @@ fn install(payload: &Path, home: &Path, mut manifest: Value) -> Result<()> {
                 continue;
             }
             conflict |= Some(&hash) != old.get(name);
-            Some(hash)
+            (Some(hash), sig)
         } else if expected.is_none() {
             continue;
         } else {
-            None
+            (None, None)
         };
         let replacement = if let Some(hash) = expected {
-            let path = safe(&source, name)?;
+            let path = safe_cached(&source, name, &mut source_dirs)?;
             verify(&path, hash)?;
             Some(path)
         } else {
@@ -214,6 +299,7 @@ fn install(payload: &Path, home: &Path, mut manifest: Value) -> Result<()> {
             name: name.clone(),
             target,
             original,
+            original_sig,
             replacement,
         });
     }
@@ -247,41 +333,69 @@ fn install(payload: &Path, home: &Path, mut manifest: Value) -> Result<()> {
     // All originals must be safely backed up before the first replacement.
     for change in &changes {
         if let Some(hash) = &change.original {
-            copy(
+            copy_with_options(
                 &change.target,
-                &safe(&backup, &change.name)?,
+                &safe_cached(&backup, &change.name, &mut backup_dirs)?,
                 false,
                 Some(hash),
-            )?
+                false,
+            )?;
         }
     }
     let mut done = 0;
     let result = (|| -> Result<()> {
         for change in &changes {
             let name = &change.name;
-            let target = safe(&app, name)?;
+            let target = safe_cached(&app, name, &mut app_dirs)?;
             if let Some(hash) = &change.original {
-                verify(&target, hash)?
-            }
-            if let Some(src) = &change.replacement {
-                copy(src, &target, change.original.is_some(), Some(&new[name]))?;
-            } else {
-                fs::remove_file(&target)?
-            }
-            done += 1;
-            if change.replacement.is_some() {
-                let (hash, sig) = inspect(&target, None, &Value::Null)?;
-                if hash != new[name] {
-                    return Err(Error::other("同步后校验失败"));
+                let unchanged = change.original_sig.as_ref().is_some_and(|expected_sig| {
+                    File::open(&target)
+                        .ok()
+                        .and_then(|file| signature(&file))
+                        .as_ref()
+                        == Some(expected_sig)
+                });
+                if !unchanged {
+                    verify(&target, hash)?;
                 }
+            }
+            let written = if let Some(src) = &change.replacement {
+                Some(copy_with_options(
+                    src,
+                    &target,
+                    change.original.is_some(),
+                    Some(&new[name]),
+                    false,
+                )?)
+            } else {
+                fs::remove_file(&target)?;
+                None
+            };
+            done += 1;
+            if let Some(expected_len) = written {
+                let file = File::open(&target)?;
+                let sig = if file.metadata()?.len() == expected_len {
+                    signature(&file)
+                } else {
+                    None
+                };
                 if let Some(sig) = sig {
-                    signatures[name] = sig
+                    signatures[name] = sig;
+                } else {
+                    drop(file);
+                    let (hash, sig) = inspect(&target, None, &Value::Null)?;
+                    if hash != new[name] {
+                        return Err(Error::other("同步后校验失败"));
+                    }
+                    if let Some(sig) = sig {
+                        signatures[name] = sig;
+                    }
                 }
             }
         }
         // User data is create-only, including when retrying an interrupted upgrade.
         for (src, target, hash) in seeds {
-            copy(&src, &target, false, Some(hash))?
+            copy_with_options(&src, &target, false, Some(hash), true)?;
         }
         manifest["file_signatures"] = signatures;
         save(&state, &manifest)
@@ -292,7 +406,14 @@ fn install(payload: &Path, home: &Path, mut manifest: Value) -> Result<()> {
             let restore = (|| -> Result<()> {
                 let target = safe(&app, &change.name)?;
                 if let Some(hash) = &change.original {
-                    copy(&safe(&backup, &change.name)?, &target, true, Some(hash))
+                    copy_with_options(
+                        &safe(&backup, &change.name)?,
+                        &target,
+                        true,
+                        Some(hash),
+                        false,
+                    )
+                    .map(|_| ())
                 } else {
                     fs::remove_file(target)
                 }
@@ -330,10 +451,28 @@ pub fn command(args: &[String]) -> Result<()> {
     if p.starts_with(&h) || h.starts_with(&p) {
         return Err(Error::other("安装目录与工作区重叠"));
     }
-    layout::initialize(home)?;
-    // The versioned backup directory can push otherwise valid managed paths
-    // past MAX_PATH. Pass the canonical Windows paths to tempfile as well.
-    install(&p, &h, manifest)
+    // Pass the canonical extended-length path for filesystem ops (long Windows paths > MAX_PATH)
+    // while keeping the caller's spelling (`home`) for matching/rewriting user config paths
+    // (which may use either Windows 8.3 short names or expanded long names).
+    if let Err(error) = layout::initialize_with_display(&h, home) {
+        append_startup_log(
+            &h,
+            "ERROR",
+            "prepare-workspace",
+            &format!("工作区布局迁移失败：{error}"),
+        );
+        return Err(error);
+    }
+    if let Err(error) = install(&p, &h, manifest) {
+        append_startup_log(
+            &h,
+            "ERROR",
+            "prepare-workspace",
+            &format!("工作区源码同步失败：{error}"),
+        );
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -98,6 +98,24 @@ fn map_v2_to_v3(rel: &str) -> Option<String> {
     None
 }
 
+const LEGACY_BROWSER_PROFILES: [&str; 3] = [
+    "wps-browser-profile",
+    ".browser-profile",
+    ".browser-profile-uploader",
+];
+
+const LEGACY_BROWSER_FILES: [&str; 2] = ["wps-chrome.pid", "wps-chrome-state.json"];
+
+fn is_legacy_profile_name(name: &str) -> bool {
+    LEGACY_BROWSER_PROFILES.contains(&name)
+}
+
+fn is_legacy_browser_file(rel: &str) -> bool {
+    rel.rsplit('/')
+        .next()
+        .is_some_and(|name| LEGACY_BROWSER_FILES.contains(&name))
+}
+
 fn scan(root: &Path, dir: &Path, items: &mut Vec<String>, dirs: &mut Vec<PathBuf>) -> Result<()> {
     for child in fs::read_dir(dir)? {
         let path = child?.path();
@@ -116,6 +134,64 @@ fn scan(root: &Path, dir: &Path, items: &mut Vec<String>, dirs: &mut Vec<PathBuf
         }
     }
     Ok(())
+}
+
+fn scan_v3(
+    root: &Path,
+    dir: &Path,
+    items: &mut Vec<String>,
+    legacy_profiles: &mut Vec<String>,
+    dirs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for child in fs::read_dir(dir)? {
+        let path = child?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_str()
+            .ok_or_else(|| Error::other("旧目录文件名无效"))?
+            .replace('\\', "/");
+        if meta.is_dir() && meta.file_attributes() & 0x400 == 0 {
+            let folder_name = rel.rsplit('/').next().unwrap_or("");
+            if is_legacy_profile_name(folder_name) && map_v2_to_v3(&rel).is_some() {
+                legacy_profiles.push(rel);
+            } else {
+                scan_v3(root, &path, items, legacy_profiles, dirs)?;
+                dirs.push(path);
+            }
+        } else {
+            items.push(rel);
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_dirs(dir: &Path) -> Result<bool> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+        return Ok(false);
+    }
+    let mut all_empty = true;
+    for child in fs::read_dir(dir)? {
+        let path = child?.path();
+        let child_meta = fs::symlink_metadata(&path)?;
+        if child_meta.is_dir() && child_meta.file_attributes() & 0x400 == 0 {
+            if !prune_empty_dirs(&path)? {
+                all_empty = false;
+            }
+        } else {
+            all_empty = false;
+        }
+    }
+    if all_empty {
+        fs::remove_dir(dir)?;
+    }
+    Ok(all_empty)
 }
 
 // Profile symlinks are moved as leaf entries. Never follow them or a parent junction.
@@ -143,6 +219,17 @@ fn move_entry(from: &Path, to: &Path) -> Result<()> {
         return Err(Error::other("迁移目标已存在，两份文件均已保留"));
     }
     fs::rename(from, to)
+}
+
+fn move_entry_labeled(home: &Path, from_rel: &str, to_rel: &str) -> Result<()> {
+    let from = leaf(home, from_rel)?;
+    let to = leaf(home, to_rel)?;
+    move_entry(&from, &to).map_err(|error| {
+        Error::new(
+            error.kind(),
+            format!("无法迁移 `{from_rel}` -> `{to_rel}`（可能正被其他程序占用）：{error}"),
+        )
+    })
 }
 
 fn config(name: &str) -> bool {
@@ -249,53 +336,34 @@ fn relative_to_base<'a>(path: &'a Path, base_dir: &Path) -> Option<&'a Path> {
     Some(parts.as_path())
 }
 
-fn rewrite_v2(value: &mut Value, home: &Path, legacy: &Path, managed: &HashSet<String>) -> Result<()> {
+fn rewrite_v2(
+    value: &mut Value,
+    bases: &[(PathBuf, PathBuf)],
+    managed: &HashSet<String>,
+) -> Result<()> {
     match value {
         Value::Object(map) => {
             for v in map.values_mut() {
-                rewrite_v2(v, home, legacy, managed)?
+                rewrite_v2(v, bases, managed)?
             }
         }
         Value::Array(list) => {
             for v in list {
-                rewrite_v2(v, home, legacy, managed)?
+                rewrite_v2(v, bases, managed)?
             }
         }
         Value::String(path) if Path::new(path).is_absolute() => {
-            let path_abs = std::path::absolute(&*path)?;
-            if let Some(rel) = relative_to_base(&path_abs, legacy) {
-                let name = rel.to_string_lossy().replace('\\', "/");
-                if !name.is_empty() {
-                    *path = leaf(home, &destination(&name, managed))?
-                        .to_string_lossy()
-                        .into_owned()
-                }
-            }
-        }
-        _ => (),
-    }
-    Ok(())
-}
-
-fn rewrite_v3(value: &mut Value, home: &Path, data_dir: &Path, app_dir: &Path) -> Result<()> {
-    match value {
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                rewrite_v3(v, home, data_dir, app_dir)?
-            }
-        }
-        Value::Array(list) => {
-            for v in list {
-                rewrite_v3(v, home, data_dir, app_dir)?
-            }
-        }
-        Value::String(path) if Path::new(path).is_absolute() => {
-            let path_abs = std::path::absolute(&*path)?;
-            for (prefix, base) in [("data", data_dir), ("app", app_dir)] {
-                if let Some(rel) = relative_to_base(&path_abs, base) {
+            let path_abs = plain_path(&std::path::absolute(&*path)?);
+            for (legacy_base, home_base) in bases {
+                if let Some(rel) = relative_to_base(&path_abs, legacy_base) {
                     let name = rel.to_string_lossy().replace('\\', "/");
-                    if let Some(mapped) = map_v2_to_v3(&name) {
-                        *path = leaf(home, &format!("{prefix}/{mapped}"))?
+                    if !name.is_empty() {
+                        let target = destination(&name, managed);
+                        if !valid_name(&target) {
+                            return Err(Error::other("非法迁移路径"));
+                        }
+                        *path = home_base
+                            .join(target.replace('/', "\\"))
                             .to_string_lossy()
                             .into_owned();
                         break;
@@ -308,7 +376,63 @@ fn rewrite_v3(value: &mut Value, home: &Path, data_dir: &Path, app_dir: &Path) -
     Ok(())
 }
 
-fn migrate_v1_to_v2(home: &Path, state: &Path, journal: &Path) -> Result<()> {
+fn rewrite_v3(value: &mut Value, homes: &[PathBuf]) -> Result<()> {
+    match value {
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                rewrite_v3(v, homes)?
+            }
+        }
+        Value::Array(list) => {
+            for v in list {
+                rewrite_v3(v, homes)?
+            }
+        }
+        Value::String(path) if Path::new(path).is_absolute() => {
+            let path_abs = plain_path(&std::path::absolute(&*path)?);
+            'outer: for home_base in homes {
+                let data_base = home_base.join("data");
+                let app_base = home_base.join("app");
+                for (prefix, base) in [("data", &data_base), ("app", &app_base)] {
+                    if let Some(rel) = relative_to_base(&path_abs, base) {
+                        let name = rel.to_string_lossy().replace('\\', "/");
+                        if let Some(mapped) = map_v2_to_v3(&name) {
+                            let target = format!("{prefix}/{mapped}");
+                            if !valid_name(&target) {
+                                return Err(Error::other("非法迁移路径"));
+                            }
+                            *path = home_base
+                                .join(target.replace('/', "\\"))
+                                .to_string_lossy()
+                                .into_owned();
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+fn display_homes(home: &Path, display_home: &Path) -> Vec<PathBuf> {
+    let mut homes = Vec::with_capacity(2);
+    let primary = plain_path(display_home);
+    let canonical = plain_path(home);
+    homes.push(primary.clone());
+    if canonical != primary {
+        homes.push(canonical);
+    }
+    homes
+}
+
+fn migrate_v1_to_v2(
+    home: &Path,
+    display_home: &Path,
+    state: &Path,
+    journal: &Path,
+) -> Result<()> {
     recover_v2(home, journal)?;
     let legacy = safe(home, "workspace")?;
     let mut items = Vec::new();
@@ -341,6 +465,10 @@ fn migrate_v1_to_v2(home: &Path, state: &Path, journal: &Path) -> Result<()> {
     }
     save(journal, &serde_json::to_value(&plan)?)?;
     let mut counts: BTreeMap<_, usize> = DIRS.into_iter().map(|name| (name, 0)).collect();
+    let rewrite_bases: Vec<(PathBuf, PathBuf)> = display_homes(home, display_home)
+        .into_iter()
+        .map(|h| (h.join("workspace"), h))
+        .collect();
     let outcome = (|| -> Result<()> {
         for (from, to) in &plan.moves {
             move_entry(&leaf(home, from)?, &leaf(home, to)?)?;
@@ -356,7 +484,7 @@ fn migrate_v1_to_v2(home: &Path, state: &Path, journal: &Path) -> Result<()> {
             }
             let original = read(&path)?;
             let mut next = original.clone();
-            rewrite_v2(&mut next, home, &legacy, &managed)?;
+            rewrite_v2(&mut next, &rewrite_bases, &managed)?;
             if original == next {
                 continue;
             }
@@ -383,25 +511,39 @@ fn migrate_v1_to_v2(home: &Path, state: &Path, journal: &Path) -> Result<()> {
     Ok(())
 }
 
-fn migrate_v2_to_v3(home: &Path, state: &Path, journal: &Path) -> Result<()> {
+fn migrate_v2_to_v3(
+    home: &Path,
+    display_home: &Path,
+    state: &Path,
+    journal: &Path,
+) -> Result<()> {
     recover_v3(home, journal)?;
     let data_dir = safe(home, "data")?;
-    let app_dir = safe(home, "app")?;
+    let _app_dir = safe(home, "app")?;
+    let homes = display_homes(home, display_home);
     let mut items = Vec::new();
+    let mut legacy_profiles = Vec::new();
     let mut dirs = Vec::new();
     if data_dir.try_exists()? {
-        scan(&data_dir, &data_dir, &mut items, &mut dirs)?;
+        scan_v3(&data_dir, &data_dir, &mut items, &mut legacy_profiles, &mut dirs)?;
     }
     let mut plan = Journal::default();
+    let mut best_effort_files = Vec::new();
     let mut targets = HashSet::new();
     let mut all_final_files = Vec::new();
     for rel in &items {
         if let Some(mapped) = map_v2_to_v3(rel) {
             let to = format!("data/{mapped}");
+            if is_legacy_browser_file(rel) {
+                best_effort_files.push((format!("data/{rel}"), to));
+                continue;
+            }
             if !targets.insert(collision_key(&to).map_err(Error::other)?)
                 || exists(&leaf(home, &to)?)?
             {
-                return Err(Error::other("v3 迁移目标冲突，已保留用户数据"));
+                return Err(Error::other(format!(
+                    "v3 迁移目标冲突（`{to}` 已存在），已保留用户数据"
+                )));
             }
             plan.moves.push((format!("data/{rel}"), to.clone()));
             all_final_files.push(to);
@@ -411,9 +553,10 @@ fn migrate_v2_to_v3(home: &Path, state: &Path, journal: &Path) -> Result<()> {
     }
     save(journal, &serde_json::to_value(&plan)?)?;
     let mut counts: BTreeMap<_, usize> = DIRS.into_iter().map(|name| (name, 0)).collect();
+    let mut skipped_legacy = Vec::new();
     let outcome = (|| -> Result<()> {
         for (from, to) in &plan.moves {
-            move_entry(&leaf(home, from)?, &leaf(home, to)?)?;
+            move_entry_labeled(home, from, to)?;
             *counts.get_mut("data").unwrap() += 1;
         }
         for name in &all_final_files {
@@ -426,7 +569,7 @@ fn migrate_v2_to_v3(home: &Path, state: &Path, journal: &Path) -> Result<()> {
             }
             let original = read(&path)?;
             let mut next = original.clone();
-            rewrite_v3(&mut next, home, &data_dir, &app_dir)?;
+            rewrite_v3(&mut next, &homes)?;
             if original == next {
                 continue;
             }
@@ -436,10 +579,89 @@ fn migrate_v2_to_v3(home: &Path, state: &Path, journal: &Path) -> Result<()> {
             save(journal, &serde_json::to_value(&plan)?)?;
             save(&path, &next)?;
         }
-        save(
-            state,
-            &json!({"version":3,"moved_files":counts,"rewritten_configs":plan.rewritten_configs.len()}),
-        )
+        // Best-effort migration for legacy browser profile directories and PID/state files:
+        // these are obsolete Chromium caches (auth now uses cookie JSON files) and may be held
+        // open by an external browser process during an update. Never block or roll back the
+        // business migration when a legacy browser profile is locked.
+        for old_rel in &legacy_profiles {
+            let Some(mapped) = map_v2_to_v3(old_rel) else {
+                continue;
+            };
+            let from_rel = format!("data/{old_rel}");
+            let to_rel = format!("data/{mapped}");
+            let (src, dst) = match (leaf(home, &from_rel), leaf(home, &to_rel)) {
+                (Ok(src), Ok(dst)) => (src, dst),
+                (Err(e), _) | (_, Err(e)) => {
+                    skipped_legacy.push(from_rel.clone());
+                    append_startup_log(
+                        home,
+                        "WARN",
+                        "layout-v3",
+                        &format!("跳过路径无效的遗留浏览器目录 `{from_rel}`：{e}"),
+                    );
+                    continue;
+                }
+            };
+            if exists(&dst).unwrap_or(true) {
+                let _ = prune_empty_dirs(&dst);
+                if exists(&dst).unwrap_or(true) {
+                    skipped_legacy.push(from_rel.clone());
+                    append_startup_log(
+                        home,
+                        "WARN",
+                        "layout-v3",
+                        &format!("目标遗留浏览器目录 `{to_rel}` 已存在且非空，已跳过迁移 `{from_rel}`"),
+                    );
+                    continue;
+                }
+            }
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match fs::rename(&src, &dst) {
+                Ok(()) => *counts.get_mut("data").unwrap() += 1,
+                Err(error) => {
+                    skipped_legacy.push(from_rel.clone());
+                    append_startup_log(
+                        home,
+                        "WARN",
+                        "layout-v3",
+                        &format!(
+                            "跳过被占用或无法迁移的遗留浏览器目录 `{from_rel}` -> `{to_rel}`：{error}"
+                        ),
+                    );
+                }
+            }
+        }
+        for (from_rel, to_rel) in &best_effort_files {
+            if let (Ok(src), Ok(dst)) = (leaf(home, from_rel), leaf(home, to_rel)) {
+                if !exists(&dst).unwrap_or(true) {
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match fs::rename(&src, &dst) {
+                        Ok(()) => *counts.get_mut("data").unwrap() += 1,
+                        Err(error) => {
+                            append_startup_log(
+                                home,
+                                "WARN",
+                                "layout-v3",
+                                &format!("跳过被占用的遗留浏览器状态文件 `{from_rel}`：{error}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut state_value = json!({
+            "version": 3,
+            "moved_files": counts,
+            "rewritten_configs": plan.rewritten_configs.len()
+        });
+        if !skipped_legacy.is_empty() {
+            state_value["skipped_legacy_profiles"] = json!(skipped_legacy);
+        }
+        save(state, &state_value)
     })();
     if outcome.is_err() {
         recover_v3(home, journal)?;
@@ -457,7 +679,12 @@ fn migrate_v2_to_v3(home: &Path, state: &Path, journal: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn initialize(home: &Path) -> Result<()> {
+    initialize_with_display(home, home)
+}
+
+pub(super) fn initialize_with_display(home: &Path, display_home: &Path) -> Result<()> {
     let state = safe(home, "state/layout.json")?;
     let journal_v2 = safe(home, "state/layout-pending.json")?;
     let journal_v3 = safe(home, "state/layout-v3-pending.json")?;
@@ -479,7 +706,7 @@ pub(super) fn initialize(home: &Path) -> Result<()> {
                 if journal_v2.try_exists()? {
                     fs::remove_file(&journal_v2)?;
                 }
-                return migrate_v2_to_v3(home, &state, &journal_v3);
+                return migrate_v2_to_v3(home, display_home, &state, &journal_v3);
             }
             _ => return Err(Error::other("无法识别桌面目录版本")),
         }
@@ -493,8 +720,8 @@ pub(super) fn initialize(home: &Path) -> Result<()> {
             &json!({"version":3,"moved_files":counts,"rewritten_configs":0}),
         );
     }
-    migrate_v1_to_v2(home, &state, &journal_v2)?;
-    migrate_v2_to_v3(home, &state, &journal_v3)
+    migrate_v1_to_v2(home, display_home, &state, &journal_v2)?;
+    migrate_v2_to_v3(home, display_home, &state, &journal_v3)
 }
 
 #[cfg(test)]
@@ -600,5 +827,160 @@ mod tests {
             "new"
         );
         assert_eq!(read(&home.join("state/layout.json")).unwrap()["version"], 2);
+    }
+
+    #[test]
+    fn v2_to_v3_skips_locked_legacy_browser_profile_and_migrates_business_data() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for d in DIRS {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        save(&home.join("state/layout.json"), &json!({"version": 2})).unwrap();
+
+        let old_wps = home.join("data/wps自动");
+        let old_profile = old_wps.join("wps-browser-profile");
+        fs::create_dir_all(&old_profile).unwrap();
+        fs::write(old_wps.join("wps-auth-state.json"), r#"{"cookies":[]}"#).unwrap();
+        let locked_file = old_profile.join("CrashpadMetrics-active.pma");
+        fs::write(&locked_file, b"mapped").unwrap();
+
+        // Hold an exclusive handle just like an active Chromium crashpad/profile process.
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .unwrap();
+
+        initialize(&home).unwrap();
+
+        let state = read(&home.join("state/layout.json")).unwrap();
+        assert_eq!(state["version"], 3);
+        assert!(home
+            .join("data/modules/upload/wps_writer/wps-auth-state.json")
+            .is_file());
+        assert_eq!(
+            state["skipped_legacy_profiles"],
+            json!(["data/wps自动/wps-browser-profile"])
+        );
+        let log = fs::read_to_string(home.join("logs/desktop-startup.log")).unwrap();
+        assert!(log.contains("wps-browser-profile"), "{log}");
+    }
+
+    #[test]
+    fn v2_to_v3_rolls_back_and_reports_path_when_business_file_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for d in DIRS {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        save(&home.join("state/layout.json"), &json!({"version": 2})).unwrap();
+
+        let old_online = home.join("data/上网电量抓取");
+        let old_wps = home.join("data/wps自动");
+        fs::create_dir_all(&old_online).unwrap();
+        fs::create_dir_all(&old_wps).unwrap();
+        fs::write(old_online.join("auth_state.json"), "keep-online").unwrap();
+        let locked_business = old_wps.join("wps-auth-state.json");
+        fs::write(&locked_business, "keep-wps").unwrap();
+
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_business)
+            .unwrap();
+
+        let error = initialize(&home).unwrap_err().to_string();
+        assert!(error.contains("wps-auth-state.json"), "{error}");
+        assert_eq!(read(&home.join("state/layout.json")).unwrap()["version"], 2);
+        assert_eq!(
+            fs::read_to_string(old_online.join("auth_state.json")).unwrap(),
+            "keep-online"
+        );
+    }
+
+    #[test]
+    fn v2_to_v3_handles_long_paths_and_rewrites_clean_config_paths() {
+        let dir = tempdir().unwrap();
+        let plain_home = plain_path(&dir.path().canonicalize().unwrap());
+        let canonical_home = dir.path().canonicalize().unwrap();
+        for d in DIRS {
+            fs::create_dir_all(canonical_home.join(d)).unwrap();
+        }
+        save(&canonical_home.join("state/layout.json"), &json!({"version": 2})).unwrap();
+
+        let deep_rel = format!(
+            "南方分公司电力市场日报/{}/{}/report.xlsx",
+            "a".repeat(95),
+            "b".repeat(95)
+        );
+        let deep_src = canonical_home.join("data").join(deep_rel.replace('/', "\\"));
+        fs::create_dir_all(deep_src.parent().unwrap()).unwrap();
+        fs::write(&deep_src, b"xlsx-bytes").unwrap();
+
+        let old_core = canonical_home.join("data/电力工具箱");
+        fs::create_dir_all(&old_core).unwrap();
+        save(
+            &old_core.join("file_dialog_settings.json"),
+            &json!({
+                "report_out": plain_home.join(r"data\南方分公司电力市场日报\输出").to_string_lossy(),
+            }),
+        )
+        .unwrap();
+
+        initialize(&canonical_home).unwrap();
+
+        let deep_dst = canonical_home.join(
+            format!(
+                r"data\modules\reports\market_report\{}\{}\report.xlsx",
+                "a".repeat(95),
+                "b".repeat(95)
+            ),
+        );
+        assert!(deep_dst.to_string_lossy().encode_utf16().count() >= 260);
+        assert_eq!(fs::read(&deep_dst).unwrap(), b"xlsx-bytes");
+
+        let settings = read(&canonical_home.join("data/core/file_dialog_settings.json")).unwrap();
+        let rewritten = settings["report_out"].as_str().unwrap();
+        assert!(!rewritten.starts_with(r"\\?\"), "{rewritten}");
+        assert_eq!(
+            rewritten,
+            plain_home
+                .join(r"data\modules\reports\market_report\输出")
+                .to_string_lossy()
+                .as_ref()
+        );
+    }
+
+    #[test]
+    fn v2_to_v3_prunes_leftover_empty_legacy_profile_dirs_and_moves_profile() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for d in DIRS {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        save(&home.join("state/layout.json"), &json!({"version": 2})).unwrap();
+
+        let old_profile = home.join("data/wps自动/wps-browser-profile");
+        fs::create_dir_all(&old_profile).unwrap();
+        fs::write(old_profile.join("Local State"), "{}").unwrap();
+        // Simulate empty leftover directories from a previous interrupted attempt.
+        fs::create_dir_all(
+            home.join("data/modules/upload/wps_writer/wps-browser-profile/Crashpad/reports"),
+        )
+        .unwrap();
+
+        initialize(&home).unwrap();
+
+        assert!(home
+            .join("data/modules/upload/wps_writer/wps-browser-profile/Local State")
+            .is_file());
+        assert!(!old_profile.exists());
     }
 }

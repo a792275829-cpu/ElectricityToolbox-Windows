@@ -53,6 +53,16 @@ pub(crate) struct Progress {
     ready: Option<ReadyEvent>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowWait {
+    Ready,
+    Exited,
+    TimedOut,
+    Unavailable,
+}
+
+pub(crate) const WINDOW_READY_TIMEOUT_MS: u32 = 180_000;
+
 impl Progress {
     pub(crate) fn start(token: &str) -> Self {
         let name = format!(r"Local\ElectricityToolbox.UpdateReady.{token}");
@@ -77,24 +87,39 @@ impl Progress {
         self.ready.as_ref().map(|event| event.name.as_str())
     }
 
-    pub(crate) fn wait_for_window(&self, pid: u32) -> Option<bool> {
-        let event = self.ready.as_ref()?;
+    pub(crate) fn wait_for_window(&self, pid: u32) -> WindowWait {
+        let Some(event) = self.ready.as_ref() else {
+            return WindowWait::Unavailable;
+        };
         // The transaction must roll back if the window fails to become ready.
-        let timeout = 90_000;
-        let process = if pid == 0 { null_mut() } else {
+        let timeout = WINDOW_READY_TIMEOUT_MS;
+        let process = if pid == 0 {
+            null_mut()
+        } else {
             unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) }
         };
+        if process.is_null() {
+            let wait_ms = if pid == 0 { timeout } else { 0 };
+            let result = unsafe { WaitForSingleObject(event.handle, wait_ms) };
+            return match result {
+                0 => WindowWait::Ready,
+                258 if pid == 0 => WindowWait::TimedOut,
+                258 => WindowWait::Exited,
+                _ => WindowWait::Unavailable,
+            };
+        }
+        let handles = [event.handle, process];
         let result = unsafe {
-            if process.is_null() {
-                WaitForSingleObject(event.handle, if pid == 0 { timeout } else { 0 })
-            } else {
-                let handles = [event.handle, process];
-                let result = WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout);
-                CloseHandle(process);
-                result
-            }
+            let result = WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout);
+            CloseHandle(process);
+            result
         };
-        Some(result == 0)
+        match result {
+            0 => WindowWait::Ready,
+            1 => WindowWait::Exited,
+            258 => WindowWait::TimedOut,
+            _ => WindowWait::Unavailable,
+        }
     }
 }
 

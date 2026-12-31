@@ -48,11 +48,24 @@ class WindowsHelperTests(unittest.TestCase):
             'Sleep 2500\nSetErrorLevel 3\nQuit\nSectionEnd\n', encoding='utf-8-sig')
         subprocess.run([str(MAKENSIS), str(delayed_script)], check=True, capture_output=True, timeout=30,
                        creationflags=subprocess.CREATE_NO_WINDOW)
-        for name in ('good','fail','badapp','hold','crash','nopython','delayed','interrupted'):
+        startup_fail = folder / 'startup-fail.exe'
+        startup_fail_script = folder / 'startup-fail.nsi'
+        startup_fail_script.write_text(
+            'Unicode true\nRequestExecutionLevel user\nSilentInstall silent\nSetCompress off\n'
+            f'OutFile "{startup_fail}"\nSection\n'
+            'ReadEnvStr $0 "TOOLBOX_APP_HOME"\n'
+            'CreateDirectory "$0\\state"\n'
+            'FileOpen $1 "$0\\state\\startup-error.json" w\n'
+            'FileWrite $1 \'{"token":"test-owned","error":"simulated-workspace-init-error"}\'\n'
+            'FileClose $1\n'
+            'SetErrorLevel 5\nQuit\nSectionEnd\n', encoding='utf-8-sig')
+        subprocess.run([str(MAKENSIS), str(startup_fail_script)], check=True, capture_output=True, timeout=30,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+        for name in ('good','fail','badapp','hold','crash','nopython','delayed','startupfail','interrupted'):
             fail=name=='fail'
             payload=dict(version='9.0.1')
             if name=='nopython':payload['layout']=2  # 完整发行版清单，但没有内置运行时
-            if name=='delayed':payload['update_window_ready']=True
+            if name in ('delayed','startupfail'):payload['update_window_ready']=True
             manifest=folder/(name+'.json');manifest.write_text(json.dumps(payload))
             installer=folder/(name+'.exe')
             script=folder/(name+'.nsi')
@@ -60,6 +73,7 @@ class WindowsHelperTests(unittest.TestCase):
             if name=='hold':binary=sleeper
             if name=='crash':binary=crash
             if name=='delayed':binary=delayed
+            if name=='startupfail':binary=startup_fail
             if name=='badapp':
                 binary=folder/'not-a-program.exe';binary.write_bytes(b'MZinvalid')
             script.write_text('Unicode true\nRequestExecutionLevel user\nSilentInstall silent\nSetCompress off\n'
@@ -204,6 +218,28 @@ class WindowsHelperTests(unittest.TestCase):
         self.commit()
         self.assertEqual(self.status()['state'], 'failed', self.status())
         self.assertIn('启动健康观察期内退出', self.status()['error'])
+        self.assertEqual(json.loads((self.target/'payload/manifest.json').read_text())['version'], '9.0.0')
+        self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
+
+    def test_early_exit_before_ready_surfaces_startup_error_and_stage_log(self):
+        from unittest.mock import patch
+        original = subprocess.Popen
+        log = self.cache / 'helper.log'
+        def spawn(*args, **kwargs):
+            if '--windows-update-helper' in args[0]:
+                with log.open('wb') as stream:
+                    return original(*args, **{**kwargs, 'stderr': stream})
+            return original(*args, **kwargs)
+        with patch('subprocess.Popen', side_effect=spawn):
+            self.launch('startupfail')
+        self.commit()
+        status = self.status()
+        self.assertEqual(status['state'], 'failed', status)
+        self.assertIn('退出码 5', status['error'])
+        self.assertIn('simulated-workspace-init-error', status['error'])
+        log_text = log.read_text(encoding='utf-8', errors='replace')
+        self.assertIn('[windows-update +', log_text)
+        self.assertIn('simulated-workspace-init-error', log_text)
         self.assertEqual(json.loads((self.target/'payload/manifest.json').read_text())['version'], '9.0.0')
         self.assertEqual((self.home/'keep.txt').read_text(), 'KEEP-DATA')
 
