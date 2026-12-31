@@ -38,7 +38,7 @@ if (-not (Test-Path -LiteralPath $python)) {
 }
 Assert-PinnedPython $python
 Run-Native $python @('-m', 'pip', 'install', '--only-binary', ':all:', '--require-hashes', '-r', (Join-Path $root 'packaging/windows/runtime-win-x64.lock.txt'))
-if (-not $SkipBrowser) { Run-Native $python @('-m', 'playwright', 'install', 'chromium') }
+if (-not $SkipBrowser) { Run-Native $python @('-m', 'playwright', 'install', 'chromium', '--only-shell') }
 $cargo = Get-Command cargo -ErrorAction SilentlyContinue
 if (-not $cargo -and (Test-Path -LiteralPath "$env:USERPROFILE/.cargo/bin/cargo.exe")) {
     $env:PATH = "$env:USERPROFILE/.cargo/bin;$env:PATH"

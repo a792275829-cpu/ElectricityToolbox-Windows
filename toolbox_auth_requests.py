@@ -10,9 +10,21 @@ READ_GET = frozenset({
     "/gdfire/api/data/net/load", "/gdfire/api/data/net/capacity", "/gdfire/api/data/spot/trade/unit",
     "/gdfire/api/pub/data/report", "/gdfire/api/spot/market/info", "/gdfire/api/cockpit/extremePrice",
     "/gdfire/api/data/price/avg/node/price",
+    "/gdgroup/fire/api/data/personal/approve/report/data",
+    "/gdfire/api/data/net/ptt/queryCompareInfo",
     "/usercenter/web/pf/tenant/user/application",
 })
 READ_POST = frozenset({"/gdfire/api/spot/clear/timeType/data/list", "/gdfire/api/data/personal/newEnergy/basic/query/v1"})
+
+
+def is_read_request(method, url, base_url):
+    target = urlsplit(url)
+    base = urlsplit(base_url)
+    if (target.scheme, target.netloc) != (base.scheme, base.netloc):
+        return False
+    if method == "get":
+        return target.path in READ_GET or target.path.startswith("/gdfire/api/data/personal/newEnergy/productRun/")
+    return method == "post" and target.path in READ_POST
 
 
 def session_expired(response):
@@ -33,9 +45,10 @@ def session_expired(response):
 
 
 class AuthenticatedContext:
-    def __init__(self, context, auth):
+    def __init__(self, context, auth, *, browser=None):
         object.__setattr__(self, "_context", context)
         object.__setattr__(self, "_auth", auth)
+        object.__setattr__(self, "_browser", browser)
         object.__setattr__(self, "_recovering", False)
         object.__setattr__(self, "request", AuthenticatedRequest(self))
 
@@ -48,12 +61,22 @@ class AuthenticatedContext:
     def close(self, *args, **kwargs):
         import sys
         original = sys.exc_info()[1]
+        browser = object.__getattribute__(self, "_browser")
+        context_error = None
         try:
             return self._context.close(*args, **kwargs)
-        except Exception:
+        except Exception as exc:
+            context_error = exc
             if original is None:
                 raise
             self._auth.log("关闭登录浏览器失败，保留原始任务异常。")
+        finally:
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    if original is None and context_error is None:
+                        raise
 
 
 class AuthenticatedRequest:
@@ -61,19 +84,17 @@ class AuthenticatedRequest:
         self.context = context
 
     def __getattr__(self, method):
-        raw = getattr(self.context._context.request, method)
         if method not in {"get", "post"}:
-            return raw
+            return getattr(self.context._context.request, method)
 
         def call(url, **kwargs):
             context = self.context
             auth = context._auth
             path = urlsplit(url).path
-            response = raw(url, **kwargs)
+            response = getattr(context._context.request, method)(url, **kwargs)
             if path == "/usercenter/web/switchTenant" and response.status < 400:
                 context._qingneng_tenant = (kwargs.get("params") or {}).get("tenantId")
-            readonly = (method == "get" and (path in READ_GET or path.startswith("/gdfire/api/data/personal/newEnergy/productRun/"))) or (method == "post" and path in READ_POST)
-            readonly = readonly and urlsplit(url).netloc == urlsplit(auth.BASE_URL).netloc
+            readonly = is_read_request(method, url, auth.BASE_URL)
             if not readonly or context._recovering or not session_expired(response):
                 return response
             from toolbox_credentials import credentials_path, read_json
@@ -95,7 +116,7 @@ class AuthenticatedRequest:
                     if restored.status >= 400 or session_expired(restored):
                         raise LoginError("session", "重新登录后恢复公司失败，已停止读取。")
                     auth.parse_json_response(restored, "恢复当前公司")
-                retried = raw(url, **kwargs)
+                retried = getattr(context._context.request, method)(url, **kwargs)
                 if session_expired(retried):
                     raise LoginError("session", "重新登录后会话仍然失效，已停止重试。")
                 return retried

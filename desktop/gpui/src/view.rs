@@ -765,10 +765,10 @@ impl Pilot {
             actions = actions.child(
                 button(
                     "edit-market",
-                    if self.manual.is_null() {
-                        "手动填写数据"
+                    if self.market_preview_ready && !self.manual.is_null() {
+                        "预览（已确认）"
                     } else {
-                        "查看已补录数据"
+                        "预览"
                     },
                     p,
                     false,

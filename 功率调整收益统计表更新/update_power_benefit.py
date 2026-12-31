@@ -29,6 +29,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORKSPACE = SCRIPT_DIR.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
+from toolbox_parallel_reads import read_many
+from toolbox_read_context import launch_read_context
 from toolbox_native_domain import invoke as _native_payload
 from toolbox_native_domain import with_native_session
 import toolbox_native_workbook as native_workbook
@@ -386,7 +388,7 @@ def collect_data(plans: tuple[WorkbookPlan, ...], *, headed: bool = False,
     collected: dict[str, dict[date, dict[str, tuple[float, ...]]]] = {}
     with auth.AuthStateLock():
         with sync_playwright() as playwright:
-            context = auth.launch_context(playwright, headless=not (headed or login_only))
+            context = launch_read_context(playwright, auth, headless=not (headed or login_only))
             try:
                 if login_only:
                     auth.interactive_login(context, config)
@@ -417,31 +419,43 @@ def collect_data(plans: tuple[WorkbookPlan, ...], *, headed: bool = False,
                         for day, values in parse_trade_payload(payload, unit_id=unit_id,
                                                                expected_dates=days, data_type=data_type).items():
                             series[day].update(values)
-                    for day, needed in sorted(needs.items()):
+                    def read_day(reader, day, needed):
                         checkpoint()
+                        day_values = {}
                         log(f"{plan.station} {day}：读取 {'、'.join(FIELDS[f] for f in FIELDS if f in needed)}")
                         if needed & {"C", "J"}:
                             params = {"date": day.isoformat(), "orgId": tenant["tenantId"], "unitIds": unit_id}
-                            payload = auth.request_json_with_retry(context, "get", FORECAST_API + "queryLatest",
+                            payload = auth.request_json_with_retry(reader, "get", FORECAST_API + "queryLatest",
                                                                    "读取功率预测", params=params)
                             powers = parse_forecast_payload(payload, unit_id=unit_id)
                             # 与网站相同：未保存申报功率时读取 rawShortTermPower24 的默认申报值。
                             row = unique_unit_row(payload.get("data"), unit_id, label="功率预测")
                             if row is None or (not row.get("stPredictPowerList24") and not row.get("stPredictPowerList96")):
-                                fallback = auth.request_json_with_retry(context, "get", FORECAST_API + "queryRawShortTermPower",
+                                fallback = auth.request_json_with_retry(reader, "get", FORECAST_API + "queryRawShortTermPower",
                                                                         "读取默认功率预测", params=params)
                                 powers.update(parse_forecast_payload(fallback, unit_id=unit_id, fallback=True))
-                            series[day].update(powers)
+                            day_values.update(powers)
                         if "M" in needed:
-                            rows = auth.fetch_energy_rows(context, day.isoformat(), str(tenant["tenantId"]), [unit])
+                            rows = auth.fetch_energy_rows(reader, day.isoformat(), str(tenant["tenantId"]), [unit])
                             row = unique_unit_row(rows, unit_id, label="上网电量")
                             if row:
                                 if as_date(row.get("runDate"), openpyxl.utils.datetime.WINDOWS_EPOCH) != day:
                                     raise ValueError(f"上网电量返回日期与请求 {day} 不符。")
                                 values = points24(row.get("onlineEle"), label=f"{day} 上网电量")
                                 if values is not None:
-                                    series[day]["M"] = values
-                        missing = needed - series[day].keys()
+                                    day_values["M"] = values
+                        return day_values
+
+                    days = sorted(needs)
+                    fetched_days = [day for day in days if needs[day] & {"C", "J", "M"}]
+                    day_values = read_many(context, *(
+                        lambda reader, day=day: read_day(reader, day, needs[day])
+                        for day in fetched_days
+                    ))
+                    for day, values in zip(fetched_days, day_values, strict=True):
+                        series[day].update(values)
+                    for day in days:
+                        missing = needs[day] - series[day].keys()
                         if missing:
                             log(f"待发布/不完整，保留{'原值' if plan.station == '海风' else '空白'}：{plan.station} {day} {'、'.join(FIELDS[f] for f in FIELDS if f in missing)}")
                     collected[plan.station] = series

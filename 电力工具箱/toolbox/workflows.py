@@ -207,6 +207,8 @@ def plan(paths, tool_id, action, p):
         if str(p.get("manual_market", "")).strip():
             data = normalize_manual_json(p["manual_market"], report_day)
             command.extend(("--manual-market", json.dumps(data, ensure_ascii=False)))
+        if p.get("reuse_preview"):
+            command.append("--reuse-preview")
         return [(command, paths.market_report_dir)]
     elif tool_id == "report":
         command_list = []
@@ -456,10 +458,15 @@ def execute_wps(action, p, log, *, paths=None):
         status = module.check_wps_login_status(mode, cdp, log)
         return dict(message=status.message, state=status.state)
     if action == "login":
-        result = module.ensure_wps_dedicated_chrome(cdp, log, headless=False,
-            initial_url=operation.get("initial_url") or "https://www.kdocs.cn/latest", preload_url=True)
-        status = module.check_wps_login_status(mode, cdp, log)
-        return dict(message=status.message, state=status.state, started=result.get("started", False))
+        if mode == "cdp":
+            status = module.check_wps_login_status(mode, cdp, log)
+            return dict(message=status.message, state=status.state, started=False)
+        status = module.login_wps(
+            log=log,
+            initial_url=operation.get("initial_url") or "https://www.kdocs.cn/latest",
+            timeout_seconds=float(operation.get("timeout_seconds") or 300),
+        )
+        return dict(message=status.message, state=status.state, started=True)
     mappings = []
     indexes = [int(v.strip()) - 1 for v in p["selected_indexes"].split(",")]
     targets = wps_recovery.targets_for(config, indexes)

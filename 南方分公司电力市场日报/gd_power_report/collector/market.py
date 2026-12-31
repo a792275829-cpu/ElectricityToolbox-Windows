@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections import Counter
 from math import isfinite
@@ -8,6 +9,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from toolbox_read_context import launch_read_context
 from toolbox_native_domain import backend_mode as _domain_backend_mode, invoke as _native_invoke
 
 
@@ -225,15 +227,40 @@ def _thermal_unit_series(
     return series
 
 
-def _retry_pause(attempt: int) -> None:
+class MarketFetchCancelled(Exception):
+    """Raised when a market data fetch is cancelled via cancel_event."""
+
+
+def _check_cancel(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise MarketFetchCancelled("已取消市场数据抓取。")
+
+
+def _retry_pause(attempt: int, cancel_event: threading.Event | None = None) -> None:
+    if cancel_event is not None:
+        if cancel_event.wait(attempt):
+            raise MarketFetchCancelled("已取消市场数据抓取。")
+        return
     time.sleep(attempt)
 
 
-def _fetch_thermal_payload(context, base_url, target, groups, data_type, label, progress, *, allow_partial=False):
+def _fetch_thermal_payload(
+    context,
+    base_url,
+    target,
+    groups,
+    data_type,
+    label,
+    progress,
+    *,
+    allow_partial=False,
+    cancel_event: threading.Event | None = None,
+):
     """Retry transient business/transport errors; require dated complete count series."""
     first_error = None
     last_error = None
     for attempt in range(1, 4):
+        _check_cancel(cancel_event)
         response = None
         try:
             response = context.request.post(
@@ -241,6 +268,7 @@ def _fetch_thermal_payload(context, base_url, target, groups, data_type, label, 
                 data={"provinceAreaId": "044", "spotClearEleGroupList": list(groups),
                       "startDate": target, "endDate": target}, timeout=60000,
             )
+            _check_cancel(cancel_event)
             payload = _json(response, label)
             if allow_partial:
                 matching = [row for row in (payload.get("data") or []) if _date_text(row.get("date")) == target]
@@ -254,13 +282,15 @@ def _fetch_thermal_payload(context, base_url, target, groups, data_type, label, 
                 if _date_text(row.get('date')) != target:
                     raise RuntimeError(f"{label}返回日期与请求日期不一致")
             return payload
+        except MarketFetchCancelled:
+            raise
         except Exception as exc:
             if first_error is None:
                 first_error = exc
             last_error = exc
             if attempt < 3:
                 progress(f"{target} {label}读取失败：{exc}；正在重试（{attempt}/2）")
-                _retry_pause(attempt)
+                _retry_pause(attempt, cancel_event)
         finally:
             if response is not None:
                 response.dispose()
@@ -681,12 +711,14 @@ def collect_realtime_market_comparison(
     username: str | None = None,
     password: str | None = None,
     allow_partial_market: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Fetch one day's 96-point day-ahead and actual system-load summaries."""
+    _check_cancel(cancel_event)
     if allow_partial_market:
         return _collect_partial_market_comparison(
             config, target_date, progress, day_ahead_date=day_ahead_date,
-            username=username, password=password,
+            username=username, password=password, cancel_event=cancel_event,
         )
     legacy = load_toolbox_auth_module(config.workspace, config.state_dir)
     target = target_date.isoformat()
@@ -695,14 +727,17 @@ def collect_realtime_market_comparison(
     realtime_cards: list[dict[str, Any]] = []
     day_ahead_cards: list[dict[str, Any]] = []
     with legacy.AuthStateLock(), sync_playwright() as playwright:
+        _check_cancel(cancel_event)
         legacy_config = legacy.load_config()
         if username is not None and username.strip():
             legacy_config.username = username.strip()
         if password is not None and password:
             legacy_config.password = password
-        context = legacy.launch_context(playwright, headless=legacy_config.headless)
+        context = launch_read_context(playwright, legacy, headless=legacy_config.headless)
         try:
+            _check_cancel(cancel_event)
             legacy.ensure_login(context, legacy_config)
+            _check_cancel(cancel_event)
             try:
                 progress(f"正在读取 {target} 同日日前与实际统调负荷...")
                 payload = _json(
@@ -718,6 +753,7 @@ def collect_realtime_market_comparison(
                     ),
                     "realtime_load_comparison",
                 )
+                _check_cancel(cancel_event)
                 progress(f"正在读取 {target} 在线机组数与检修容量...")
                 market_payload = _json(
                     context.request.get(
@@ -732,6 +768,7 @@ def collect_realtime_market_comparison(
                     ),
                     "market_board_status",
                 )
+                _check_cancel(cancel_event)
                 realtime_thermal_card = {
                     "label": "在线机组数",
                     "value": None,
@@ -743,11 +780,11 @@ def collect_realtime_market_comparison(
                 try:
                     realtime_thermal_payload = _fetch_thermal_payload(
                         context, legacy.BASE_URL, target, REALTIME_THERMAL_UNIT_COUNT_GROUPS,
-                        "2", "实时机组台数", progress,
+                        "2", "实时机组台数", progress, cancel_event=cancel_event,
                     )
                     realtime_day_ahead_thermal_payload = _fetch_thermal_payload(
                         context, legacy.BASE_URL, target, DAY_AHEAD_THERMAL_UNIT_COUNT_GROUPS,
-                        "1", "同日日前机组台数", progress,
+                        "1", "同日日前机组台数", progress, cancel_event=cancel_event,
                     )
                     sources["realtime_thermal_unit_count"] = realtime_thermal_payload
                     sources["realtime_day_ahead_thermal_unit_count"] = (
@@ -762,6 +799,8 @@ def collect_realtime_market_comparison(
                             "实时火电机组开机台数："
                             f"{realtime_thermal_card['value']:g}台"
                         )
+                except MarketFetchCancelled:
+                    raise
                 except Exception as exc:
                     errors["realtime_thermal_unit_count"] = f"{target} 实时/同日日前机组台数：{exc}"
                     progress(f"实时火电机组开机台数读取失败：{exc}")
@@ -778,10 +817,13 @@ def collect_realtime_market_comparison(
                     else card
                     for card in realtime_cards
                 ]
+            except MarketFetchCancelled:
+                raise
             except Exception as exc:
                 errors["market_realtime"] = f"{target} 实时负荷/市场看板：{exc}"
 
             if day_ahead_date is not None:
+                _check_cancel(cancel_event)
                 previous_day = day_ahead_date - timedelta(days=1)
                 day_start = (
                     day_ahead_date - timedelta(days=DAY_AHEAD_CHANGE_LOOKBACK_DAYS)
@@ -802,6 +844,7 @@ def collect_realtime_market_comparison(
                         ),
                         "day_ahead_load_comparison",
                     )
+                    _check_cancel(cancel_event)
                     day_market_payload = _json(
                         context.request.get(
                             f"{legacy.BASE_URL}/gdfire/api/spot/market/info",
@@ -815,11 +858,13 @@ def collect_realtime_market_comparison(
                         ),
                         "day_ahead_market_board",
                     )
+                    _check_cancel(cancel_event)
                     missing_west_dates = _missing_west_history_dates(
                         day_load_payload,
                         day_ahead_date,
                     )
                     for missing_date in missing_west_dates:
+                        _check_cancel(cancel_event)
                         try:
                             backfill_payload = _json(
                                 context.request.get(
@@ -834,6 +879,8 @@ def collect_realtime_market_comparison(
                                 ),
                                 "west_to_east_history_backfill",
                             )
+                        except MarketFetchCancelled:
+                            raise
                         except Exception as exc:
                             progress(
                                 "西电东送历史回溯中断："
@@ -874,6 +921,7 @@ def collect_realtime_market_comparison(
                             thermal_payloads[label] = _fetch_thermal_payload(
                                 context, legacy.BASE_URL, day_text, DAY_AHEAD_THERMAL_UNIT_COUNT_GROUPS,
                                 "1", "当日日前机组台数" if label == "current" else "前一日日前机组台数", progress,
+                                cancel_event=cancel_event,
                             )
                             sources[f"thermal_unit_count_{label}"] = thermal_payloads[label]
                         thermal_card = parse_day_ahead_thermal_unit_count_card(
@@ -886,6 +934,8 @@ def collect_realtime_market_comparison(
                             if isinstance(thermal_card.get("value"), (int, float))
                             else "火电机组开机台数待更新。"
                         )
+                    except MarketFetchCancelled:
+                        raise
                     except Exception as exc:
                         errors["thermal_unit_count"] = f"{day_ahead_date} 与 {previous_day} 日前机组台数：{exc}"
                         progress(f"火电机组开机台数读取失败：{exc}")
@@ -900,6 +950,8 @@ def collect_realtime_market_comparison(
                         thermal_card if card.get("label") == "市场开机" else card
                         for card in day_ahead_cards
                     ]
+                except MarketFetchCancelled:
+                    raise
                 except Exception as exc:
                     errors["market_day_ahead"] = f"{day_ahead_date} 与 {previous_day} 日前负荷/市场看板：{exc}"
         finally:
@@ -914,13 +966,29 @@ def collect_realtime_market_comparison(
 
 
 
-def _collect_partial_thermal_card(context, base_url, specs, label, sources, errors, progress):
+def _collect_partial_thermal_card(
+    context,
+    base_url,
+    specs,
+    label,
+    sources,
+    errors,
+    progress,
+    *,
+    cancel_event: threading.Event | None = None,
+):
     breakdowns = []
     for key, target, groups, dtype in specs:
+        _check_cancel(cancel_event)
         payload = {'data': []}
         try:
-            payload = _fetch_thermal_payload(context, base_url, target, groups, dtype, label, progress, allow_partial=True)
+            payload = _fetch_thermal_payload(
+                context, base_url, target, groups, dtype, label, progress,
+                allow_partial=True, cancel_event=cancel_event,
+            )
             sources[key] = payload
+        except MarketFetchCancelled:
+            raise
         except Exception as exc:
             errors[key] = str(exc)
         breakdowns.append(_thermal_count_breakdown(payload, groups, dtype, allow_partial=True))
@@ -931,22 +999,28 @@ def _collect_partial_thermal_card(context, base_url, specs, label, sources, erro
 def _collect_partial_market_comparison(
     config, target_date, progress=lambda _message: None, *,
     day_ahead_date=None, username=None, password=None,
+    cancel_event: threading.Event | None = None,
 ):
     """Read endpoints independently while retaining this tool's login lock."""
+    _check_cancel(cancel_event)
     legacy = load_toolbox_auth_module(config.workspace, config.state_dir)
     sources, errors = {}, {}
     target = target_date.isoformat()
     with legacy.AuthStateLock(), sync_playwright() as playwright:
+        _check_cancel(cancel_event)
         login = legacy.load_config()
         if username and username.strip():
             login.username = username.strip()
         if password:
             login.password = password
-        context = legacy.launch_context(playwright, headless=login.headless)
+        context = launch_read_context(playwright, legacy, headless=login.headless)
         try:
+            _check_cancel(cancel_event)
             legacy.ensure_login(context, login)
+            _check_cancel(cancel_event)
 
             def get_source(name, path, start, end):
+                _check_cancel(cancel_event)
                 response = None
                 try:
                     response = context.request.get(
@@ -955,9 +1029,12 @@ def _collect_partial_market_comparison(
                                 "startDate": start, "endDate": end},
                         timeout=60000,
                     )
+                    _check_cancel(cancel_event)
                     payload = _json(response, name)
                     sources[name] = payload
                     return payload
+                except MarketFetchCancelled:
+                    raise
                 except Exception as exc:
                     errors[name] = f"{start} 至 {end} {name}：{exc}"
                     progress(f"网站数据提示：{errors[name]}；继续读取其他指标。")
@@ -972,12 +1049,13 @@ def _collect_partial_market_comparison(
             rt_thermal = _collect_partial_thermal_card(context, legacy.BASE_URL, [
                 ("realtime_thermal_unit_count", target, REALTIME_THERMAL_UNIT_COUNT_GROUPS, "2"),
                 ("realtime_day_ahead_thermal_unit_count", target, DAY_AHEAD_THERMAL_UNIT_COUNT_GROUPS, "1"),
-            ], "在线机组数", sources, errors, progress)
+            ], "在线机组数", sources, errors, progress, cancel_event=cancel_event)
             rt_cards = parse_realtime_market_comparison(rt_load, target_date, allow_partial=True)
             rt_cards[2:2] = parse_market_board_status(rt_board, target_date)
             rt_cards = [rt_thermal if card.get("label") == "在线机组数" else card for card in rt_cards]
             da_cards = []
             if day_ahead_date is not None:
+                _check_cancel(cancel_event)
                 current = day_ahead_date.isoformat()
                 previous = (day_ahead_date - timedelta(days=1)).isoformat()
                 start = (day_ahead_date - timedelta(days=DAY_AHEAD_CHANGE_LOOKBACK_DAYS)).isoformat()
@@ -987,7 +1065,7 @@ def _collect_partial_market_comparison(
                 da_thermal = _collect_partial_thermal_card(context, legacy.BASE_URL, [
                     ("thermal_unit_count_current", current, DAY_AHEAD_THERMAL_UNIT_COUNT_GROUPS, "1"),
                     ("thermal_unit_count_previous", previous, DAY_AHEAD_THERMAL_UNIT_COUNT_GROUPS, "1"),
-                ], "市场开机", sources, errors, progress)
+                ], "市场开机", sources, errors, progress, cancel_event=cancel_event)
                 da_cards = parse_day_ahead_market_cards(da_load, da_board, day_ahead_date, allow_partial=True)
                 da_cards = [da_thermal if card.get("label") == "市场开机" else card for card in da_cards]
         finally:

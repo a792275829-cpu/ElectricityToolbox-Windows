@@ -106,7 +106,16 @@ FIXTURE_HTML = """
     Range: (address) => ({
       MergeCells: false,
       get Value() { return window.cells[address] ?? null; },
-      set Value(value) { window.writes++; window.cells[address] = value; },
+      set Value(value) {
+        window.writes++;
+        if (Array.isArray(value) && value.length === 1 && value[0].length === 1) {
+          window.cells[address] = value[0][0];
+        } else if (window.percentCell === address) {
+          window.cells[address] = Number(value) / 100;
+        } else {
+          window.cells[address] = value;
+        }
+      },
       get Value2() { return this.Value; },
       get Text() { return this.Value; }
     })
@@ -175,6 +184,18 @@ class WpsBrowserRecoveryTests(unittest.TestCase):
             )
             for index, value in enumerate(values, start=1)
         ]
+
+    def test_single_percentage_preserves_raw_fraction_in_both_write_modes(self):
+        item = self.mappings()[0]
+        for overwrite, source in ((True, 0.125), (False, -0.25), (False, "0.125")):
+            with self.subTest(overwrite=overwrite, source=source):
+                self.page.evaluate("() => { window.cells = {}; window.percentCell = 'A3'; }")
+                item.values = [[source]]
+                result = self.module.write_to_wps(self.page.url, [item], lambda _: None, overwrite=overwrite)
+                errors, _, confirmed = self.module._verify_write_result([item], result, overwrite)
+                self.assertEqual((errors, confirmed), ([], 1))
+                self.page.reload()
+                self.assertEqual(float(self.page.evaluate("() => window.cells.A3")), float(source))
 
     def test_stuck_merge_status_in_ninth_region_does_not_block_writes(self) -> None:
         from dataclasses import replace

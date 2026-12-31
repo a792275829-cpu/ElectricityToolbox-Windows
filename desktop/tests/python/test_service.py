@@ -610,6 +610,13 @@ class CommandContracts(unittest.TestCase):
             identify.assert_not_called()
             self.assertEqual(values['report_date'], '2026-08-21')
             self.assertEqual(command[2], '2026-08-21')
+            self.assertNotIn('--reuse-preview', command)
+
+            reused = validate(paths, 'market-report', 'run', dict(
+                day_report=str(file), previous_report=str(file), d2_report=str(file),
+                reuse_preview=True))
+            reused_cmd, _ = plan(paths, 'market-report', 'run', reused)[0]
+            self.assertIn('--reuse-preview', reused_cmd)
 
     def test_mismatched_station_workbooks_are_rejected_before_execution(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -73,11 +73,11 @@ def preview_manual_market(data, report_date):
     return _execute(action="normalize", data=data, report_date=report_date.isoformat())
 
 
-def merge_manual_market(cards, period, data, report_date):
+def merge_manual_market(cards, period, data, report_date, *, override_existing=False):
     current = report_date if period == "day_ahead" else report_date - timedelta(days=2)
     baseline = report_date - timedelta(days=1) if period == "day_ahead" else current
     return _execute(
         action="merge", cards=_transport(cards), period=period, data=data,
         report_date=report_date.isoformat(), current_date=current.isoformat(),
-        comparison_date=baseline.isoformat(),
+        comparison_date=baseline.isoformat(), override_existing=bool(override_existing),
     )

@@ -19,6 +19,11 @@ pub struct MarketEditor {
     status: String,
     saving: bool,
     confirming: bool,
+    fetching: bool,
+    fetch_generation: u64,
+    fetch_progress: String,
+    fetch_warnings: Vec<String>,
+    fetched_once: bool,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -45,7 +50,9 @@ impl MarketEditor {
                             &cell,
                             window,
                             |view, _, event: &InputEvent, window, cx| {
-                                if matches!(event, InputEvent::Change) && view.editor.is_some() {
+                                if matches!(event, InputEvent::Change)
+                                    && view.editor.as_ref().is_some_and(|e| !e.fetching)
+                                {
                                     view.preview_market(false, window, cx);
                                 }
                             },
@@ -67,6 +74,11 @@ impl MarketEditor {
             status: String::new(),
             saving: false,
             confirming: false,
+            fetching: false,
+            fetch_generation: 0,
+            fetch_progress: String::new(),
+            fetch_warnings: Vec::new(),
+            fetched_once: false,
             scroll: ScrollHandle::default(),
             _subscriptions: subscriptions,
         };
@@ -105,10 +117,32 @@ impl MarketEditor {
     fn replace_period(&self, before: &Value, window: &mut Window, cx: &mut Context<Pilot>) {
         for (row, field) in self.fields.iter().enumerate() {
             for (col, kind) in COLUMNS.iter().enumerate() {
-                let value = text(&before[PERIODS[self.period].0][text(&field["key"])][kind]);
-                self.set(row, col, value, window, cx);
+                let value = cell_text(&before[PERIODS[self.period].0][text(&field["key"])][kind]);
+                self.set(row, col, &value, window, cx);
             }
         }
+    }
+
+    fn apply_fetched_data(
+        &mut self,
+        data: &Value,
+        date: &str,
+        window: &mut Window,
+        cx: &mut Context<Pilot>,
+    ) {
+        for (period_idx, (period_key, _)) in PERIODS.iter().enumerate() {
+            for (row, field) in self.fields.iter().enumerate() {
+                let key = text(&field["key"]);
+                for (col, col_key) in COLUMNS.iter().enumerate() {
+                    let text_val = cell_text(&data[period_key][key][col_key]);
+                    self.cells[period_idx][row][col]
+                        .update(cx, |cell, cx| cell.set_value(text_val, window, cx));
+                }
+            }
+        }
+        self.paste = None;
+        self.status.clear();
+        self.initial = self.data(date, cx);
     }
 
     fn focused(&self, window: &Window, cx: &App) -> Option<(usize, usize)> {
@@ -124,10 +158,39 @@ impl MarketEditor {
     }
 }
 
+fn clean_f64(value: f64) -> f64 {
+    let rounded = (value * 1e9).round() / 1e9;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+fn format_delta(value: f64) -> String {
+    let cleaned = clean_f64(value);
+    if cleaned > 0.0 {
+        format!("+{cleaned}")
+    } else {
+        cleaned.to_string()
+    }
+}
+
 fn cell_text(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(value) => value.clone(),
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                i.to_string()
+            } else if let Some(u) = num.as_u64() {
+                u.to_string()
+            } else if let Some(f) = num.as_f64() {
+                clean_f64(f).to_string()
+            } else {
+                num.to_string()
+            }
+        }
         value => value.to_string(),
     }
 }
@@ -186,20 +249,208 @@ impl Pilot {
                 }
                 match result {
                     Ok(fields) => {
-                        view.editor = Some(MarketEditor::new(
+                        let has_saved = view.market_preview_ready
+                            && !view.manual.is_null()
+                            && view.manual["report_date"] == view.report_date;
+                        let initial = if has_saved {
+                            view.manual.clone()
+                        } else {
+                            Value::Null
+                        };
+                        let mut editor = MarketEditor::new(
                             rows(&fields).to_vec(),
-                            view.manual.clone(),
+                            initial,
                             &view.report_date,
                             window,
                             cx,
-                        ));
+                        );
+                        editor.fetched_once = has_saved;
+                        view.editor = Some(editor);
                         view.error.clear();
-                        view.preview_market(true, window, cx);
+                        if has_saved {
+                            view.preview_market(true, window, cx);
+                        } else {
+                            view.start_market_fetch(window, cx);
+                        }
                     }
                     Err(error) => view.error = error,
                 }
             },
         );
+    }
+
+    fn start_market_fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.fetching || editor.saving || editor.confirming {
+            return;
+        }
+        editor.fetching = true;
+        editor.fetch_generation = editor.fetch_generation.wrapping_add(1);
+        let local_gen = editor.fetch_generation;
+        editor.fetch_progress = "正在准备抓取清能网站与本地收益表数据…".into();
+        editor.fetch_warnings.clear();
+        editor.error.clear();
+        editor.status.clear();
+        editor.paste = None;
+        let params = json!({
+            "date": self.report_date,
+            "day_report": text(&self.report["day_report"]),
+            "previous_report": text(&self.report["previous_report"]),
+            "d2_report": text(&self.report["d2_report"]),
+        });
+        self.call(
+            "ui.market.fetch.start",
+            params,
+            window,
+            cx,
+            move |view, result, window, cx| {
+                let matches = view
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.fetching && e.fetch_generation == local_gen);
+                if !matches {
+                    return;
+                }
+                match result {
+                    Ok(status) => {
+                        let backend_gen = status["generation"].as_u64().unwrap_or(0);
+                        if let Some(editor) = view.editor.as_mut() {
+                            let message = text(&status["message"]);
+                            if !message.is_empty() {
+                                editor.fetch_progress = message.to_owned();
+                            }
+                        }
+                        if status["running"] == true {
+                            view.poll_market_fetch(local_gen, backend_gen, window, cx);
+                        } else {
+                            view.finish_market_fetch(local_gen, status, window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(editor) = view.editor.as_mut() {
+                            editor.fetching = false;
+                            editor.fetch_progress.clear();
+                            editor.error = error;
+                        }
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn poll_market_fetch(
+        &mut self,
+        local_gen: u64,
+        backend_gen: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.backend.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let keep_going = view
+                    .update_in(cx, |view, _, _| {
+                        view.editor
+                            .as_ref()
+                            .is_some_and(|e| e.fetching && e.fetch_generation == local_gen)
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+                let svc = service.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        svc.request("ui.market.fetch.status", json!({}))
+                    })
+                    .await;
+                let should_continue = view
+                    .update_in(cx, |view, window, cx| {
+                        let active = view
+                            .editor
+                            .as_ref()
+                            .is_some_and(|e| e.fetching && e.fetch_generation == local_gen);
+                        if !active {
+                            return false;
+                        }
+                        match result {
+                            Ok(status) => {
+                                if backend_gen != 0
+                                    && status["generation"]
+                                        .as_u64()
+                                        .is_some_and(|g| g != backend_gen)
+                                {
+                                    return false;
+                                }
+                                if status["running"] == true {
+                                    if let Some(editor) = view.editor.as_mut() {
+                                        let message = text(&status["message"]);
+                                        if !message.is_empty() {
+                                            editor.fetch_progress = message.to_owned();
+                                        }
+                                    }
+                                    cx.notify();
+                                    true
+                                } else {
+                                    view.finish_market_fetch(local_gen, status, window, cx);
+                                    false
+                                }
+                            }
+                            Err(error) => {
+                                if let Some(editor) = view.editor.as_mut() {
+                                    editor.fetching = false;
+                                    editor.fetch_progress.clear();
+                                    editor.error = error;
+                                }
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !should_continue {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_market_fetch(
+        &mut self,
+        local_gen: u64,
+        status: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let report_date = self.report_date.clone();
+        let Some(editor) = self.editor.as_mut().filter(|e| e.fetch_generation == local_gen) else {
+            return;
+        };
+        if status["cancelled"] == true {
+            editor.fetching = false;
+            editor.fetch_progress.clear();
+            cx.notify();
+            return;
+        }
+        if status["data"].is_object() {
+            editor.apply_fetched_data(&status["data"], &report_date, window, cx);
+        }
+        editor.fetching = false;
+        editor.fetched_once = true;
+        editor.fetch_progress.clear();
+        editor.fetch_warnings = rows(&status["warnings"])
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect();
+        editor.error = text(&status["error"]).to_owned();
+        self.preview_market(true, window, cx);
     }
 
     fn preview_market(&mut self, immediate: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -260,7 +511,7 @@ impl Pilot {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        if editor.saving || editor.confirming {
+        if editor.fetching || editor.saving || editor.confirming {
             return;
         }
         editor.saving = true;
@@ -274,6 +525,7 @@ impl Pilot {
             |view, result, _, _| match result {
                 Ok(preview) => {
                     view.manual = preview["data"].clone();
+                    view.market_preview_ready = true;
                     view.editor = None;
                 }
                 Err(error) => {
@@ -291,7 +543,7 @@ impl Pilot {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        if editor.saving || editor.confirming {
+        if editor.fetching || editor.saving || editor.confirming {
             return;
         }
         editor.confirming = true;
@@ -338,6 +590,16 @@ impl Pilot {
         if editor.saving || editor.confirming {
             return;
         }
+        if editor.fetching {
+            let service = self.backend.clone();
+            cx.background_spawn(async move {
+                let _ = service.request("ui.market.fetch.cancel", json!({}));
+            })
+            .detach();
+            self.editor = None;
+            cx.notify();
+            return;
+        }
         if editor.initial == editor.data(&self.report_date, cx) {
             self.editor = None;
             cx.notify();
@@ -378,7 +640,7 @@ impl Pilot {
         let Some(editor) = self.editor.as_mut() else {
             return false;
         };
-        if editor.saving || editor.confirming {
+        if editor.fetching || editor.saving || editor.confirming {
             return false;
         }
         let Some((row, col)) = editor.focused(window, cx) else {
@@ -454,6 +716,8 @@ impl Pilot {
         let period = editor.period;
         let period_key = PERIODS[period].0;
         let saving = editor.saving;
+        let fetching = editor.fetching;
+        let busy = saving || fetching;
         let mut tabs = line().h(px(36.)).bg(rgb(p.subtle));
         for (index, (_, label)) in PERIODS.iter().enumerate() {
             let count = editor.cells[index]
@@ -469,7 +733,7 @@ impl Pilot {
                     format!("{label}  {count}/{}", editor.fields.len()),
                     p,
                     false,
-                    saving,
+                    busy,
                 )
                 .h_full()
                 .w(px(125.))
@@ -483,6 +747,9 @@ impl Pilot {
                     let Some(editor) = view.editor.as_mut() else {
                         return;
                     };
+                    if editor.fetching || editor.saving {
+                        return;
+                    }
                     editor.period = index;
                     editor.paste = None;
                     editor.status.clear();
@@ -509,8 +776,7 @@ impl Pilot {
         for (row, field) in editor.fields.iter().enumerate() {
             let value = &editor.preview["deltas"][period_key][text(&field["key"])];
             let delta = match value.as_f64() {
-                Some(delta) if delta > 0. => format!("+{delta}"),
-                Some(delta) => delta.to_string(),
+                Some(delta) => format_delta(delta),
                 None => "—".into(),
             };
             let focused = editor
@@ -547,7 +813,7 @@ impl Pilot {
                             .child(
                                 Input::new(&editor.cells[period][row][col])
                                     .appearance(false)
-                                    .disabled(saving)
+                                    .disabled(busy)
                                     .aria_label(format!("{}{kind}", text(&field["name"]))),
                             ),
                     ),
@@ -559,7 +825,7 @@ impl Pilot {
                         .w(px(136.))
                         .pr(px(6.))
                         .text_right()
-                        .text_color(rgb(match value.as_f64() {
+                        .text_color(rgb(match value.as_f64().map(clean_f64) {
                             Some(v) if v > 0. => p.danger,
                             Some(v) if v < 0. => p.success,
                             _ => p.muted,
@@ -581,10 +847,17 @@ impl Pilot {
             .iter()
             .flatten()
             .any(|cell| !cell.read(cx).value().trim().is_empty());
+        let warning_lines: Vec<String> = editor
+            .fetch_warnings
+            .iter()
+            .take(3)
+            .cloned()
+            .collect();
+        let extra_warnings = editor.fetch_warnings.len().saturating_sub(warning_lines.len());
         overlay(p).child(
             column()
                 .w(px(860.).min(window.viewport_size().width * 0.95))
-                .max_h(px(700.).min(window.viewport_size().height * 0.94))
+                .max_h(px(740.).min(window.viewport_size().height * 0.94))
                 .px(px(18.))
                 .bg(rgb(p.surface))
                 .rounded(px(11.))
@@ -600,7 +873,7 @@ impl Pilot {
                             div()
                                 .text_size(px(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("手动填写数据"),
+                                .child("数据预览"),
                         )
                         .child(
                             button("market-close", "×", p, false, saving)
@@ -629,28 +902,99 @@ impl Pilot {
                                 .child(context),
                         ),
                 )
-                .child(
-                    line()
-                        .h(px(66.))
+                .when(fetching, |panel| {
+                    panel.child(
+                        line()
+                            .my(px(10.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .gap_2()
+                            .flex_shrink_0()
+                            .rounded(px(8.))
+                            .bg(rgb(p.selection))
+                            .text_color(rgb(p.accent))
+                            .child(div().size(px(7.)).rounded_full().bg(rgb(p.accent)))
+                            .child(div().flex_1().truncate().child(
+                                if editor.fetch_progress.is_empty() {
+                                    "正在抓取清能网站与本地收益表数据…".to_owned()
+                                } else {
+                                    editor.fetch_progress.clone()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(p.muted))
+                                    .child("可点取消或按 Esc 中断"),
+                            ),
+                    )
+                })
+                .when(!fetching, |panel| {
+                    panel.child(
+                        line()
+                            .py(px(10.))
+                            .flex_shrink_0()
+                            .text_color(rgb(p.muted))
+                            .child("自动抓取网站指标与收益表均价；支持直接修改或从 Excel/WPS 复制粘贴（Ctrl+V / Ctrl+Z），保存后生成日报优先采用确认值。"),
+                    )
+                })
+                .when(!fetching && !warning_lines.is_empty(), |panel| {
+                    let mut box_col = column()
+                        .mb(px(8.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .gap_1()
                         .flex_shrink_0()
-                        .text_color(rgb(p.muted))
-                        .child("可从 Excel 或 WPS 复制当前值、对比值，粘贴到表格中的任意输入格。"),
-                )
+                        .rounded(px(8.))
+                        .bg(rgb(p.subtle))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .text_size(px(12.))
+                        .text_color(rgb(p.warning));
+                    for item in warning_lines {
+                        box_col = box_col.child(div().child(format!("• {item}")));
+                    }
+                    if extra_warnings > 0 {
+                        box_col = box_col.child(
+                            div()
+                                .text_color(rgb(p.muted))
+                                .child(format!("另有 {extra_warnings} 条提示，请核对上方空白或异常项。")),
+                        );
+                    }
+                    panel.child(box_col)
+                })
                 .child(header)
                 .child(table)
                 .when(!editor.error.is_empty(), |panel| {
-                    panel.child(div().text_color(rgb(p.danger)).child(editor.error.clone()))
+                    panel.child(
+                        div()
+                            .pt_1()
+                            .text_color(rgb(p.danger))
+                            .child(editor.error.clone()),
+                    )
                 })
                 .child(
                     line()
                         .h(px(53.))
-                        .mt(px(19.))
+                        .mt(px(14.))
                         .border_t_1()
                         .border_color(rgb(p.border))
                         .gap_2()
                         .flex_shrink_0()
                         .child(
-                            button("market-clear", "清空本页", p, false, saving || !has_values)
+                            button(
+                                "market-refetch",
+                                if fetching { "抓取中…" } else { "重新抓取" },
+                                p,
+                                false,
+                                busy || editor.confirming,
+                            )
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.start_market_fetch(window, cx)
+                            })),
+                        )
+                        .child(
+                            button("market-clear", "清空本页", p, false, busy || !has_values)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.confirm_editor(true, window, cx)
                                 })),
@@ -658,7 +1002,7 @@ impl Pilot {
                         .child(div().text_color(rgb(p.muted)).child(editor.status.clone()))
                         .when(editor.paste.is_some(), |bar| {
                             bar.child(
-                                button("market-undo", "撤销粘贴", p, false, saving).on_click(
+                                button("market-undo", "撤销粘贴", p, false, busy).on_click(
                                     cx.listener(|view, _, window, cx| {
                                         view.undo_paste(window, cx);
                                     }),
@@ -672,14 +1016,16 @@ impl Pilot {
                         .child(
                             button(
                                 "market-save",
-                                if saving {
+                                if fetching {
+                                    "正在抓取…"
+                                } else if saving {
                                     "正在校验…"
                                 } else {
                                     "保存并返回  Ctrl+↩"
                                 },
                                 p,
                                 true,
-                                saving,
+                                busy,
                             )
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.save_editor(window, cx)),
@@ -692,10 +1038,21 @@ impl Pilot {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     #[test]
     fn paste_matches_excel_line_endings_and_localized_numbers() {
         let matrix = super::paste_matrix(" １２，３４５ \t−６\r\n/\t—\r").unwrap();
         assert_eq!(matrix, [["12345", "-6"], ["", ""]]);
         assert!(super::paste_matrix("12").is_none());
+    }
+
+    #[test]
+    fn delta_and_cell_text_strip_float_subtraction_noise() {
+        assert_eq!(super::format_delta(34.399999999999864), "+34.4");
+        assert_eq!(super::format_delta(-0.0), "0");
+        assert_eq!(super::format_delta(-12.25), "-12.25");
+        assert_eq!(super::cell_text(&json!(1234.5600000000002)), "1234.56");
+        assert_eq!(super::cell_text(&json!(105)), "105");
     }
 }

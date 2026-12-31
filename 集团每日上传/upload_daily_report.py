@@ -29,9 +29,14 @@ WORKSPACE_DIR = SCRIPT_DIR.parent
 if str(WORKSPACE_DIR) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_DIR))
 from toolbox_cancellation import checkpoint
-from toolbox_credentials import mark_browser_session, prepare_browser_session, read_login_config
+from toolbox_credentials import mark_browser_session, prepare_browser_session, read_login_config, write_private_json
 from toolbox_auth_loader import wait_for_login
 from toolbox_dates import normalize_date_input
+from toolbox_platform import (
+    cleanup_legacy_profile_dir,
+    launch_playwright_browser,
+    playwright_proxy_from_env,
+)
 import toolbox_qingneng_login as qingneng_login
 
 LOGIN_SOURCE_DIR = WORKSPACE_DIR / "上网电量抓取"
@@ -334,18 +339,16 @@ def load_saved_auth_state(context) -> None:
 
 def save_auth_state(context) -> None:
     log("正在保存集团上传登录态...")
-    AUTH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    AUTH_STATE_PATH.write_text(
-        json.dumps(context.storage_state(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    write_private_json(AUTH_STATE_PATH, context.storage_state())
     mark_browser_session(context, AUTH_STATE_PATH)
+    cleanup_legacy_profile_dir(PROFILE_DIR, state_file=AUTH_STATE_PATH, log=log)
     log("集团上传登录态已保存。")
 
 
 def close_upload_context(context) -> None:
     """Close task pages explicitly and keep slow browser shutdown visible."""
     original_error = sys.exc_info()[1]
+    owned_browser = context.__dict__.get("_owned_browser") if hasattr(context, "__dict__") else None
     log("正在关闭集团上传浏览器...")
     reminder = threading.Timer(
         15,
@@ -355,13 +358,25 @@ def close_upload_context(context) -> None:
     reminder.start()
     try:
         # Stop the report application's background activity before closing the
-        # persistent context. Do not run website beforeunload confirmation UI.
+        # context. Do not run website beforeunload confirmation UI.
         for page in list(context.pages):
             try:
                 page.close(run_before_unload=False)
             except PlaywrightError as exc:
                 log(f"关闭上传页面失败，继续关闭浏览器：{short_error(exc)}")
-        context.close()
+        context_error = None
+        try:
+            context.close()
+        except Exception as exc:
+            context_error = exc
+            raise
+        finally:
+            if owned_browser is not None:
+                try:
+                    owned_browser.close()
+                except Exception:
+                    if context_error is None:
+                        raise
     except Exception as exc:
         if original_error is None:
             raise
@@ -373,36 +388,27 @@ def close_upload_context(context) -> None:
 
 
 def playwright_proxy() -> dict[str, str] | None:
-    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
-        value = os.environ.get(name)
-        if value:
-            return {"server": value}
-    return None
+    return playwright_proxy_from_env()
 
 
 def launch_context(playwright, *, headless: bool):
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    launch_options = {
-        "headless": headless,
-        "accept_downloads": True,
-    }
-    proxy = playwright_proxy()
-    if proxy is not None:
-        launch_options["proxy"] = proxy
+    browser = launch_playwright_browser(
+        playwright,
+        headless=headless,
+        proxy=playwright_proxy(),
+    )
     try:
-        context = playwright.chromium.launch_persistent_context(
-            str(PROFILE_DIR),
-            channel=None if os.environ.get("TOOLBOX_PORTABLE") == "1" else "chrome",
-            **launch_options,
-        )
-    except PlaywrightError:
-        context = playwright.chromium.launch_persistent_context(
-            str(PROFILE_DIR),
-            **launch_options,
-        )
-    if not prepare_browser_session(context, AUTH_STATE_PATH):
-        load_saved_auth_state(context)
-    context._qingneng_headless = headless
+        context = browser.new_context(accept_downloads=True)
+        if not prepare_browser_session(context, AUTH_STATE_PATH):
+            load_saved_auth_state(context)
+        context._qingneng_headless = headless
+        context._owned_browser = browser
+    except Exception:
+        try:
+            browser.close()
+        except Exception:
+            pass
+        raise
     return context
 
 

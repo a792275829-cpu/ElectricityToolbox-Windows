@@ -22,6 +22,7 @@ from gd_power_report.legacy_concise_report import (
 from gd_power_report.legacy_print_report import export_print_pdf, render_print_report
 from gd_power_report.market_analysis import summarize_realtime_units
 from gd_power_report.manual_market import normalize_manual_market, merge_manual_market
+from gd_power_report.preview_fetch import load_preview_cache
 from gd_power_report.realtime_unit_xlsx import parse_realtime_unit_workbook
 from gd_power_report.pdf_export import pdf_browser
 from gd_power_report.output_commit import publish_pdf_pair
@@ -364,6 +365,7 @@ def run_pipeline(
     realtime_detail_xlsx_path: str | Path | None = None,
     dongguan_operation_override: str | None = None,
     manual_market: dict[str, Any] | None = None,
+    reuse_preview: bool = False,
 ) -> RunResult:
     if not comparison_clearing_xlsx_path:
         raise ValueError("请选择上一日对比出清情况表。")
@@ -480,26 +482,47 @@ def run_pipeline(
             }
             for label in labels
         ]
+    override_existing = bool(reuse_preview)
     try:
-        try:
-            raw = collect_realtime_market_comparison(
-                config, realtime_market_date, progress, day_ahead_date=analysis_date,
-                **({"allow_partial_market": True} if manual_market else {}),
-            )
-        except Exception as exc:
-            if not manual_market:
-                raise
-            progress(f"网站读取失败，保留可用输入并检查手动补值：{exc}")
-            raw = {"errors": {"website_unavailable": str(exc)}}
+        cached = load_preview_cache(config, analysis_date) if reuse_preview else None
+        if reuse_preview and cached is not None:
+            progress(f"复用 {analysis_date.isoformat()} 预览抓取的网站市场数据（不重复联网抓取）。")
+            raw = {
+                "market_day_ahead_cards": list(cached.get("market_day_ahead_cards") or []),
+                "market_realtime_cards": list(cached.get("market_realtime_cards") or []),
+                "errors": dict(cached.get("errors") or {}),
+            }
+        elif reuse_preview and manual_market:
+            progress(f"未找到 {analysis_date.isoformat()} 预览网站缓存，直接使用预览确认数据与本地收益表。")
+            raw = {"market_day_ahead_cards": [], "market_realtime_cards": [], "errors": {}}
+        else:
+            try:
+                raw = collect_realtime_market_comparison(
+                    config, realtime_market_date, progress, day_ahead_date=analysis_date,
+                    **({"allow_partial_market": True} if manual_market else {}),
+                )
+            except Exception as exc:
+                if not manual_market:
+                    raise
+                progress(f"网站读取失败，保留可用输入并检查手动补值：{exc}")
+                raw = {"errors": {"website_unavailable": str(exc)}}
         if manual_market:
             for period, workbook_cards, price_label in (
                 ("day_ahead", workbook_day_ahead_market, "全省日前均价"),
                 ("realtime", workbook_realtime_market, "全省实时均价"),
             ):
                 cards = _merge_market_text_cards(raw.get(f"market_{period}_cards") or [], workbook_cards, {price_label})
-                merged = merge_manual_market(cards, period, manual_market, analysis_date)
+                merged = merge_manual_market(
+                    cards, period, manual_market, analysis_date,
+                    override_existing=override_existing,
+                )
                 raw[f"market_{period}_cards"] = merged["cards"]
-                progress(f"{'日前' if period == 'day_ahead' else '实时'}市场：手动补齐 {merged['used']} 个数值，网站有效值优先。")
+                if override_existing:
+                    progress(
+                        f"{'日前' if period == 'day_ahead' else '实时'}市场：应用预览/手动修改数据（覆盖或补齐 {merged['used']} 个数值）。"
+                    )
+                else:
+                    progress(f"{'日前' if period == 'day_ahead' else '实时'}市场：手动补齐 {merged['used']} 个数值，网站有效值优先。")
         errors = raw.get("errors") or {}
         for topic, error in errors.items():
             progress(f"网站数据提示：{topic}：{error}")
@@ -559,7 +582,10 @@ def run_pipeline(
     )
     if manual_market:
         for period in ("day_ahead", "realtime"):
-            merged = merge_manual_market(report["market"][period], period, manual_market, analysis_date)
+            merged = merge_manual_market(
+                report["market"][period], period, manual_market, analysis_date,
+                override_existing=override_existing,
+            )
             if merged["missing"]:
                 name = "日前" if period == "day_ahead" else "实时"
                 raise ValueError(f"{name}市场数据尚未完整，请补充手动输入或检查自动读取：{'、'.join(merged['missing'])}")

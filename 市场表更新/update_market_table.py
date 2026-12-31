@@ -27,6 +27,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORKSPACE = SCRIPT_DIR.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
+from toolbox_read_context import launch_read_context
+from toolbox_parallel_reads import read_many
 from toolbox_task_output import record_task_output
 from toolbox_dates import MARKET_DAY_AHEAD_LAG, MARKET_REALTIME_LAG, MARKET_SETTLEMENT_LAG
 from toolbox_native_domain import backend_mode as _domain_backend_mode, invoke as _native_payload
@@ -1667,11 +1669,9 @@ def fetch_values_or_skip(label: str, fetcher, *, attempts: int = 3):
                 log(f"{label}读取失败，正在重试 {attempt + 1}/{attempts}：{exc}")
                 continue
             log(f"跳过{label}：连续 {attempts} 次读取失败：{exc}")
-            record_task_output(warnings=(f"{label}未写入",))
             return None
         except (RuntimeError, ValueError) as exc:
             log(f"跳过{label}：{exc}")
-            record_task_output(warnings=(f"{label}未写入",))
             return None
 
 
@@ -1716,7 +1716,9 @@ def run_update_range(
     with excel_session(), AuthStateLock(), sync_playwright() as playwright, workbook_write_session(
         workbook_path, create_backup=create_backup, dry_run=True
     ) as session:
-        context = launch_context(playwright, headless=config.headless)
+        context = launch_read_context(
+            playwright, online_export_module, headless=config.headless, launch=launch_context,
+        )
         try:
             ensure_login(context, config)
             checkpoint()
@@ -1760,17 +1762,45 @@ def _update_for_date(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     write_status = "预计写入" if dry_run else "已写入"
-    log(
-        "正在读取现货运行日报市场负荷信息-日前："
-        f"{run_date.isoformat()}（基准日期 D）"
+    market_date = day_ahead_market_source_date(run_date)
+    realtime_market_date = realtime_market_source_date(run_date)
+    generation_settlement_date = generation_settlement_source_date(run_date)
+    user_settlement_date = user_settlement_source_date(run_date)
+    load_date = actual_load_source_date(run_date)
+    reads = (
+        ("现货运行日报市场负荷信息-日前", run_date, fetch_day_ahead_load_values),
+        ("现货运行日报日前市场", market_date, fetch_day_ahead_market_values),
+        ("现货运行日报实时市场", realtime_market_date, fetch_realtime_market_values),
+        ("现货运行日报发电侧结算", generation_settlement_date, fetch_generation_settlement_values),
+        ("现货运行日报用电侧结算", user_settlement_date, fetch_user_settlement_values),
+        ("现货运行日报市场负荷信息-实际", load_date, fetch_actual_load_values),
+        ("现货基础信息报送机组成本信息", run_date, fetch_unit_cost_price_values),
+        ("省内现货交易市场行情看板在线机组数与检修容量", run_date, fetch_market_board_online_unit_values),
+        ("公有数据管理现货分时分类型出清电量日前燃煤和燃气", run_date, fetch_spot_clearing_unit_count_values),
     )
-    day_ahead_values = fetch_values_or_skip(
-        "现货运行日报市场负荷信息-日前",
-        lambda: fetch_day_ahead_load_values(
-            context,
-            run_date,
-        ),
+
+    def fetch(reader, label, source_date, fetcher):
+        log(f"正在读取{label}：{source_date.isoformat()}（基准日期 {run_date.isoformat()}）")
+        return fetch_values_or_skip(label, lambda: fetcher(reader, source_date))
+
+    results = read_many(context, *(
+        lambda reader, label=label, source_date=source_date, fetcher=fetcher:
+            fetch(reader, label, source_date, fetcher)
+        for label, source_date, fetcher in reads
+    ))
+    warnings = tuple(
+        f"{label}未写入"
+        for (label, _, _), result in zip(reads, results, strict=True)
+        if result is None
     )
+    if warnings:
+        record_task_output(warnings=warnings)
+    (
+        day_ahead_values, day_ahead_market_values, realtime_market_values,
+        generation_settlement_values, user_settlement_values, values,
+        cost_values, market_board_values, spot_clearing_values,
+    ) = results
+
     day_ahead_summary = None
     if day_ahead_values is not None:
         log("已读取 20 个日前市场负荷数值。")
@@ -1784,18 +1814,6 @@ def _update_for_date(
             f"{write_status}：{day_ahead_summary['sheet']}!{day_ahead_summary['range']} "
             f"（{write_count_text(day_ahead_summary)}）"
         )
-    market_date = day_ahead_market_source_date(run_date)
-    log(
-        "正在读取现货运行日报日前市场："
-        f"{market_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-1）"
-    )
-    day_ahead_market_values = fetch_values_or_skip(
-        "现货运行日报日前市场",
-        lambda: fetch_day_ahead_market_values(
-            context,
-            market_date,
-        ),
-    )
     day_ahead_market_summary = None
     if day_ahead_market_values is not None:
         log("已读取发电侧申报均价起 12 个日前市场数值。")
@@ -1809,18 +1827,6 @@ def _update_for_date(
             f"{write_status}：{day_ahead_market_summary['sheet']}!{day_ahead_market_summary['range']} "
             f"（{write_count_text(day_ahead_market_summary)}）"
         )
-    realtime_market_date = realtime_market_source_date(run_date)
-    log(
-        "正在读取现货运行日报实时市场："
-        f"{realtime_market_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-2）"
-    )
-    realtime_market_values = fetch_values_or_skip(
-        "现货运行日报实时市场",
-        lambda: fetch_realtime_market_values(
-            context,
-            realtime_market_date,
-        ),
-    )
     realtime_market_summary = None
     if realtime_market_values is not None:
         log("已读取发电侧成交电量等 4 个实时市场数值。")
@@ -1834,18 +1840,6 @@ def _update_for_date(
             f"{write_status}：{realtime_market_summary['sheet']}!{realtime_market_summary['range']} "
             f"（{write_count_text(realtime_market_summary)}）"
         )
-    generation_settlement_date = generation_settlement_source_date(run_date)
-    log(
-        "正在读取现货运行日报发电侧结算："
-        f"{generation_settlement_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-6）"
-    )
-    generation_settlement_values = fetch_values_or_skip(
-        "现货运行日报发电侧结算",
-        lambda: fetch_generation_settlement_values(
-            context,
-            generation_settlement_date,
-        ),
-    )
     generation_settlement_summary = None
     if generation_settlement_values is not None:
         log("已读取 12 个发电侧结算数值。")
@@ -1859,18 +1853,6 @@ def _update_for_date(
             f"{write_status}：{generation_settlement_summary['sheet']}!{generation_settlement_summary['range']} "
             f"（{write_count_text(generation_settlement_summary)}）"
         )
-    user_settlement_date = user_settlement_source_date(run_date)
-    log(
-        "正在读取现货运行日报用电侧结算："
-        f"{user_settlement_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-6）"
-    )
-    user_settlement_values = fetch_values_or_skip(
-        "现货运行日报用电侧结算",
-        lambda: fetch_user_settlement_values(
-            context,
-            user_settlement_date,
-        ),
-    )
     user_settlement_summary = None
     if user_settlement_values is not None:
         log("已读取 7 个用电侧结算数值。")
@@ -1884,18 +1866,6 @@ def _update_for_date(
             f"{write_status}：{user_settlement_summary['sheet']}!{user_settlement_summary['range']} "
             f"（{write_count_text(user_settlement_summary)}）"
         )
-    load_date = actual_load_source_date(run_date)
-    log(
-        "正在读取现货运行日报市场负荷信息："
-        f"{load_date.isoformat()}（基准日期 {run_date.isoformat()} 的 D-2）"
-    )
-    values = fetch_values_or_skip(
-        "现货运行日报市场负荷信息-实际",
-        lambda: fetch_actual_load_values(
-            context,
-            load_date,
-        ),
-    )
     summary = None
     if values is not None:
         log("已读取 20 个市场负荷数值。")
@@ -1904,14 +1874,6 @@ def _update_for_date(
             f"{write_status}：{summary['sheet']}!{summary['range']} "
             f"（{write_count_text(summary)}）"
         )
-    log(f"正在读取现货基础信息报送机组成本信息：{run_date.isoformat()}")
-    cost_values = fetch_values_or_skip(
-        "现货基础信息报送机组成本信息",
-        lambda: fetch_unit_cost_price_values(
-            context,
-            run_date,
-        ),
-    )
     cost_summary = None
     if cost_values is not None:
         log("已读取 11 个单位变动成本对应电价。")
@@ -1925,14 +1887,6 @@ def _update_for_date(
             f"{write_status}：{cost_summary['sheet']}!{cost_summary['range']} "
             f"（{write_count_text(cost_summary)}）"
         )
-    log(
-        "正在读取省内现货交易市场行情看板在线机组数与检修容量："
-        f"{run_date.isoformat()}（基准日期 D）"
-    )
-    market_board_values = fetch_values_or_skip(
-        "省内现货交易市场行情看板在线机组数与检修容量",
-        lambda: fetch_market_board_online_unit_values(context, run_date),
-    )
     market_board_summary = None
     if market_board_values is not None:
         log("已读取在线机组数与省内机组预测检修容量 2 个数值。")
@@ -1946,14 +1900,6 @@ def _update_for_date(
             f"{write_status}：{market_board_summary['sheet']}!{market_board_summary['range']} "
             f"（{write_count_text(market_board_summary)}）"
         )
-    log(
-        "正在读取公有数据管理现货分时分类型出清电量日前燃煤和燃气："
-        f"{run_date.isoformat()}（基准日期 D）"
-    )
-    spot_clearing_values = fetch_values_or_skip(
-        "公有数据管理现货分时分类型出清电量日前燃煤和燃气",
-        lambda: fetch_spot_clearing_unit_count_values(context, run_date),
-    )
     spot_clearing_summary = None
     if spot_clearing_values is not None:
         log("已读取日前燃煤 23:00 和燃气全天最大开机台数 2 个数值。")

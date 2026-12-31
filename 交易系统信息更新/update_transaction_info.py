@@ -26,6 +26,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORKSPACE_DIR = SCRIPT_DIR.parent
 if str(WORKSPACE_DIR) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_DIR))
+from toolbox_read_context import launch_read_context
+from toolbox_parallel_reads import read_many
 from toolbox_native_domain import invoke as _native_payload
 from toolbox_native_domain import with_native_session
 import toolbox_native_workbook as native_workbook
@@ -300,26 +302,27 @@ def collect_pairs(
     pairs: list[DailyLoadPair] = []
     with auth.AuthStateLock():
         with sync_playwright() as playwright:
-            context = auth.launch_context(playwright, headless=config.headless)
+            context = launch_read_context(playwright, auth, headless=config.headless)
             try:
                 auth.ensure_login(context, config)
-                for day_ahead_date in date_range(start_date, end_date):
-                    checkpoint()
-                    actual_date = day_ahead_date - timedelta(days=DATE_OFFSET_DAYS)
-                    log(
-                        f"正在读取：日前 {day_ahead_date.isoformat()} / "
-                        f"实际 {actual_date.isoformat()}"
-                    )
-                    day_payload = fetch_load_dataset(
-                        context, auth, day_ahead_date, day_ahead=True
-                    )
-                    actual_payload = fetch_load_dataset(
-                        context, auth, actual_date, day_ahead=False
-                    )
-                    pairs.append(
-                        build_daily_load_pair(
-                            day_ahead_date, day_payload, actual_payload
+                dates = date_range(start_date, end_date)
+                for offset in range(0, len(dates), 14):
+                    batch = dates[offset:offset + 14]
+                    for day_ahead_date in batch:
+                        actual_date = day_ahead_date - timedelta(days=DATE_OFFSET_DAYS)
+                        log(f"正在读取：日前 {day_ahead_date.isoformat()} / 实际 {actual_date.isoformat()}")
+                    payloads = read_many(context, *(
+                        lambda reader, day=day, day_ahead=day_ahead:
+                            fetch_load_dataset(reader, auth, day, day_ahead=day_ahead)
+                        for day_ahead_date in batch
+                        for day, day_ahead in (
+                            (day_ahead_date, True),
+                            (day_ahead_date - timedelta(days=DATE_OFFSET_DAYS), False),
                         )
+                    ))
+                    pairs.extend(
+                        build_daily_load_pair(day, day_payload, actual_payload)
+                        for day, day_payload, actual_payload in zip(batch, payloads[::2], payloads[1::2], strict=True)
                     )
                 auth.save_auth_state(context)
             finally:

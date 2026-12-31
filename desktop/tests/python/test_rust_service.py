@@ -514,6 +514,9 @@ class RustServiceTests(unittest.TestCase):
             ("report", "run", dict(generate_word=False)),
             ("market-report", "run", dict(day_report=path, previous_report=path, d2_report=path,
                                            report_date="2026.1.1")),
+            ("market-report", "run", dict(day_report=path, previous_report=path, d2_report=path,
+                                           report_date="2026.1.1", reuse_preview=True)),
+            ("market-report", "login", dict(reuse_preview=True)),
             ("summary-upload", "run", dict(input_dir=str(self.home), mode="summary")),
             ("daily-pdf-parser", "run", dict(pdf_path=str(pdf), mode="parse")),
             ("group-upload", "run", dict(files=[path])),
@@ -782,13 +785,17 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
         self.assertEqual(report["issues"][0]["name"], "Python")
         self.assertEqual(report["errors"], 18)  # Python and 17 missing tools
         self.assertTrue(all(x["status"] == "error" for x in report["issues"][:18]))
-        self.assertIn("便携版固定使用内置 Chromium", report["summary"])
+        self.assertIn("便携版内置无头浏览器缺失", report["summary"])
         self.assertIn("Rust 业务后端", [x["name"] for x in report["issues"][18:]])
         self.assertFalse(self.call("diagnostics")["ok"])
-        browser = self.home / "chromium-1/chrome-win64/chrome.exe"
+        full_browser = self.home / "chromium-1/chrome-win64/chrome.exe"
+        full_browser.parent.mkdir(parents=True)
+        full_browser.touch()
+        self.assertIn("便携版内置无头浏览器缺失", self.call("ui.diagnostics")["summary"])
+        browser = self.home / "chromium_headless_shell-1/chrome-win/headless_shell.exe"
         browser.parent.mkdir(parents=True)
         browser.touch()
-        self.assertIn("内置 Chromium：", self.call("ui.diagnostics")["summary"])
+        self.assertIn("后台引擎", self.call("ui.diagnostics")["summary"])
         self.assertFalse(list(self.workspace.glob(".toolbox-write-probe-*")))
 
     def test_native_environment_matches_python_with_runtime_present(self):
@@ -853,15 +860,16 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
             with self.assertRaises(ValueError):
                 self.call("wps.import", dict(path=str(path)))
 
-    def test_native_wps_status_requires_online_verification_for_existing_profile_or_cdp(self):
+    def test_native_wps_status_requires_online_verification_for_existing_auth_state_or_cdp(self):
         self.native_only()
         def status(mode):
             return self.call("ui.wps.login_status", dict(config=json.dumps(dict(browser_mode=mode))))
         (self.data / "上网电量抓取/.browser-profile").mkdir(parents=True)
+        (self.data / "wps自动/wps-browser-profile").mkdir(parents=True)
         self.assertEqual(status("managed_cdp"), dict(state="logged_out", message="本机尚未登录，请点击“登录 WPS”。"))
         with self.assertRaisesRegex(ValueError, "业务适配进程"):
             status("cdp")
-        (self.data / "wps自动/wps-browser-profile").mkdir(parents=True)
+        (self.data / "wps自动/wps-auth-state.json").write_text('{"schema":"wps_auth_state","cookies":[]}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "业务适配进程"):
             status("managed_cdp")
         self.assertEqual(list(self.data.rglob("*.lock")), [])
@@ -1584,24 +1592,36 @@ for _ in range(1000):
         line = next(row["message"] for row in self.call("events")["events"] if row["message"].startswith("descendant:"))
         self.assertFalse(process_is_alive(int(line.strip().split(":")[1])))
 
-    @unittest.skipUnless(os.name == "nt", "Windows managed browser lifetime")
-    def test_wps_login_window_survives_completed_workers_and_status_checks(self):
+    @unittest.skipUnless(os.name == "nt", "Windows on-demand WPS login and HTTP status")
+    def test_wps_login_auto_saves_cookies_closes_window_and_checks_status_over_http(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import socket
         import threading
         from toolbox_platform import find_windows_browser
         browser = find_windows_browser()
         if browser is None:
-            self.skipTest("Chrome/Edge or Playwright Chromium is required")
+            self.skipTest("Microsoft Edge or Google Chrome is required")
+
+        state = {"logged_in": True}
 
         class LoginFixture(BaseHTTPRequestHandler):
             def do_GET(self):
-                content = (b'{"result":"userNotLogin"}' if self.path == '/status'
-                           else b'<html><title>WPS login lifetime fixture</title>Please log in</html>')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json' if self.path == '/status' else 'text/html')
-                self.end_headers()
-                self.wfile.write(content)
+                if self.path == '/status':
+                    has_cookie = 'wps_sid=fixture-sid' in (self.headers.get('Cookie') or '')
+                    if state['logged_in'] and has_cookie:
+                        self.send_response(200)
+                        content = b'{"result":"ok","userid":7}'
+                    else:
+                        self.send_response(403)
+                        content = b'{"result":"userNotLogin"}'
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(content)
+                else:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html')
+                    self.send_header('Set-Cookie', 'wps_sid=fixture-sid; Path=/')
+                    self.end_headers()
+                    self.wfile.write(b'<html><title>WPS login fixture</title>Logged in</html>')
 
             def log_message(self, *args):
                 pass
@@ -1609,65 +1629,46 @@ for _ in range(1000):
         server = ThreadingHTTPServer(('127.0.0.1', 0), LoginFixture)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        with socket.socket() as reserved:
-            reserved.bind(('127.0.0.1', 0))
-            cdp = f'http://127.0.0.1:{reserved.getsockname()[1]}'
         base = f'http://127.0.0.1:{server.server_port}'
         target = self.workspace / 'wps自动/wps_operations.py'
         target.parent.mkdir()
-        # Keep the real browser, workflow, worker and Windows job cleanup. Only
-        # the remote login endpoint and executable discovery use local fixtures.
+        legacy_profile = target.parent / 'wps-browser-profile'
+        legacy_profile.mkdir()
+        (legacy_profile / 'legacy.dat').write_text('old', encoding='utf-8')
         source = (ROOT / 'wps自动/wps_operations.py').read_text(encoding='utf-8')
-        source += f'\nWPS_LOGIN_STATUS_URL = {base + "/status"!r}\nfind_windows_browser = lambda: Path({str(browser)!r})\n'
+        source += (
+            f'\nWPS_LOGIN_STATUS_URL = {base + "/status"!r}\n'
+            f'WPS_AUTH_COOKIE_DOMAINS = ("kdocs.cn", "wps.cn", "127.0.0.1", "localhost")\n'
+        )
         target.write_text(source, encoding='utf-8')
-        config = json.dumps(dict(browser_mode='managed_cdp', cdp_url=cdp))
-        values = dict(config=config, operation=json.dumps(dict(initial_url=base + '/login')))
-        pid = None
+        config = json.dumps(dict(browser_mode='managed_cdp', cdp_url='http://127.0.0.1:9222'))
+        values = dict(config=config, operation=json.dumps(dict(initial_url=base + '/login', timeout_seconds=15)))
         try:
             task = self.finish(self.start(tool_id='wps-writer', action='login', values=values), timeout=60)
             self.assertEqual(task['state'], 'succeeded', task)
+            self.assertEqual(task['result']['state'], 'logged_in', task)
+            self.assertTrue((target.parent / 'wps-auth-state.json').is_file())
+            self.assertFalse((target.parent / 'wps-chrome.pid').exists())
+            self.assertFalse(legacy_profile.exists())
+
+            task = self.finish(self.start(tool_id='wps-writer', action='status',
+                values=dict(config=config), request_id='wps-status-in'), timeout=30)
+            self.assertEqual(task['state'], 'succeeded', task)
+            self.assertEqual(task['result']['state'], 'logged_in', task)
+
+            state['logged_in'] = False
+            task = self.finish(self.start(tool_id='wps-writer', action='status',
+                values=dict(config=config), request_id='wps-status-out'), timeout=30)
+            self.assertEqual(task['state'], 'succeeded', task)
             self.assertEqual(task['result']['state'], 'logged_out', task)
-            pid = int((target.parent / 'wps-chrome.pid').read_text())
-            self.assertTrue(process_is_alive(pid), 'WPS login browser was killed when its worker completed')
-            for index in range(2):
-                task = self.finish(self.start(tool_id='wps-writer', action='status',
-                    values=dict(config=config), request_id=f'wps-status-{index}'), timeout=60)
-                self.assertEqual(task['state'], 'succeeded', task)
-                self.assertEqual(task['result']['state'], 'logged_out', task)
-                self.assertEqual(pid, int((target.parent / 'wps-chrome.pid').read_text()))
-                self.assertTrue(process_is_alive(pid), 'Status check closed the login window')
-            self.call('shutdown', {'cancel': True})
-            self.process.wait(timeout=8)
-            self.assertTrue(process_is_alive(pid), 'Service exit closed the dedicated login browser')
         finally:
-            if pid is None and (target.parent / 'wps-chrome.pid').exists():
-                pid = int((target.parent / 'wps-chrome.pid').read_text())
-            if pid and process_is_alive(pid):
-                # 清理阶段仅作尽力而为的关闭，避免浏览器拒绝 CDP 连接时掩盖真正的用例结果。
-                try:
-                    from playwright.sync_api import sync_playwright
-                    with sync_playwright() as playwright:
-                        connection = playwright.chromium.connect_over_cdp(cdp, timeout=5000)
-                        connection.new_browser_cdp_session().send('Browser.close')
-                except Exception:
-                    pass
-                finally:
-                    deadline = time.monotonic() + 5
-                    while process_is_alive(pid) and time.monotonic() < deadline:
-                        time.sleep(.05)
-                    if process_is_alive(pid):
-                        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'],
-                            capture_output=True, **hidden_process_options())
-                        deadline = time.monotonic() + 5
-                        while process_is_alive(pid) and time.monotonic() < deadline:
-                            time.sleep(.05)
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows browser discovery without PATH')
     def test_wps_login_browser_survives_with_empty_path(self):
-        self.test_wps_login_window_survives_completed_workers_and_status_checks()
+        self.test_wps_login_auto_saves_cookies_closes_window_and_checks_status_over_http()
 
     def test_host_disconnect_waits_for_cooperative_write(self):
         marker = self.workspace / "completed.txt"
@@ -1702,3 +1703,28 @@ for _ in range(1000):
         for value in (None, True, 1.0, "0"):
             with self.subTest(cursor=value), self.assertRaisesRegex(ValueError, "游标"):
                 self.call("events", {"after": value})
+
+    def test_market_preview_fetch_rpc_and_reuse_preview_credentials_contract(self):
+        # reuse_preview=True skips credential gate for run, but login still requires it.
+        self.assertTrue(self.call("ui.requires_credentials", {"tool_id": "market-report", "action": "run", "values": {}}))
+        self.assertFalse(self.call("ui.requires_credentials", {"tool_id": "market-report", "action": "run", "values": {"reuse_preview": True}}))
+        self.assertTrue(self.call("ui.requires_credentials", {"tool_id": "market-report", "action": "login", "values": {"reuse_preview": True}}))
+
+        # Start preview fetch in isolated workspace with no Qingneng credentials: finishes cleanly with warning.
+        started = self.call("ui.market.fetch.start", {"date": "2026-10-15"})
+        self.assertIn("generation", started)
+        self.assertIn("running", started)
+        deadline = time.monotonic() + 10
+        status = started
+        while status.get("running") and time.monotonic() < deadline:
+            time.sleep(0.05)
+            status = self.call("ui.market.fetch.status", {})
+        self.assertFalse(status["running"], status)
+        self.assertTrue(status["done"], status)
+        self.assertEqual(status["error"], "")
+        self.assertEqual(status["data"]["report_date"], "2026-10-15")
+        self.assertTrue(any("未配置清能网站账号" in w for w in status["warnings"]), status["warnings"])
+
+        cancelled = self.call("ui.market.fetch.cancel", {})
+        self.assertTrue(cancelled["cancelled"])
+        self.assertFalse(cancelled["running"])

@@ -70,6 +70,19 @@ class BrowserPayloadPruneTests(unittest.TestCase):
         self.assertTrue(prepare_payload.prune_browser_runtime(self.browsers))
         self.assertEqual({}, prepare_payload.prune_browser_runtime(self.browsers))
 
+    def test_prune_preserves_only_shell_layout(self) -> None:
+        shell = self.browsers / 'chromium_headless_shell-1187' / 'chrome-win'
+        touch(self.browsers / 'chromium_headless_shell-1187' / 'INSTALLATION_COMPLETE', 0)
+        touch(shell / 'headless_shell.exe', 64)
+        touch(shell / 'headless_lib_strings.pak')
+        touch(self.browsers / 'winldd-1007' / 'PrintDeps.exe')
+
+        saved = prepare_payload.prune_browser_runtime(self.browsers)
+        self.assertEqual(saved, {})
+        self.assertTrue((shell / 'headless_shell.exe').is_file())
+        self.assertTrue((shell / 'headless_lib_strings.pak').is_file())
+        self.assertTrue((self.browsers / 'winldd-1007' / 'PrintDeps.exe').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -149,6 +149,8 @@ def fetch_snapshot(context, run_date: date) -> dict:
 def collect_snapshots(days: list[date]) -> dict[date, dict]:
     from playwright.sync_api import sync_playwright
     from toolbox_auth_loader import load_login_module
+    from toolbox_parallel_reads import read_many
+    from toolbox_read_context import launch_read_context
     from toolbox_qingneng_login import close_preserving_error
 
     auth = load_login_module(
@@ -158,17 +160,18 @@ def collect_snapshots(days: list[date]) -> dict[date, dict]:
         app_url=APP_URL,
     )
     config = auth.load_config()
-    result = {}
+    dates = tuple(dict.fromkeys(days))
     with auth.AuthStateLock():
         with sync_playwright() as playwright:
-            context = auth.launch_context(playwright, headless=True)
+            context = launch_read_context(playwright, auth, headless=True)
             try:
                 auth.ensure_login(context, config)
-                for day in dict.fromkeys(days):
-                    result[day] = fetch_snapshot(context, day)
+                snapshots = read_many(context, *(
+                    lambda reader, day=day: fetch_snapshot(reader, day) for day in dates
+                ))
             finally:
                 close_preserving_error(context)
-    return result
+    return dict(zip(dates, snapshots, strict=True))
 
 
 def attach_maintenance(data: dict, snapshot: dict) -> None:

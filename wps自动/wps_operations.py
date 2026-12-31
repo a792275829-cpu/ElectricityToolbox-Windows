@@ -5,28 +5,24 @@ import json
 import math
 import os
 import re
-import signal
-import subprocess
-import sys
-import threading
 import time as time_module
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_credentials import write_private_json
 from toolbox_platform import (
-    detached_browser_process_options,
+    cleanup_legacy_profile_dir,
     find_windows_browser,
-    hidden_process_options,
+    launch_playwright_browser,
+    playwright_proxy_from_env,
     process_is_alive,
-    terminate_windows_process,
-    windows_browser_processes,
 )
 from toolbox_storage import data_path
 from toolbox_wps_config import (
@@ -69,11 +65,10 @@ WPS_AUTH_COOKIE_FIELDS = (
 )
 WPS_CHROME_PID_PATH = DATA_DIR / "wps-chrome.pid"
 WPS_CHROME_STATE_PATH = DATA_DIR / "wps-chrome-state.json"
-WPS_CHROME_LAUNCH_VERSION = 6
-WPS_CHROME_START_LOCK = threading.Lock()
 MAX_RECENT_URLS = 10
 CDP_CONNECT_TIMEOUT_MS = 15000
 WPS_LOGIN_STATUS_URL = "https://account.kdocs.cn/api/v3/islogin"
+WPS_LOGIN_TIMEOUT_SECONDS = 300.0
 WPS_OPERATION_TIMEOUT_SECONDS = 180
 WPS_INTERFACE_TIMEOUT_SECONDS = 20
 
@@ -186,17 +181,47 @@ class WpsLoginStatus:
     message: str
 
 
-def read_wps_login_status(context) -> WpsLoginStatus:
-    """Confirm the current browser session with WPS, without exposing account data."""
-    response = context.request.get(WPS_LOGIN_STATUS_URL, timeout=10000)
-    data = response.json()
+def _parse_wps_login_payload(status_code: int, data: Any) -> WpsLoginStatus:
+    if status_code == 401 or (isinstance(data, dict) and data.get("result") == "userNotLogin"):
+        return WpsLoginStatus("logged_out", "未登录或登录已失效，请点击“登录 WPS”。")
     if not isinstance(data, dict):
         return WpsLoginStatus("unknown", "暂时无法确认，请稍后刷新登录状态。")
-    if response.status == 200 and data.get("result") == "ok" and data.get("userid"):
+    if status_code == 200 and data.get("result") == "ok" and data.get("userid"):
         return WpsLoginStatus("logged_in", "已登录")
-    if data.get("result") == "userNotLogin" or response.status == 401:
-        return WpsLoginStatus("logged_out", "未登录或登录已失效，请点击“登录 WPS”。")
     return WpsLoginStatus("unknown", "暂时无法确认，请检查网络后刷新登录状态。")
+
+
+def read_wps_login_status(context) -> WpsLoginStatus:
+    """Confirm the current browser session with WPS, without exposing account data."""
+    response = context.request.get(WPS_LOGIN_STATUS_URL, timeout=10000, max_redirects=0)
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    return _parse_wps_login_payload(response.status, data)
+
+
+def _usable_wps_cookies(cookies) -> list[dict[str, Any]]:
+    if not isinstance(cookies, list):
+        return []
+    now = time_module.time()
+    usable = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        name, value = cookie.get("name"), cookie.get("value")
+        if not isinstance(name, str) or not name or not isinstance(value, str):
+            continue
+        if any(ch in name or ch in value for ch in ("\r", "\n", ";")):
+            continue
+        domain = str(cookie.get("domain") or "").removeprefix(".").lower()
+        if not any(domain == base or domain.endswith("." + base) for base in WPS_AUTH_COOKIE_DOMAINS):
+            continue
+        expires = cookie.get("expires")
+        if isinstance(expires, (int, float)) and 0 < expires <= now:
+            continue
+        usable.append({key: cookie[key] for key in WPS_AUTH_COOKIE_FIELDS if key in cookie})
+    return usable
 
 
 def wps_login_cookies(context) -> list[dict[str, Any]]:
@@ -205,39 +230,21 @@ def wps_login_cookies(context) -> list[dict[str, Any]]:
         cookies = context.cookies()
     except Exception:
         return []
-    return [
-        cookie
-        for cookie in cookies
-        if isinstance(cookie, dict)
-        and cookie.get("name")
-        and any(
-            domain in str(cookie.get("domain") or "")
-            for domain in WPS_AUTH_COOKIE_DOMAINS
-        )
-    ]
+    return _usable_wps_cookies(cookies)
 
 
 def save_wps_auth_state(context, log=lambda _message: None) -> bool:
-    """Persist the WPS login cookies outside the browser profile.
+    """Return True only if a new snapshot was written and verified."""
+    return _persist_wps_auth_state(context, log) == "saved"
 
-    Chrome flushes its cookie database on a timer and on a clean shutdown. The
-    dedicated browser is restarted from the login window into the headless
-    background run right after a QR login, and that restart used to drop the
-    freshly issued session: the next status check asked the user to scan again.
-    Keeping an own copy makes the login survive any restart.
-    """
+
+def _persist_wps_auth_state(context, log) -> Literal["saved", "unchanged", "failed"]:
     cookies = wps_login_cookies(context)
     if not cookies:
-        return False
-    signature = json.dumps(cookies, ensure_ascii=False, sort_keys=True)
-    try:
-        existing = json.loads(WPS_AUTH_STATE_PATH.read_text(encoding="utf-8"))
-        if isinstance(existing, dict) and json.dumps(
-            existing.get("cookies"), ensure_ascii=False, sort_keys=True
-        ) == signature:
-            return False
-    except (OSError, ValueError):
-        pass
+        log("WPS 登录状态未能保存，未读取到有效的登录凭据。")
+        return "failed"
+    if load_wps_auth_cookies() == cookies:
+        return "unchanged"
     payload = {
         "schema": WPS_AUTH_STATE_SCHEMA,
         "version": WPS_AUTH_STATE_VERSION,
@@ -245,20 +252,41 @@ def save_wps_auth_state(context, log=lambda _message: None) -> bool:
         "cookies": cookies,
     }
     try:
-        WPS_AUTH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        temporary = WPS_AUTH_STATE_PATH.with_name(WPS_AUTH_STATE_PATH.name + ".tmp")
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        try:
-            os.chmod(temporary, 0o600)
-        except OSError:
-            pass
-        os.replace(temporary, WPS_AUTH_STATE_PATH)
-    except OSError as exc:
-        log(f"WPS 登录状态未能保存：{exc}")
+        write_private_json(WPS_AUTH_STATE_PATH, payload)
+    except OSError:
+        log("WPS 登录状态未能保存，请检查数据目录写入权限和可用空间。")
+        return "failed"
+    if load_wps_auth_cookies() != cookies:
+        log("WPS 登录状态未能保存，回读校验失败。")
+        return "failed"
+    cleanup_legacy_wps_artifacts(log)
+    return "saved"
+
+
+def cleanup_legacy_wps_artifacts(log=None) -> bool:
+    """Best-effort removal of legacy wps-browser-profile and PID/state files after cookie save."""
+    metadata = (WPS_CHROME_PID_PATH, WPS_CHROME_STATE_PATH)
+    try:
+        if not WPS_AUTH_STATE_PATH.is_file() or WPS_AUTH_STATE_PATH.stat().st_size <= 0:
+            return False
+        # Either record may be the only surviving reference to a running owner.
+        for path in metadata:
+            if not path.exists():
+                continue
+            if path.is_symlink() or path.resolve().parent != WPS_AUTH_STATE_PATH.resolve().parent:
+                return False
+            raw = path.read_text(encoding="utf-8")
+            pid = int(raw if path == WPS_CHROME_PID_PATH else json.loads(raw)["pid"])
+            if pid <= 0 or process_is_alive(pid):
+                return False
+        removed = cleanup_legacy_profile_dir(PROFILE_DIR, state_file=WPS_AUTH_STATE_PATH, log=log)
+        if not removed and (PROFILE_DIR.exists() or PROFILE_DIR.is_symlink()):
+            return False
+        for path in metadata:
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         return False
-    return True
+    return removed
 
 
 def load_wps_auth_cookies() -> list[dict[str, Any]]:
@@ -269,21 +297,7 @@ def load_wps_auth_cookies() -> list[dict[str, Any]]:
         return []
     if not isinstance(payload, dict) or payload.get("schema") != WPS_AUTH_STATE_SCHEMA:
         return []
-    cookies = payload.get("cookies")
-    if not isinstance(cookies, list):
-        return []
-    now = time_module.time()
-    usable: list[dict[str, Any]] = []
-    for cookie in cookies:
-        if not isinstance(cookie, dict) or not cookie.get("name") or not cookie.get("domain"):
-            continue
-        expires = cookie.get("expires")
-        if isinstance(expires, (int, float)) and 0 < expires < now:
-            continue
-        cleaned = {key: cookie[key] for key in WPS_AUTH_COOKIE_FIELDS if key in cookie}
-        if cleaned:
-            usable.append(cleaned)
-    return usable
+    return _usable_wps_cookies(payload.get("cookies"))
 
 
 def reload_wps_pages(context) -> int:
@@ -342,27 +356,171 @@ def restore_wps_auth_state(context) -> int:
     return restored
 
 
-def check_wps_login_status(browser_mode: str, cdp_url: str, log) -> WpsLoginStatus:
-    # A copied browser profile is not proof of login: cookies may be encrypted
-    # for the previous Mac. Existing profiles must be verified online.
-    if browser_mode != "cdp" and not PROFILE_DIR.is_dir():
+def _cookie_matches_url(cookie: dict[str, Any], url: urllib.parse.ParseResult) -> bool:
+    if cookie.get("secure") and url.scheme != "https":
+        return False
+    domain = cookie["domain"].lower()
+    host = url.hostname or ""
+    if host != domain.removeprefix(".") and not (domain.startswith(".") and host.endswith(domain)):
+        return False
+    path = cookie.get("path") or "/"
+    if not isinstance(path, str):
+        return False
+    prefix = path if path.endswith("/") else path + "/"
+    return url.path == path or url.path.startswith(prefix)
+
+
+class _NoWpsRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The status endpoint must answer directly. Never trust a redirect destination.
+        return None
+
+
+def check_wps_login_status_http(log=lambda _message: None) -> WpsLoginStatus:
+    """Verify saved WPS cookies directly via HTTP without launching a browser."""
+    if not WPS_AUTH_STATE_PATH.is_file():
         return WpsLoginStatus("logged_out", "本机尚未登录，请点击“登录 WPS”。")
+    cookies = load_wps_auth_cookies()
+    if not cookies:
+        return WpsLoginStatus("logged_out", "未登录或登录已失效，请点击“登录 WPS”。")
+    parsed = urllib.parse.urlparse(WPS_LOGIN_STATUS_URL)
+    host = parsed.hostname or ""
+    matched = [
+        cookie for cookie in cookies
+        if _cookie_matches_url(cookie, parsed)
+    ]
+    if not matched:
+        return WpsLoginStatus("logged_out", "未登录或登录已失效，请点击“登录 WPS”。")
+    cookie_header = "; ".join(f"{cookie['name']}={cookie['value']}" for cookie in matched)
+    request = urllib.request.Request(
+        WPS_LOGIN_STATUS_URL,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+        method="GET",
+    )
+    request.add_unredirected_header("Cookie", cookie_header)
+    handlers = [_NoWpsRedirect()]
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    status_code = 0
+    raw_body = b""
+    try:
+        with opener.open(request, timeout=10) as response:
+            status_code = int(getattr(response, "status", 200))
+            raw_body = response.read()
+    except urllib.error.HTTPError as exc:
+        with exc:
+            status_code = int(exc.code)
+            if 300 <= status_code < 400:
+                return WpsLoginStatus("unknown", "WPS 登录接口发生跳转，请检查网络后刷新登录状态。")
+            try:
+                raw_body = exc.read()
+            except OSError:
+                raw_body = b""
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return WpsLoginStatus("unknown", "暂时无法确认，请检查网络后刷新登录状态。")
+    try:
+        data = json.loads(raw_body.decode("utf-8")) if raw_body else None
+    except (UnicodeDecodeError, ValueError):
+        data = None
+    status = _parse_wps_login_payload(status_code, data)
+    if status.state == "logged_in":
+        cleanup_legacy_wps_artifacts(log)
+    return status
+
+
+def check_wps_login_status(browser_mode: str, cdp_url: str, log) -> WpsLoginStatus:
+    if browser_mode != "cdp":
+        return check_wps_login_status_http(log)
     sync_playwright = _browser_symbol("sync_playwright")
     if sync_playwright is None:
         raise RuntimeError("缺少浏览器自动化组件，请先运行工具箱初始化程序。")
     with sync_playwright() as playwright:
-        _browser, context, close_context = open_browser_context(
+        browser, context, close_context = open_browser_context(
             playwright, browser_mode, cdp_url, log, for_login_check=True
         )
         try:
             status = read_wps_login_status(context)
             if status.state == "logged_in":
-                # Confirmed login: keep a copy before the browser can be restarted.
                 save_wps_auth_state(context, log)
         finally:
-            if close_context:
-                context.close()
+            close_browser_session(browser, context, close_context)
     return status
+
+
+def wps_playwright_proxy(target_url: str | None = None) -> dict[str, str] | None:
+    return playwright_proxy_from_env(target_url)
+
+
+def close_browser_session(browser, context, close_context: bool) -> None:
+    if not close_context:
+        return
+    try:
+        if context is not None:
+            context.close()
+    finally:
+        if browser is not None:
+            browser.close()
+
+
+def login_wps(
+    log=lambda _message: None,
+    initial_url: str = "https://www.kdocs.cn/latest",
+    timeout_seconds: float = WPS_LOGIN_TIMEOUT_SECONDS,
+    poll_interval: float = 1.0,
+) -> WpsLoginStatus:
+    """Open a clean system browser window for WPS login, auto-poll, save cookies, and close."""
+    sync_playwright = _browser_symbol("sync_playwright")
+    if sync_playwright is None:
+        raise RuntimeError("缺少浏览器自动化组件，请先运行工具箱初始化程序。")
+    with sync_playwright() as playwright:
+        browser = launch_playwright_browser(
+            playwright, headless=False, proxy=wps_playwright_proxy(initial_url)
+        )
+        context = browser.new_context(viewport={"width": 1280, "height": 860})
+        try:
+            # An explicit login must allow switching accounts. Only background
+            # sessions restore the previous account from disk.
+            page = context.new_page()
+            page.goto(initial_url, wait_until="domcontentloaded", timeout=30000)
+            log(
+                "已打开系统浏览器登录窗口，请在窗口中完成 WPS 登录；"
+                "登录成功后将自动保存状态并关闭窗口（最长等待 5 分钟）。"
+            )
+            deadline = time_module.monotonic() + max(float(timeout_seconds), 1.0)
+            while True:
+                checkpoint()
+                if not browser.is_connected() or not context.pages:
+                    return WpsLoginStatus("logged_out", "登录窗口已关闭，尚未完成 WPS 登录。")
+                try:
+                    status = read_wps_login_status(context)
+                except Exception:
+                    status = WpsLoginStatus("unknown", "暂时无法确认，请稍后刷新登录状态。")
+                if status.state == "logged_in":
+                    if _persist_wps_auth_state(context, log) == "failed":
+                        return WpsLoginStatus(
+                            "unknown", "WPS 登录状态未能保存，请检查数据目录权限和可用空间后重新登录。"
+                        )
+                    log("检测到 WPS 登录成功，已保存登录状态并正在关闭登录窗口。")
+                    return status
+                remaining = deadline - time_module.monotonic()
+                if remaining <= 0:
+                    return WpsLoginStatus(
+                        "logged_out",
+                        "等待 WPS 登录超时，请重新点击“打开登录窗口”完成登录。",
+                    )
+                sleep_for = min(poll_interval, remaining)
+                step_end = time_module.monotonic() + sleep_for
+                while time_module.monotonic() < step_end:
+                    checkpoint()
+                    if not browser.is_connected() or not context.pages:
+                        return WpsLoginStatus("logged_out", "登录窗口已关闭，尚未完成 WPS 登录。")
+                    time_module.sleep(min(0.2, max(0.0, step_end - time_module.monotonic())))
+        finally:
+            close_browser_session(browser, context, True)
 
 
 def normalize_cell_value(value: Any) -> Any:
@@ -1256,60 +1414,6 @@ def resolve_cdp_endpoint(cdp_url: str) -> str:
     raise RuntimeError("无法获取浏览器连接地址。" + " | ".join(errors))
 
 
-def managed_cdp_host_port(cdp_url: str) -> tuple[str, int]:
-    parsed = urllib.parse.urlparse(cdp_url.strip() or "http://127.0.0.1:9222")
-    host = parsed.hostname or "127.0.0.1"
-    if host not in {"127.0.0.1", "localhost", "::1"}:
-        raise ValueError("专用浏览器的连接地址必须指向本机，例如 http://127.0.0.1:9222。")
-    return "127.0.0.1", parsed.port or 9222
-
-
-def build_wps_chrome_command(
-    chrome_path: Path,
-    cdp_url: str,
-    initial_url: str = "https://www.kdocs.cn/",
-    *,
-    headless: bool = False,
-) -> list[str]:
-    host, port = managed_cdp_host_port(cdp_url)
-    executable = [str(chrome_path)]
-    command = executable + [
-        f"--remote-debugging-address={host}",
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={PROFILE_DIR}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        # Do not let Chrome keep a hidden app/background-mode process after
-        # the last dedicated WPS window is closed.
-        "--disable-background-mode",
-        # The Tk config dialog can cover the dedicated browser. Keep the WPS
-        # renderer at foreground speed while that dedicated window is occluded.
-        "--disable-background-timer-throttling",
-        "--disable-backgrounding-occluded-windows",
-        "--disable-renderer-backgrounding",
-    ]
-    if headless:
-        command.extend(["--headless=new", "--window-size=1400,900"])
-    command.append(initial_url)
-    return command
-
-
-def try_resolve_cdp_endpoint(cdp_url: str, timeout: float = 0.5) -> str | None:
-    if cdp_url.startswith("ws://") or cdp_url.startswith("wss://"):
-        return cdp_url
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for candidate in cdp_candidates(cdp_url):
-        try:
-            with opener.open(candidate.rstrip("/") + "/json/version", timeout=timeout) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            websocket_url = data.get("webSocketDebuggerUrl")
-            if websocket_url:
-                return str(websocket_url)
-        except Exception:
-            continue
-    return None
-
-
 def cdp_page_targets(
     cdp_url: str, timeout: float = 0.5
 ) -> tuple[str | None, list[dict[str, Any]]]:
@@ -1327,455 +1431,6 @@ def cdp_page_targets(
     return None, []
 
 
-def ensure_wps_cdp_page(
-    cdp_url: str,
-    initial_url: str = "https://www.kdocs.cn/",
-    *,
-    require_initial_url: bool = False,
-) -> bool:
-    base_url, targets = cdp_page_targets(cdp_url)
-    page_targets = [target for target in targets if target.get("type") == "page"]
-    target_key = initial_url.rstrip("/").split("/")[-1]
-    if require_initial_url and target_key:
-        if any(target_key in str(target.get("url") or "") for target in page_targets):
-            return False
-    elif page_targets:
-        return False
-    if base_url is None:
-        raise RuntimeError("无法读取专用浏览器的页面列表。")
-
-    encoded_url = urllib.parse.quote(initial_url, safe="")
-    request = urllib.request.Request(
-        f"{base_url}/json/new?{encoded_url}", method="PUT"
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=5) as response:
-        created = json.loads(response.read().decode("utf-8"))
-    if not isinstance(created, dict) or created.get("type") != "page":
-        raise RuntimeError("专用浏览器未能创建页面，请重试。")
-    return True
-
-
-def managed_chrome_state_version() -> int:
-    try:
-        state = json.loads(WPS_CHROME_STATE_PATH.read_text(encoding="utf-8"))
-        return int(state.get("version") or 0)
-    except (FileNotFoundError, ValueError, TypeError, json.JSONDecodeError):
-        return 0
-
-
-def managed_chrome_command(pid: int) -> str:
-    rows = windows_browser_processes(pid)
-    return (rows[0].get("CommandLine") or "") if rows else ""
-
-
-def discover_managed_chrome_pid() -> int | None:
-    rows = windows_browser_processes()
-    return next((int(row["ProcessId"]) for row in rows
-                 if is_managed_chrome_command(row.get("CommandLine") or "")), None)
-
-
-def managed_chrome_owner_pid(fallback: int) -> int:
-    """Best-effort adoption of the process that actually owns the profile."""
-    try:
-        return discover_managed_chrome_pid() or fallback
-    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
-        return fallback
-
-
-def managed_chrome_process_exists() -> bool:
-    """Inconclusive enumeration keeps the caller waiting instead of failing."""
-    try:
-        return discover_managed_chrome_pid() is not None
-    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
-        return True
-
-
-def managed_chrome_is_running(pid: int) -> bool:
-    return process_is_alive(pid)
-
-
-def is_managed_chrome_command(command: str) -> bool:
-    profile = str(PROFILE_DIR)
-    # Chrome may quote the profile argument when it normalizes the command line.
-    has_profile = re.search(
-        rf'(?:^|\s)(?:"--user-data-dir={re.escape(profile)}"|'
-        rf'--user-data-dir=(?:"{re.escape(profile)}"|{re.escape(profile)}))(?=\s|$)',
-        command, re.IGNORECASE,
-    ) is not None
-    executable = re.match(r'^\s*(?:"([^"]+)"|(\S+))', command)
-    is_browser_main_process = executable is not None and Path(
-        executable.group(1) or executable.group(2)
-    ).name.lower() in {"chrome.exe", "msedge.exe"}
-    return (
-        has_profile
-        and is_browser_main_process
-        and "--type=" not in command
-    )
-
-
-def remember_managed_chrome(pid: int, version: int, *, headless: bool = False) -> None:
-    WPS_CHROME_PID_PATH.write_text(str(pid), encoding="utf-8")
-    WPS_CHROME_STATE_PATH.write_text(
-        json.dumps(
-            {"pid": pid, "version": version, "headless": headless},
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-
-
-def clear_managed_chrome_state(pid: int) -> None:
-    try:
-        recorded_pid = int(WPS_CHROME_PID_PATH.read_text(encoding="utf-8").strip())
-    except (FileNotFoundError, ValueError, OSError):
-        recorded_pid = None
-    if recorded_pid != pid:
-        return
-    for path in (WPS_CHROME_PID_PATH, WPS_CHROME_STATE_PATH):
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def managed_chrome_pid() -> int | None:
-    recorded_pid: int | None = None
-    try:
-        recorded_pid = int(WPS_CHROME_PID_PATH.read_text(encoding="utf-8").strip())
-        if not process_is_alive(recorded_pid):
-            raise ProcessLookupError
-        if not is_managed_chrome_command(managed_chrome_command(recorded_pid)):
-            raise ProcessLookupError
-        return recorded_pid
-    except (
-        FileNotFoundError,
-        ValueError,
-        ProcessLookupError,
-        PermissionError,
-        subprocess.SubprocessError,
-    ):
-        pass
-
-    discovered_pid = discover_managed_chrome_pid()
-    if discovered_pid is None:
-        if recorded_pid is not None:
-            clear_managed_chrome_state(recorded_pid)
-        return None
-    try:
-        remember_managed_chrome(discovered_pid, managed_chrome_state_version())
-    except OSError:
-        pass
-    return discovered_pid
-
-
-def managed_chrome_launch_version(pid: int) -> int:
-    try:
-        state = json.loads(WPS_CHROME_STATE_PATH.read_text(encoding="utf-8"))
-        if int(state.get("pid") or 0) != pid:
-            return 0
-        return int(state.get("version") or 0)
-    except (FileNotFoundError, ValueError, TypeError, json.JSONDecodeError):
-        return 0
-
-
-def close_managed_chrome_window(pid: int, timeout_seconds: float) -> bool:
-    """Ask a visible dedicated Chrome to close itself instead of killing it.
-
-    `taskkill /F` ends the process before Chrome's shutdown sequence runs, so
-    cookies issued moments earlier (a just-finished QR login) never reach the
-    profile database. Posting WM_CLOSE through taskkill without `/F` lets the
-    browser flush cookies and session storage first. Headless instances have no
-    window, so the graceful attempt only applies to the login window.
-    """
-    if managed_chrome_is_headless(pid):
-        return False
-    try:
-        terminate_windows_process(pid, timeout=min(timeout_seconds, 5))
-    except (subprocess.SubprocessError, OSError):
-        return False
-    deadline = time_module.monotonic() + min(timeout_seconds, 6)
-    while process_is_alive(pid) and time_module.monotonic() < deadline:
-        time_module.sleep(0.2)
-    return not process_is_alive(pid)
-
-
-def stop_managed_chrome(pid: int, log, reason: str, timeout_seconds: float = 8) -> None:
-    log(f"正在重启专用浏览器：{reason}")
-    if sys.platform == "win32":
-        if process_is_alive(pid):
-            if not is_managed_chrome_command(managed_chrome_command(pid)):
-                raise RuntimeError("进程已不属于 WPS 专用浏览器，已停止关闭操作。")
-            # A visible window may hold a login that has not been flushed yet.
-            close_managed_chrome_window(pid, timeout_seconds)
-        if process_is_alive(pid):
-            terminate_windows_process(pid, force=True, timeout=timeout_seconds)
-            deadline = time_module.monotonic() + timeout_seconds
-            while process_is_alive(pid) and time_module.monotonic() < deadline:
-                time_module.sleep(0.1)
-            if process_is_alive(pid):
-                raise RuntimeError("专用浏览器未退出，请关闭其窗口后重试。")
-        clear_managed_chrome_state(pid)
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        clear_managed_chrome_state(pid)
-        return
-
-    deadline = time_module.monotonic() + timeout_seconds
-    while managed_chrome_is_running(pid) and time_module.monotonic() < deadline:
-        time_module.sleep(0.2)
-    if managed_chrome_is_running(pid):
-        log("专用浏览器未正常关闭，正在结束其进程。")
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            clear_managed_chrome_state(pid)
-            return
-        force_deadline = time_module.monotonic() + 2
-        while managed_chrome_is_running(pid) and time_module.monotonic() < force_deadline:
-            time_module.sleep(0.1)
-    if managed_chrome_is_running(pid):
-        raise RuntimeError(
-            "专用浏览器无响应，自动重启失败。"
-            "请关闭专用浏览器窗口后重试。"
-        )
-    clear_managed_chrome_state(pid)
-
-
-def managed_chrome_is_headless(pid: int) -> bool:
-    return "--headless" in managed_chrome_command(pid)
-
-
-def managed_chrome_profile_command(pid: int) -> str | None:
-    """Return the command line only when the process is this workspace's browser."""
-    try:
-        rows = windows_browser_processes(pid)
-    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
-        return None
-    return next(
-        (command for row in rows
-         if is_managed_chrome_command(command := str(row.get("CommandLine") or ""))),
-        None,
-    )
-
-
-def owned_managed_cdp_endpoint(cdp_url: str) -> str | None:
-    """Require the listening process to own this workspace's WPS profile."""
-    host, port = managed_cdp_host_port(cdp_url)
-    address = f"{host}:{port}"
-    endpoint = try_resolve_cdp_endpoint(f"http://{address}")
-    if endpoint is None:
-        return None
-    pid = managed_chrome_pid()
-    parsed = urllib.parse.urlparse(endpoint)
-    if (parsed.scheme == "ws" and parsed.port == port
-            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}):
-        result = subprocess.run(
-            [str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/netstat.exe"),
-             "-ano", "-p", "tcp"], capture_output=True, check=True, timeout=5,
-            **hidden_process_options(),
-        )
-        local_address = address.encode("ascii")
-        listeners = {
-            fields[-1] for line in result.stdout.splitlines()
-            if len(fields := line.split()) == 5 and fields[0] == b"TCP"
-            and fields[1] == local_address and fields[2] == b"0.0.0.0:0"
-        }
-        if len(listeners) == 1:
-            raw_owner = next(iter(listeners))
-            owner = int(raw_owner) if raw_owner.isdigit() else None
-            command = (managed_chrome_profile_command(owner)
-                       if owner is not None and owner != pid else None)
-            if owner == pid or command is not None:
-                if command is not None:
-                    try:
-                        remember_managed_chrome(
-                            owner,
-                            managed_chrome_state_version() or WPS_CHROME_LAUNCH_VERSION,
-                            headless="--headless" in command,
-                        )
-                    except OSError:
-                        pass
-                return endpoint
-    raise RuntimeError(f"WPS 专用端口 {port} 已被其他进程占用或无法确认归属，请更换专用端口。")
-
-
-def stop_outdated_managed_chrome(
-    log, cdp_url: str, *, headless: bool = False
-) -> None:
-    pid = managed_chrome_pid()
-    if pid is None:
-        return
-    if managed_chrome_launch_version(pid) < WPS_CHROME_LAUNCH_VERSION:
-        reason = "正在应用更新后的浏览器设置"
-    elif managed_chrome_is_headless(pid) != headless:
-        reason = (
-            "正在切换为后台运行"
-            if headless
-            else "正在打开浏览器供您登录"
-        )
-    else:
-        return
-    stop_managed_chrome(
-        pid,
-        log,
-        reason,
-    )
-
-
-def _ensure_wps_dedicated_chrome(
-    cdp_url: str = "http://127.0.0.1:9222",
-    log=lambda _message: None,
-    timeout_seconds: float = 15,
-    initial_url: str = "https://www.kdocs.cn/",
-    preload_url: bool = False,
-    headless: bool = False,
-    *,
-    preserve_running: bool = False,
-) -> dict[str, Any]:
-    host, port = managed_cdp_host_port(cdp_url)
-    cdp_url = f"http://{host}:{port}"
-    existing_endpoint = owned_managed_cdp_endpoint(cdp_url)
-    # A status probe must never migrate settings or switch a login window to
-    # headless mode, even when its CDP endpoint temporarily stops responding.
-    if not preserve_running:
-        stop_outdated_managed_chrome(log, cdp_url, headless=headless)
-        if existing_endpoint:
-            existing_endpoint = owned_managed_cdp_endpoint(cdp_url)
-    if existing_endpoint:
-        ensure_wps_cdp_page(
-            cdp_url,
-            initial_url,
-            require_initial_url=preload_url,
-        )
-        log("已连接正在运行的专用浏览器。")
-        return {
-            "started": False,
-            "endpoint": existing_endpoint,
-            "headless": headless,
-        }
-    existing_pid = managed_chrome_pid()
-    if existing_pid is not None:
-        # Chrome can briefly stop answering /json/version while a heavy KDocs
-        # page is busy. Give the owned process time to recover instead of
-        # launching a second process against the same profile.
-        recovery_deadline = time_module.monotonic() + 3
-        while time_module.monotonic() < recovery_deadline:
-            endpoint = owned_managed_cdp_endpoint(cdp_url)
-            if endpoint:
-                ensure_wps_cdp_page(
-                    cdp_url,
-                    initial_url,
-                    require_initial_url=preload_url,
-                )
-                log("已连接正在运行的专用浏览器。")
-                return {
-                    "started": False,
-                    "endpoint": endpoint,
-                    "pid": existing_pid,
-                    "headless": headless,
-                }
-            time_module.sleep(0.2)
-        if preserve_running:
-            raise RuntimeError("专用浏览器暂未响应，已保留登录窗口；请完成登录后刷新状态。")
-        stop_managed_chrome(
-            existing_pid,
-            log,
-            "浏览器仍在运行，但连接无响应",
-        )
-    chrome_path = find_windows_browser()
-    if chrome_path is None:
-        raise RuntimeError("未找到可用浏览器，请先安装谷歌浏览器。")
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        PROFILE_DIR.chmod(0o700)
-    except OSError:
-        pass
-    command = build_wps_chrome_command(
-        chrome_path,
-        cdp_url,
-        initial_url,
-        headless=headless,
-    )
-    mode_label = "后台运行" if headless else "供您登录"
-    log(f"正在启动专用浏览器（{mode_label}）…")
-    process = subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        **detached_browser_process_options(),
-    )
-    remember_managed_chrome(
-        process.pid,
-        WPS_CHROME_LAUNCH_VERSION,
-        headless=headless,
-    )
-    deadline = time_module.monotonic() + timeout_seconds
-    while time_module.monotonic() < deadline:
-        endpoint = owned_managed_cdp_endpoint(cdp_url)
-        if endpoint:
-            ensure_wps_cdp_page(
-                cdp_url,
-                initial_url,
-                require_initial_url=preload_url,
-            )
-            # Chrome may hand the browser over to a new main process and let
-            # the launcher exit with code 0. Keep the verified listener owner
-            # recorded so liveness checks follow the actual window.
-            launched_pid = managed_chrome_pid() or managed_chrome_owner_pid(process.pid)
-            if launched_pid != process.pid:
-                try:
-                    remember_managed_chrome(
-                        launched_pid,
-                        WPS_CHROME_LAUNCH_VERSION,
-                        headless=headless,
-                    )
-                except OSError:
-                    pass
-            if headless:
-                log("专用浏览器已在后台就绪。")
-            else:
-                log("专用浏览器已打开；如出现登录页面，请先完成登录。")
-            return {
-                "started": True,
-                "endpoint": endpoint,
-                "pid": launched_pid,
-                "headless": headless,
-            }
-        if process.poll() is not None and not managed_chrome_process_exists():
-            break
-        time_module.sleep(0.2)
-    raise RuntimeError(
-        "无法连接专用浏览器。"
-        "请关闭使用该登录资料的浏览器窗口后重试。"
-    )
-
-
-def ensure_wps_dedicated_chrome(
-    cdp_url: str = "http://127.0.0.1:9222",
-    log=lambda _message: None,
-    timeout_seconds: float = 15,
-    initial_url: str = "https://www.kdocs.cn/",
-    preload_url: bool = False,
-    headless: bool = False,
-    *,
-    preserve_running: bool = False,
-) -> dict[str, Any]:
-    with WPS_CHROME_START_LOCK:
-        return _ensure_wps_dedicated_chrome(
-            cdp_url,
-            log,
-            timeout_seconds,
-            initial_url,
-            preload_url,
-            headless,
-            preserve_running=preserve_running,
-        )
-
-
 def open_browser_context(
     playwright,
     browser_mode: str,
@@ -1785,79 +1440,34 @@ def open_browser_context(
     *,
     for_login_check: bool = False,
 ):
-    if browser_mode in {"managed_cdp", "cdp"}:
-        if browser_mode == "managed_cdp":
-            # Automatic reads/writes use the saved WPS profile in a headless
-            # Chrome process. Only the explicit login button opens a window.
-            endpoint = ensure_wps_dedicated_chrome(
-                cdp_url, log, headless=True, preserve_running=for_login_check
-            )["endpoint"]
-        else:
-            log(f"正在连接已打开的浏览器：{cdp_url}")
-            endpoint = resolve_cdp_endpoint(cdp_url)
+    if browser_mode == "managed_cdp":
+        log("正在启动轻量后台浏览器…")
+        browser = launch_playwright_browser(
+            playwright, headless=True, proxy=wps_playwright_proxy(initial_url)
+        )
+        context = browser.new_context(viewport={"width": 1400, "height": 900})
+        restore_wps_auth_state(context)
+        return browser, context, True
+
+    if browser_mode == "cdp":
+        log(f"正在连接已打开的浏览器：{cdp_url}")
+        endpoint = resolve_cdp_endpoint(cdp_url)
         log("正在连接浏览器并检查表格页面…")
-        try:
-            browser = playwright.chromium.connect_over_cdp(
-                endpoint, timeout=CDP_CONNECT_TIMEOUT_MS
-            )
-        except Exception as exc:
-            if browser_mode != "managed_cdp":
-                raise
-            host, port = managed_cdp_host_port(cdp_url)
-            cdp_url = f"http://{host}:{port}"
-            if "context management is not supported" in str(exc):
-                log("专用浏览器中没有页面，正在打开金山文档并重新连接。")
-                endpoint = owned_managed_cdp_endpoint(cdp_url)
-                if endpoint is None:
-                    raise
-                ensure_wps_cdp_page(cdp_url)
-            elif not for_login_check and isinstance(exc, _browser_symbol("PlaywrightTimeoutError")):
-                # The HTTP status endpoint can still respond while every renderer
-                # is stuck. Restart only the browser owned by this tool, before
-                # any spreadsheet operation has begun.
-                with WPS_CHROME_START_LOCK:
-                    pid = managed_chrome_pid()
-                    if pid is None:
-                        raise RuntimeError(
-                            "浏览器连接超时，请关闭专用浏览器后重新打开。"
-                        ) from exc
-                    stop_managed_chrome(pid, log, "表格页面无响应，连接超时")
-                    endpoint = _ensure_wps_dedicated_chrome(
-                        cdp_url, log, headless=True,
-                        initial_url=initial_url or "https://www.kdocs.cn/",
-                    )["endpoint"]
-            else:
-                raise
-            try:
-                browser = playwright.chromium.connect_over_cdp(
-                    endpoint, timeout=CDP_CONNECT_TIMEOUT_MS
-                )
-            except Exception as retry_error:
-                raise RuntimeError(
-                    "重新连接浏览器失败，请打开专用浏览器检查登录状态后重试。"
-                    f"首次连接失败原因：{exc}"
-                ) from retry_error
+        browser = playwright.chromium.connect_over_cdp(
+            endpoint, timeout=CDP_CONNECT_TIMEOUT_MS
+        )
         context = browser.contexts[0] if browser.contexts else browser.new_context()
-        if (
-            browser_mode == "cdp"
-            and initial_url
-            and ensure_background_cdp_target(browser, cdp_url, initial_url)
-        ):
+        if initial_url and ensure_background_cdp_target(browser, cdp_url, initial_url):
             # Playwright discovers background targets that existed when the CDP
             # connection was established. Reconnect once after creating it.
             browser = playwright.chromium.connect_over_cdp(
                 endpoint, timeout=CDP_CONNECT_TIMEOUT_MS
             )
             context = browser.contexts[0] if browser.contexts else browser.new_context()
-        if browser_mode == "managed_cdp":
-            # The dedicated browser is restarted between the login window and
-            # the headless run; re-apply the saved session before probing or
-            # reading, otherwise a restart looks like an expired login.
-            restore_wps_auth_state(context)
         return browser, context, False
 
     raise ValueError(
-        f"无法识别的浏览器连接方式：{browser_mode}。请选择“WPS 专用浏览器”或“连接已打开的浏览器”。"
+        f"无法识别的浏览器连接方式：{browser_mode}。请选择“内置轻量模式”或“连接已打开的浏览器”。"
     )
 
 
@@ -1886,8 +1496,6 @@ def write_to_wps(
         for item in prepared
     ]
 
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-
     with sync_playwright() as p:
         try:
             browser, context, close_context = open_browser_context(
@@ -1904,7 +1512,7 @@ def write_to_wps(
             log(f"正在打开目标表格：{url}")
             page = find_or_open_page(context, url)
 
-            log("正在等待表格加载；如出现登录页面，请先在专用浏览器中完成登录。")
+            log("正在等待表格加载；如提示未登录，请先点击“打开登录窗口”完成登录。")
             def report_progress(message):
                 prefix = "TOOLBOX_WPS_PROGRESS="
                 if message.type == "info" and message.text.startswith(prefix):
@@ -1915,17 +1523,24 @@ def write_to_wps(
               if (typeof api.save !== "function") {
                 throw new Error("WPS_API_NOT_READY: 表格保存功能尚未就绪");
               }
+              // WPS treats scalar numbers as percentage points in percentage
+              // cells. A 1x1 matrix preserves the raw value, just like a batch.
+              // Online sources can also return numeric cells as strings.
+              const singleCellValue = value => {
+                const numeric = typeof value === 'number' ||
+                  (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)));
+                return numeric ? [[value]] : value;
+              };
               const results = [];
               for (const item of payload) {
                 progress('正在处理第 ' + item.index + ' 个区域：' + item.targetSheet + '!' + item.targetRange);
                 const sheet = app.Worksheets(item.targetSheet);
                 const range = sheet.Range(item.targetRange);
-                const assignment = item.rows === 1 && item.cols === 1 ? item.values[0][0] : item.values;
                 let expected = item.values;
                 let skipped = 0;
                 if (item.overwrite) {
                   checkActive();
-                  range.Value = assignment;
+                  range.Value = item.rows === 1 && item.cols === 1 ? singleCellValue(item.values[0][0]) : item.values;
                 } else {
                   expected = item.values.map(row => row.slice());
                   const start = item.targetRange.split(":")[0].replace(/[$]/g, "");
@@ -1983,7 +1598,7 @@ def write_to_wps(
                   progress('第 ' + item.index + ' 个区域检查完成：跳过 ' + skipped + ' 格，写入 ' + pendingWrites.length + ' 格');
                   for (const {cell, value} of pendingWrites) {
                     checkActive();
-                    cell.Value = value;
+                    cell.Value = singleCellValue(value);
                   }
                 }
                 results.push({
@@ -2020,8 +1635,7 @@ def write_to_wps(
             finally:
                 page.remove_listener("console", report_progress)
         finally:
-            if close_context:
-                context.close()
+            close_browser_session(browser, context, close_context)
 
 
 def read_online_document_info(url: str, browser_mode: str, cdp_url: str, log) -> dict[str, Any]:
@@ -2060,8 +1674,7 @@ def read_online_document_info(url: str, browser_mode: str, cdp_url: str, log) ->
             )
             return {"title": title, "sheets": sheets}
         finally:
-            if close_context:
-                context.close()
+            close_browser_session(browser, context, close_context)
 
 
 def read_online_sheet_names(url: str, browser_mode: str, cdp_url: str, log) -> list[str]:
@@ -2119,5 +1732,4 @@ def read_online_ranges(
                 results.append([[normalize_cell_value(cell) for cell in row] for row in matrix])
             return results
         finally:
-            if close_context:
-                context.close()
+            close_browser_session(browser, context, close_context)

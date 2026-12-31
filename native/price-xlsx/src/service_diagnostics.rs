@@ -265,30 +265,48 @@ impl Report {
         let portable = std::env::var("TOOLBOX_PORTABLE").as_deref() == Ok("1");
         let cache = runtime::browser_cache(cfg);
         let bundled = cache.as_deref().and_then(runtime::bundled);
-        if let Some(p) = if portable { None } else { runtime::system() } {
-            let path = display(&p);
-            let detail = if bundled.is_some() {
-                format!("系统浏览器：{path}（已内置 Chromium 兜底）")
-            } else {
-                format!("使用系统浏览器：{path}")
-            };
-            self.pass(ENV, name, &detail)
-        } else if let Some(p) = bundled {
-            self.pass(ENV, name, &format!("内置 Chromium：{}", display(&p)))
+        let system = runtime::system();
+        if let (Some(b), Some(s)) = (&bundled, &system) {
+            self.pass(
+                ENV,
+                name,
+                &format!("后台引擎：{}；登录窗口：{}", display(b), display(s)),
+            )
+        } else if let Some(b) = &bundled {
+            self.check(
+                ENV,
+                name,
+                &format!(
+                    "后台引擎已就绪：{}；但未找到 Microsoft Edge 或 Google Chrome，无法打开可见登录窗口",
+                    display(b)
+                ),
+                "安装 Microsoft Edge 或 Google Chrome 以使用 WPS/清能可见登录窗口。",
+                true,
+            )
         } else {
             self.unavailable = true;
+            let dir = cache
+                .as_deref()
+                .map(display)
+                .unwrap_or_else(|| "None".into());
             if portable {
-                let dir = cache
-                    .as_deref()
-                    .map(display)
-                    .unwrap_or_else(|| "None".into());
-                self.check(ENV,name,&format!("便携版固定使用内置 Chromium，但内置浏览器缺失（查找目录：{dir}）；登录抓取和市场日报 PDF 不可用"),"重新安装工具箱（安装包自带 Chromium），或运行初始化脚本补齐运行时。",true)
+                self.check(
+                    ENV,
+                    name,
+                    &format!(
+                        "便携版内置无头浏览器缺失（查找目录：{dir}）；后台抓取、WPS 读写和市场日报 PDF 不可用"
+                    ),
+                    "重新安装工具箱（安装包自带无头浏览器），或运行初始化脚本补齐运行时。",
+                    true,
+                )
             } else {
                 self.check(
                     ENV,
                     name,
-                    "未找到 Chrome/Edge，也没有内置 Chromium；登录抓取和市场日报 PDF 不可用",
-                    &format!("安装 Chrome 或 Edge，或{SETUP}"),
+                    &format!(
+                        "未找到内置无头浏览器（查找目录：{dir}）；后台抓取、WPS 读写和市场日报 PDF 不可用"
+                    ),
+                    SETUP,
                     true,
                 )
             }

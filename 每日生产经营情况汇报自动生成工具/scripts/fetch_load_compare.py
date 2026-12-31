@@ -26,6 +26,8 @@ from export_online_energy import (
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+import export_online_energy as report_auth
+from toolbox_read_context import launch_read_context
 from toolbox_storage import save_office_atomic
 from toolbox_native_domain import backend_mode, invoke, with_native_session
 SUBJECT_MAP_PATH = SCRIPT_DIR / "load_compare_subject_map.json"
@@ -506,7 +508,7 @@ def run_compare_one(
     config = load_config()
 
     with sync_playwright() as playwright:
-        context = launch_context(playwright, headless=config.headless)
+        context = launch_read_context(playwright, report_auth, headless=config.headless, launch=launch_context)
         try:
             ensure_login(context, config)
             selected_dataset = fetch_load_dataset(

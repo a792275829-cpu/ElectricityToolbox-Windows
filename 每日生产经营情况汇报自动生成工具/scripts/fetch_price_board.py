@@ -25,6 +25,8 @@ from export_online_energy import (
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+import export_online_energy as report_auth
+from toolbox_read_context import launch_read_context
 from toolbox_storage import save_office_atomic
 from toolbox_native_domain import invoke, with_native_session
 PRICE_DATA_TYPES = {
@@ -244,7 +246,7 @@ def print_payload(payload: dict[str, Any]) -> None:
 def run_price_board(selected_date: str, compare_date: str | None = None) -> dict[str, Any]:
     config = load_config()
     with sync_playwright() as playwright:
-        context = launch_context(playwright, headless=config.headless)
+        context = launch_read_context(playwright, report_auth, headless=config.headless, launch=launch_context)
         try:
             ensure_login(context, config)
             selected = fetch_price_summaries(context, selected_date)

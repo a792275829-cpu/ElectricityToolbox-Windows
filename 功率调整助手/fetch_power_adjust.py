@@ -16,12 +16,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from queue import Queue
-from types import SimpleNamespace
 from typing import Any, Callable, Iterable, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +26,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from toolbox_auth_loader import load_login_module
-from toolbox_auth_requests import AuthenticatedContext, session_expired
+from toolbox_read_context import BrowserRequired, open_request_context
+from toolbox_parallel_reads import READ_CONCURRENCY, run_reads as _station_reads
 from toolbox_cancellation import TaskCancelled, checkpoint
 from toolbox_credentials import CredentialStore, prepare_browser_session, write_private_json
 from toolbox_dates import parse_date_input
@@ -40,7 +38,6 @@ from toolbox_storage import data_path
 BASE_URL = "https://xhxt.chng.com.cn"
 APP_URL = f"{BASE_URL}/gdfire/PrivateDataManageCE/SpotBasicInfoSubmit"
 TRADE_API = f"{BASE_URL}/gdfire/api/data/spot/trade/unit"
-READ_CONCURRENCY = 3
 
 STATION_KEYS: tuple[str, ...] = ("归湖", "鮀莲", "海风")
 
@@ -244,10 +241,6 @@ def _trade_windows(days: list[dt.date]) -> Iterable[tuple[dt.date, dt.date]]:
     yield first, last
 
 
-class _SerialReadRequired(RuntimeError):
-    pass
-
-
 class _ReadJob(NamedTuple):
     kind: str
     label: str
@@ -255,171 +248,8 @@ class _ReadJob(NamedTuple):
     read: Callable[[Any], Any]
 
 
-class _StationReadRequest:
-    def __init__(self, request):
-        self._request = request
-
-    def get(self, *args, **kwargs):
-        response = self._request.get(*args, **kwargs)
-        if session_expired(response):
-            response.dispose()
-            raise _SerialReadRequired()
-        return response
-
-
-def _station_read_worker(queue, open_request):
-    # Each worker owns its Playwright transport. The login browser stays on the caller's thread.
-    with ExitStack() as stack:
-        try:
-            context = stack.enter_context(open_request())
-        except Exception:
-            context = None
-        while (item := queue.get()) is not None:
-            job, result = item
-            try:
-                checkpoint()
-                if context is None:
-                    raise _SerialReadRequired()
-                result.set_result(job.read(context))
-            except Exception as exc:
-                result.set_exception(exc)
-
-
-def _station_reads(context, auth, jobs, handle, log, *, parallel):
-    from playwright.sync_api import sync_playwright
-
-    def finish(job, future=None):
-        try:
-            try:
-                data = job.read(context) if future is None else future.result()
-            except _SerialReadRequired:
-                # Use the original authenticated context to refresh and restore its current company.
-                checkpoint()
-                data = job.read(context)
-        except TaskCancelled:
-            raise
-        except Exception as exc:
-            handle(job, None, exc)
-        else:
-            handle(job, data, None)
-
-    if not parallel:
-        for job in jobs:
-            checkpoint()
-            finish(job)
-        return
-
-    storage_state = context.storage_state()
-    proxy = auth.playwright_proxy()
-
-    @contextmanager
-    def open_request():
-        with sync_playwright() as playwright:
-            request = playwright.request.new_context(storage_state=storage_state, proxy=proxy)
-            try:
-                yield SimpleNamespace(request=_StationReadRequest(request))
-            finally:
-                request.dispose()
-
-    queue = Queue()
-    with ThreadPoolExecutor(max_workers=READ_CONCURRENCY) as pool:
-        workers = [pool.submit(_station_read_worker, queue, open_request) for _ in range(READ_CONCURRENCY)]
-        try:
-            for i in range(0, len(jobs), READ_CONCURRENCY):
-                checkpoint()
-                if not parallel:
-                    for job in jobs[i:]:
-                        checkpoint()
-                        finish(job)
-                    break
-                batch = [(job, Future()) for job in jobs[i:i + READ_CONCURRENCY]]
-                for item in batch:
-                    queue.put(item)
-                # Drain before a serial retry, so refreshing the login cannot overlap other reads.
-                wait([future for _, future in batch])
-                checkpoint()
-                if any(isinstance(future.exception(), _SerialReadRequired) for _, future in batch):
-                    log("  并发会话不可用，剩余请求改用登录会话串行读取。")
-                    parallel = False
-                for job, future in batch:
-                    finish(job, future)
-        finally:
-            for _ in workers:
-                queue.put(None)
-        for worker in workers:
-            worker.result()
-
-
-class _BrowserRequired(RuntimeError):
-    pass
-
-
-class _RequestContext:
-    """Lightweight Playwright APIRequestContext adapter that skips Chromium startup."""
-
-    def __init__(self, playwright, *, proxy: dict[str, str] | None = None) -> None:
-        self._playwright = playwright
-        self._proxy = proxy
-        self._qingneng_headless = True
-        self.request: Any = None
-
-    def _new_request(self, storage_state: dict[str, Any] | None):
-        kwargs: dict[str, Any] = {}
-        if storage_state is not None:
-            kwargs["storage_state"] = storage_state
-        if self._proxy is not None:
-            kwargs["proxy"] = self._proxy
-        return self._playwright.request.new_context(**kwargs)
-
-    def init_request(self, storage_state: dict[str, Any] | None) -> None:
-        self.request = self._new_request(storage_state)
-
-    def clear_cookies(self) -> None:
-        if self.request is None:
-            return
-        old = self.request
-        self.request = self._new_request(None)
-        old.dispose()
-
-    def storage_state(self) -> dict[str, Any]:
-        return self.request.storage_state()
-
-    def new_page(self):
-        raise _BrowserRequired("登录流程需要页面会话初始化")
-
-    def close(self) -> None:
-        if self.request is not None:
-            req, self.request = self.request, None
-            req.dispose()
-
-
-def _load_saved_storage_state(auth_state_path: Path, log: Callable[[str], None]) -> dict[str, Any] | None:
-    if not auth_state_path.is_file():
-        return None
-    try:
-        state = json.loads(auth_state_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        log(f"读取 auth_state.json 失败，将忽略：{exc}")
-        return None
-    if not isinstance(state, dict):
-        return None
-    cookies = state.get("cookies")
-    if not isinstance(cookies, list) or not cookies:
-        return None
-    origins = state.get("origins")
-    return {"cookies": cookies, "origins": origins if isinstance(origins, list) else []}
-
-
-def _open_request_context(playwright, auth, log: Callable[[str], None]):
-    raw = _RequestContext(playwright, proxy=auth.playwright_proxy())
-    try:
-        changed = prepare_browser_session(raw, auth.AUTH_STATE_PATH)
-        state = None if changed else _load_saved_storage_state(auth.AUTH_STATE_PATH, log)
-        raw.init_request(state)
-    except BaseException:
-        raw.close()
-        raise
-    return AuthenticatedContext(raw, auth)
+def _open_request_context(playwright, auth, log):
+    return open_request_context(playwright, auth, log, prepare_session=prepare_browser_session)
 
 
 @contextmanager
@@ -428,7 +258,7 @@ def _session_context(playwright, auth, config, log: Callable[[str], None]):
     try:
         try:
             auth.ensure_login(context, config)
-        except _BrowserRequired:
+        except BrowserRequired:
             context.close()
             log("接口登录需要页面会话初始化，正在切换至无头浏览器...")
             context = auth.launch_context(playwright, headless=True)

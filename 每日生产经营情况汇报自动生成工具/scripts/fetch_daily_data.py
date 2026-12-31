@@ -23,6 +23,9 @@ from export_online_energy import (
     switch_company,
     validate_date,
 )
+import export_online_energy as report_auth
+from toolbox_read_context import launch_read_context
+from toolbox_parallel_reads import read_many
 from toolbox_task_output import record_task_output
 from toolbox_native_domain import backend_mode, invoke, with_native_session
 from toolbox_storage import save_office_atomic
@@ -471,39 +474,24 @@ def run_daily_data(
         datetime.strptime(market_date, "%Y-%m-%d").date() - timedelta(days=1)
     ).strftime("%Y-%m-%d")
     with sync_playwright() as playwright:
-        context = launch_context(playwright, headless=config.headless)
+        context = launch_read_context(playwright, report_auth, headless=config.headless, launch=launch_context)
         try:
             ensure_login(context, config)
-            load_payload = run_load_compare_with_context(
+            (
+                load_payload, selected_prices, compare_prices, selected_capacity,
+                compare_capacity, selected_startup, compare_startup,
+            ) = read_many(
                 context,
-                subjects=subjects,
-                selected_date=selected_date,
-                compare_date=compare_date,
-                data_type=data_type,
-                point=point,
-                province_area_id=province_area_id,
-            )
-            selected_prices = fetch_price_summaries(context, selected_date)
-            compare_prices = fetch_price_summaries(context, compare_date)
-            selected_capacity = fetch_capacity_summary(
-                context,
-                date_text=selected_date,
-                province_area_id=province_area_id,
-            )
-            compare_capacity = fetch_capacity_summary(
-                context,
-                date_text=compare_date,
-                province_area_id=province_area_id,
-            )
-            selected_startup = startup_summary(
-                context,
-                date_text=selected_date,
-                province_area_id=province_area_id,
-            )
-            compare_startup = startup_summary(
-                context,
-                date_text=compare_date,
-                province_area_id=province_area_id,
+                lambda reader: run_load_compare_with_context(
+                    reader, subjects=subjects, selected_date=selected_date, compare_date=compare_date,
+                    data_type=data_type, point=point, province_area_id=province_area_id,
+                ),
+                lambda reader: fetch_price_summaries(reader, selected_date),
+                lambda reader: fetch_price_summaries(reader, compare_date),
+                lambda reader: fetch_capacity_summary(reader, date_text=selected_date, province_area_id=province_area_id),
+                lambda reader: fetch_capacity_summary(reader, date_text=compare_date, province_area_id=province_area_id),
+                lambda reader: startup_summary(reader, date_text=selected_date, province_area_id=province_area_id),
+                lambda reader: startup_summary(reader, date_text=compare_date, province_area_id=province_area_id),
             )
             rolling_forecast = fetch_rolling_forecast(
                 context,
@@ -513,37 +501,18 @@ def run_daily_data(
                 unit_id=forecast_unit_id,
                 unit_name=forecast_unit_name,
             )
-            market_load_info = fetch_load_info_summary(
+            (
+                market_load_info, market_compare_load_info, market_prices, market_compare_prices,
+                market_capacity, market_compare_capacity, market_startup, market_compare_startup,
+            ) = read_many(
                 context,
-                date_text=market_date,
-                province_area_id=province_area_id,
-            )
-            market_compare_load_info = fetch_load_info_summary(
-                context,
-                date_text=market_compare_date,
-                province_area_id=province_area_id,
-            )
-            market_prices = fetch_price_summaries(context, market_date)
-            market_compare_prices = fetch_price_summaries(context, market_compare_date)
-            market_capacity = fetch_capacity_summary(
-                context,
-                date_text=market_date,
-                province_area_id=province_area_id,
-            )
-            market_compare_capacity = fetch_capacity_summary(
-                context,
-                date_text=market_compare_date,
-                province_area_id=province_area_id,
-            )
-            market_startup = startup_summary(
-                context,
-                date_text=market_date,
-                province_area_id=province_area_id,
-            )
-            market_compare_startup = startup_summary(
-                context,
-                date_text=market_compare_date,
-                province_area_id=province_area_id,
+                lambda reader: fetch_load_info_summary(reader, date_text=market_date, province_area_id=province_area_id),
+                lambda reader: fetch_load_info_summary(reader, date_text=market_compare_date, province_area_id=province_area_id),
+                lambda reader: fetch_price_summaries(reader, market_date),
+                lambda reader: fetch_price_summaries(reader, market_compare_date),
+                *(lambda reader, day=day, fetch=fetch: fetch(reader, date_text=day, province_area_id=province_area_id)
+                  for fetch in (fetch_capacity_summary, startup_summary)
+                  for day in (market_date, market_compare_date)),
             )
         finally:
             context.close()

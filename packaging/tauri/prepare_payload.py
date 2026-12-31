@@ -72,10 +72,9 @@ def validate_runtime_assets(source: Path) -> None:
             raise FileNotFoundError(f"打包缺少必需功能资源或文件为空：{relative}")
 
 
-# `playwright install chromium` 会把完整 Chromium、headless shell 和 ffmpeg 全装上，
-# Windows 上合计 547 MB。工具箱只用到前两个：ffmpeg 仅供 record_video 使用，本仓库
-# 没有任何调用方；locales 除简中／英文外都用不到；chrome_proxy / pwa_launcher /
-# notification_helper 是浏览器自身发布用的辅助进程，自动化不需要。
+# Windows 安装包现通过 `playwright install chromium --only-shell` 仅内置轻量无头
+# `chromium_headless_shell`（可见登录窗口改用系统 Edge/Chrome）。若运行目录中仍存在
+# ffmpeg、非简中/英文 locales 或无用辅助进程，继续安全瘦身。
 BROWSER_KEPT_LOCALES = frozenset({"zh-CN.pak", "en-US.pak"})
 BROWSER_DROPPED_EXECUTABLES = ("chrome_proxy.exe", "chrome_pwa_launcher.exe",
                                "notification_helper.exe")

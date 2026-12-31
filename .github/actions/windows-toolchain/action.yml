@@ -69,10 +69,10 @@ runs:
       run: >-
         python -m pip install --only-binary :all: --require-hashes
         -r packaging/windows/runtime-win-x64.lock.txt
-    - name: Install Chromium for browser lifecycle regressions
+    - name: Install Chromium headless shell for browser lifecycle regressions
       if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
-      run: python -m playwright install chromium
+      run: python -m playwright install chromium --only-shell
     - name: Source launcher dependency and version smoke
       if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh

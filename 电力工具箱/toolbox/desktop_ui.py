@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import sys
 import threading
 import time
 import webbrowser
@@ -159,12 +160,155 @@ class AccountVerifier:
             return self.status()
 
 
+class MarketPreviewFetcher:
+    """Thread-safe background fetcher for market-report preview dialog."""
+
+    def __init__(self, workspace: Path):
+        self.workspace = Path(workspace).resolve()
+        self.lock = threading.RLock()
+        self.cancel_event: threading.Event | None = None
+        self.thread: threading.Thread | None = None
+        self.generation = 0
+        self.state = dict(
+            running=False,
+            done=False,
+            cancelled=False,
+            generation=0,
+            message="",
+            data=None,
+            warnings=[],
+            error="",
+        )
+
+    def _snapshot(self):
+        return dict(self.state, warnings=list(self.state.get("warnings") or []))
+
+    def status(self):
+        with self.lock:
+            return self._snapshot()
+
+    def cancel(self):
+        with self.lock:
+            self.generation += 1
+            if self.cancel_event is not None:
+                self.cancel_event.set()
+            self.state = dict(
+                running=False,
+                done=False,
+                cancelled=True,
+                generation=self.generation,
+                message="已取消抓取",
+                data=None,
+                warnings=[],
+                error="",
+            )
+            return self._snapshot()
+
+    def start(self, params: dict):
+        analysis_date = parse_date_input(str(params.get("date", "")))
+        day_report = str(params.get("day_report") or "").strip() or None
+        previous_report = str(params.get("previous_report") or "").strip() or None
+        d2_report = str(params.get("d2_report") or "").strip() or None
+
+        with self.lock:
+            if self.cancel_event is not None:
+                self.cancel_event.set()
+            self.generation += 1
+            generation = self.generation
+            cancel = self.cancel_event = threading.Event()
+            self.state = dict(
+                running=True,
+                done=False,
+                cancelled=False,
+                generation=generation,
+                message="正在准备抓取…",
+                data=None,
+                warnings=[],
+                error="",
+            )
+
+            def on_progress(text: str):
+                with self.lock:
+                    if generation == self.generation and not cancel.is_set():
+                        self.state["message"] = redact(str(text))
+
+            def run():
+                try:
+                    code_market_dir = Path(__file__).resolve().parents[2] / "南方分公司电力市场日报"
+                    market_dir = str(
+                        code_market_dir
+                        if code_market_dir.is_dir()
+                        else self.workspace / "南方分公司电力市场日报"
+                    )
+                    if market_dir not in sys.path:
+                        sys.path.insert(0, market_dir)
+                    from gd_power_report.config import AppConfig
+                    from gd_power_report.preview_fetch import fetch_market_preview
+
+                    result = fetch_market_preview(
+                        AppConfig.from_workspace(self.workspace),
+                        analysis_date,
+                        day_report=day_report,
+                        previous_report=previous_report,
+                        d2_report=d2_report,
+                        progress=on_progress,
+                        cancel_event=cancel,
+                    )
+                except Exception as exc:
+                    is_cancelled = exc.__class__.__name__ == "MarketFetchCancelled" or cancel.is_set()
+                    with self.lock:
+                        if generation != self.generation:
+                            return
+                        if is_cancelled:
+                            self.state = dict(
+                                running=False,
+                                done=False,
+                                cancelled=True,
+                                generation=generation,
+                                message="已取消抓取",
+                                data=None,
+                                warnings=[],
+                                error="",
+                            )
+                        else:
+                            self.state = dict(
+                                running=False,
+                                done=True,
+                                cancelled=False,
+                                generation=generation,
+                                message="",
+                                data=None,
+                                warnings=[],
+                                error=redact(str(exc)),
+                            )
+                    return
+
+                with self.lock:
+                    if generation != self.generation or cancel.is_set():
+                        return
+                    self.state = dict(
+                        running=False,
+                        done=True,
+                        cancelled=False,
+                        generation=generation,
+                        message="抓取完成",
+                        data=result.get("data"),
+                        warnings=[redact(str(item)) for item in (result.get("warnings") or [])],
+                        error="",
+                    )
+
+            self.thread = threading.Thread(target=run, name="desktop-market-preview-fetch", daemon=True)
+            self.thread.start()
+            return self._snapshot()
+
+
 class DesktopUI:
     def __init__(self, service):
         self.service = service
         self.paths = service.paths
         self.store = CredentialStore(self.paths.workspace)
         self.verifier = AccountVerifier(self.store)
+        self.market_fetcher = MarketPreviewFetcher(self.paths.workspace)
         self.dialogs = FileDialogState(self.paths.file_dialog_settings)
         self.view_settings = self.paths.file_dialog_settings.with_name("desktop_view.json")
         self.editor_window = BrowserAppWindow(
@@ -490,6 +634,15 @@ class DesktopUI:
                 return [asdict(field) for field in module.MARKET_FIELDS]
             return module.preview_manual_market(params["data"], parse_date_input(params["date"]))
 
+        if method == "ui.market.fetch.start":
+            return self.market_fetcher.start(params)
+
+        if method == "ui.market.fetch.status":
+            return self.market_fetcher.status()
+
+        if method == "ui.market.fetch.cancel":
+            return self.market_fetcher.cancel()
+
         if method == "ui.section.editor":
             from toolbox_topology_web import BrowserEditor
             if not hasattr(self, "browser") or self.browser.closed:
@@ -555,6 +708,7 @@ class DesktopUI:
 
     def close(self):
         self.verifier.cancel()
+        self.market_fetcher.cancel()
         if hasattr(self, "editor_window"):
             self.editor_window.close()
         if hasattr(self, "browser"):

@@ -102,80 +102,74 @@ def _rust_backend_check() -> DiagnosticCheck:
 
 
 def _playwright_browser_dir() -> Path | None:
-    override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
-    if override and override not in {"0", ""}:
-        return Path(override).expanduser()
-    base = os.environ.get("LOCALAPPDATA")
-    return Path(base) / "ms-playwright" if base else None
+    from toolbox_platform import playwright_browsers_dir
+
+    return playwright_browsers_dir()
 
 
 def _bundled_browser_executable() -> Path | None:
-    cache = _playwright_browser_dir()
-    if cache is None or not cache.is_dir():
-        return None
-    layouts = (
-        ("chromium-*", ("chrome-win/chrome.exe", "chrome-win64/chrome.exe")),
-        ("chromium_headless_shell-*", ("chrome-win/headless_shell.exe",
-                                       "chrome-win64/headless_shell.exe")),
-    )
-    for pattern, relatives in layouts:
-        for folder in sorted(cache.glob(pattern)):
-            for relative in relatives:
-                candidate = folder / relative
-                if candidate.is_file():
-                    return candidate
-    return None
+    from toolbox_platform import find_playwright_headless_browser
+
+    return find_playwright_headless_browser(_playwright_browser_dir())
 
 
 def _portable_mode() -> bool:
-    # 安装包外壳会设置 TOOLBOX_PORTABLE=1，此时各抓取脚本以 channel=None 启动，
-    # 只用内置 Chromium，系统 Chrome 根本不参与。
     return os.environ.get("TOOLBOX_PORTABLE") == "1"
 
 
 def _system_browser_executable() -> Path | None:
-    # 源码运行时抓取脚本优先用系统 Chrome、再回退内置 Chromium，所以装了
-    # Chrome/Edge 的机器即使没下载内置浏览器也能登录抓取。
-    if _portable_mode():
-        return None
-    candidates: list[Path] = []
-    for env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-        base = os.environ.get(env)
-        if base:
-            candidates.append(Path(base) / "Google/Chrome/Application/chrome.exe")
-            candidates.append(Path(base) / "Microsoft/Edge/Application/msedge.exe")
-    return next((path for path in candidates if path.is_file()), None)
+    # 可见登录窗口统一使用系统已安装的 Microsoft Edge（优先）或 Google Chrome。
+    roots = [
+        Path(base)
+        for env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+        if (base := os.environ.get(env))
+    ]
+    for relative in (
+        "Microsoft/Edge/Application/msedge.exe",
+        "Google/Chrome/Application/chrome.exe",
+    ):
+        for root in roots:
+            candidate = root / relative
+            if candidate.is_file():
+                return candidate
+    return None
 
 
 def _browser_check() -> DiagnosticCheck:
     system = _system_browser_executable()
     bundled = _bundled_browser_executable()
-    if system is not None:
+    if bundled is not None and system is not None:
         return DiagnosticCheck(
             "浏览器自动化",
             True,
-            f"使用系统浏览器：{system}" if bundled is None
-            else f"系统浏览器：{system}（已内置 Chromium 兜底）",
+            f"后台引擎：{bundled}；登录窗口：{system}",
         )
     if bundled is not None:
-        return DiagnosticCheck("浏览器自动化", True, f"内置 Chromium：{bundled}")
+        return DiagnosticCheck(
+            "浏览器自动化",
+            True,
+            f"后台引擎已就绪：{bundled}；但未找到 Microsoft Edge 或 Google Chrome，无法打开可见登录窗口",
+            "运行环境",
+            "安装 Microsoft Edge 或 Google Chrome 以使用 WPS/清能可见登录窗口。",
+            DiagnosticLevel.WARNING,
+        )
     if _portable_mode():
-        # 便携版不认系统浏览器，让用户去装 Chrome 只会白跑一趟。
         return DiagnosticCheck(
             "浏览器自动化",
             False,
-            f"便携版固定使用内置 Chromium，但内置浏览器缺失（查找目录：{_playwright_browser_dir()}）；"
-            "登录抓取和市场日报 PDF 不可用",
+            f"便携版内置无头浏览器缺失（查找目录：{_playwright_browser_dir()}）；"
+            "后台抓取、WPS 读写和市场日报 PDF 不可用",
             "运行环境",
-            "重新安装工具箱（安装包自带 Chromium），或运行初始化脚本补齐运行时。",
+            "重新安装工具箱（安装包自带无头浏览器），或运行初始化脚本补齐运行时。",
             DiagnosticLevel.WARNING,
         )
     return DiagnosticCheck(
         "浏览器自动化",
         False,
-        "未找到 Chrome/Edge，也没有内置 Chromium；登录抓取和市场日报 PDF 不可用",
+        f"未找到内置无头浏览器（查找目录：{_playwright_browser_dir()}）；"
+        "后台抓取、WPS 读写和市场日报 PDF 不可用",
         "运行环境",
-        f"安装 Chrome 或 Edge，或{WINDOWS_SETUP_HINT}",
+        WINDOWS_SETUP_HINT,
         DiagnosticLevel.WARNING,
     )
 

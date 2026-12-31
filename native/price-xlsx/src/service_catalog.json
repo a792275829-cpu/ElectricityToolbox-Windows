@@ -682,9 +682,15 @@
       },
       {
         "key": "manual_market",
-        "label": "市场补录（网站优先，手填补缺）",
+        "label": "市场预览/修改数据",
         "kind": "json",
         "default": ""
+      },
+      {
+        "key": "reuse_preview",
+        "label": "复用预览抓取数据",
+        "kind": "boolean",
+        "default": false
       }
     ],
     "actions": [

@@ -246,23 +246,116 @@ def windows_browser_processes(pid: int | None = None) -> list[dict]:
     return [rows] if isinstance(rows, dict) else rows
 
 
+LEGACY_BROWSER_PROFILE_NAMES = frozenset({
+    "wps-browser-profile",
+    ".browser-profile",
+    ".browser-profile-uploader",
+})
+MISSING_SYSTEM_BROWSER_MESSAGE = (
+    "未找到可用的系统浏览器（Microsoft Edge 或 Google Chrome）。"
+    "可见登录窗口需要本机已安装 Edge 或 Chrome，请先安装后重试。"
+)
+
+
 def find_windows_browser() -> Path | None:
-    for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-        root = os.environ.get(variable)
-        if root:
-            for relative in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe"):
-                path = Path(root) / relative
-                if path.is_file():
-                    return path
-    try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as playwright:
-            path = Path(playwright.chromium.executable_path)
+    """Locate a visible system browser, preferring Microsoft Edge then Chrome."""
+    roots = [
+        Path(root)
+        for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+        if (root := os.environ.get(variable))
+    ]
+    for relative in (
+        "Microsoft/Edge/Application/msedge.exe",
+        "Google/Chrome/Application/chrome.exe",
+    ):
+        for root in roots:
+            path = root / relative
             if path.is_file():
                 return path
-    except (ImportError, OSError):
-        pass
     return None
+
+
+def playwright_browsers_dir() -> Path | None:
+    override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if override and override not in {"0", ""}:
+        return Path(override).expanduser()
+    base = os.environ.get("LOCALAPPDATA")
+    return Path(base) / "ms-playwright" if base else None
+
+
+def find_playwright_headless_browser(cache_dir: Path | None = None) -> Path | None:
+    """Locate a Playwright Chromium headless shell in the browser cache."""
+    cache = cache_dir if cache_dir is not None else playwright_browsers_dir()
+    if cache is None or not cache.is_dir():
+        return None
+    for folder in sorted(cache.glob("chromium_headless_shell-*")):
+        for directory in ("chrome-win", "chrome-win64"):
+            candidate = folder / directory / "headless_shell.exe"
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def playwright_proxy_from_env(target_url: str | None = None) -> dict[str, str] | None:
+    """Build Playwright proxy settings from env, skipping proxy for loopback targets."""
+    if target_url:
+        from urllib.parse import urlparse
+        if (urlparse(target_url).hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}:
+            return None
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+        value = os.environ.get(name)
+        if value:
+            bypass_items = ["localhost", "127.0.0.1", "::1"]
+            raw_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+            for item in raw_no_proxy.split(","):
+                item = item.strip()
+                if item and item not in bypass_items:
+                    bypass_items.append(item)
+            return {"server": value, "bypass": ",".join(bypass_items)}
+    return None
+
+
+def launch_playwright_browser(
+    playwright,
+    *,
+    headless: bool,
+    proxy: dict[str, str] | None = None,
+    args: list[str] | None = None,
+):
+    """Launch bundled headless_shell for headless runs, or system Edge/Chrome for headed runs."""
+    launch_options: dict = {"headless": headless}
+    if proxy is not None:
+        launch_options["proxy"] = proxy
+    if args:
+        launch_options["args"] = list(args)
+    if headless:
+        return playwright.chromium.launch(**launch_options)
+    browser_path = find_windows_browser()
+    if browser_path is None:
+        raise RuntimeError(MISSING_SYSTEM_BROWSER_MESSAGE)
+    launch_options["executable_path"] = str(browser_path)
+    return playwright.chromium.launch(**launch_options)
+
+
+def cleanup_legacy_profile_dir(profile_dir: Path, *, state_file: Path, log=None) -> bool:
+    """Best-effort removal of a legacy browser profile directory once cookie state is saved."""
+    try:
+        state = Path(state_file)
+        target = Path(profile_dir)
+        if not state.is_file() or state.stat().st_size <= 0:
+            return False
+        if target.name not in LEGACY_BROWSER_PROFILE_NAMES:
+            return False
+        if target.is_symlink() or not target.is_dir():
+            return False
+        if target.resolve().parent != state.resolve().parent:
+            return False
+        shutil.rmtree(target)
+    except OSError:
+        return False
+    if log is not None:
+        log(f"已清理旧浏览器缓存目录：{target.name}")
+    return True
 
 
 def open_path(path: Path):

@@ -164,11 +164,38 @@ async function pathExists(filePath) {
   }
 }
 
-async function defaultChromeExecutablePath() {
-  if (process.env.TOOLBOX_PORTABLE === '1' && await pathExists(chromium.executablePath())) {
-    return chromium.executablePath();
+const LEGACY_PROFILE_NAMES = new Set(['.browser-profile', '.browser-profile-uploader']);
+
+async function findWindowsSystemBrowser() {
+  const roots = ['PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA']
+    .map((key) => process.env[key])
+    .filter(Boolean);
+  for (const relative of [
+    path.join('Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join('Google', 'Chrome', 'Application', 'chrome.exe'),
+  ]) {
+    for (const root of roots) {
+      const candidate = path.join(root, relative);
+      if (await pathExists(candidate)) return candidate;
+    }
   }
   return undefined;
+}
+
+async function cleanupLegacyProfileDir(config) {
+  try {
+    const stateStat = await fs.stat(config.authStatePath);
+    if (!stateStat.isFile() || stateStat.size <= 0) return;
+    const target = path.resolve(config.userDataDir);
+    if (!LEGACY_PROFILE_NAMES.has(path.basename(target))) return;
+    if (path.dirname(target) !== path.dirname(path.resolve(config.authStatePath))) return;
+    const stat = await fs.lstat(target);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return;
+    await fs.rm(target, { recursive: true, force: true });
+    log(`已清理旧浏览器缓存目录：${path.basename(target)}`);
+  } catch {
+    // Best-effort cleanup; never block upload or login flows.
+  }
 }
 
 function sleep(ms) {
@@ -272,43 +299,59 @@ async function launchContext(config) {
   log(`启动浏览器：${config.headless ? '后台模式' : '可见模式'}`);
   const launchOptions = {
     headless: config.headless,
-    viewport: { width: 1600, height: 950 },
   };
   const proxyServer = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY
     || process.env.https_proxy || process.env.http_proxy || process.env.all_proxy;
   if (proxyServer) {
-    launchOptions.proxy = { server: proxyServer };
+    const bypass = ['localhost', '127.0.0.1', '::1'];
+    const rawNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
+    for (const entry of rawNoProxy.split(',')) {
+      const trimmed = entry.trim();
+      if (trimmed && !bypass.includes(trimmed)) bypass.push(trimmed);
+    }
+    launchOptions.proxy = { server: proxyServer, bypass: bypass.join(',') };
   }
-  const chromeExecutablePath = config.chromeExecutablePath && await pathExists(config.chromeExecutablePath)
-    ? config.chromeExecutablePath
-    : await defaultChromeExecutablePath();
-  if (chromeExecutablePath) {
-    launchOptions.executablePath = chromeExecutablePath;
+  if (config.chromeExecutablePath && await pathExists(config.chromeExecutablePath)) {
+    launchOptions.executablePath = config.chromeExecutablePath;
+  } else if (!config.headless) {
+    const systemBrowser = await findWindowsSystemBrowser();
+    if (!systemBrowser) {
+      throw new Error('未找到可用的系统浏览器（Microsoft Edge 或 Google Chrome）。可见登录窗口需要本机已安装 Edge 或 Chrome，请先安装后重试。');
+    }
+    launchOptions.executablePath = systemBrowser;
   }
 
-  await fs.mkdir(config.userDataDir, { recursive: true });
-  const context = await chromium.launchPersistentContext(config.userDataDir, {
-    ...launchOptions,
-    acceptDownloads: true,
-  });
-  await prepareAccountSession(context, config);
-  if (!context.qingnengAccountChanged && await pathExists(config.authStatePath)) {
-    try {
-      const state = await readJson(config.authStatePath);
-      if (Array.isArray(state?.cookies) && state.cookies.length > 0) {
-        await context.addCookies(state.cookies);
+  const browser = await chromium.launch(launchOptions);
+  let context;
+  try {
+    context = await browser.newContext({
+      viewport: { width: 1600, height: 950 },
+      acceptDownloads: true,
+    });
+    await prepareAccountSession(context, config);
+    if (!context.qingnengAccountChanged && await pathExists(config.authStatePath)) {
+      try {
+        const state = await readJson(config.authStatePath);
+        if (Array.isArray(state?.cookies) && state.cookies.length > 0) {
+          await context.addCookies(state.cookies);
+        }
+      } catch (error) {
+        log(`读取私有上传登录态失败，将重新登录：${error.message}`);
       }
-    } catch (error) {
-      log(`读取私有上传登录态失败，将重新登录：${error.message}`);
     }
+  } catch (error) {
+    await context?.close().catch(() => {});
+    await browser.close().catch(() => {});
+    throw error;
   }
   log('浏览器启动完成。');
-  return { browser: context.browser(), context };
+  return { browser, context };
 }
 
 async function saveAuthState(context, config) {
   await writePrivateJson(config.authStatePath, await context.storageState());
   await markAccountSession(context, config);
+  await cleanupLegacyProfileDir(config);
 }
 
 async function readTenantSession(context, config) {
@@ -368,15 +411,13 @@ async function apiLogin(context, config) {
     },
     timeout: 60_000,
   });
-  const loginBody = await loginResponse.json().catch(async () => ({ text: await loginResponse.text() }));
-  if (loginResponse.status() >= 400 || (loginBody.retCode && loginBody.retCode !== 'T200')) {
+  const loginBody = await loginResponse.json().catch(() => undefined);
+  if (loginResponse.status() !== 200 || loginBody?.retCode !== 'T200') {
     // 响应体可能含 token，只回报状态与业务返回码，不打印全文。
     const verification = /验证|滑块|短信|captcha/i.test(String(loginBody?.retMsg || ''));
     throw loginFailure(verification ? 'verification' : 'credentials',
       `自动登录失败 HTTP ${loginResponse.status()}（retCode=${loginBody?.retCode ?? 'unknown'}），请核对账号配置。`);
   }
-
-  await saveAuthState(context, config);
 }
 
 async function ensureLogin(context, config) {
@@ -389,6 +430,7 @@ async function ensureLogin(context, config) {
   if (!await isLoggedIn(context, config)) {
     throw loginFailure('session', '自动登录后仍未检测到有效登录态。');
   }
+  await saveAuthState(context, config);
   log('自动登录成功。');
 }
 

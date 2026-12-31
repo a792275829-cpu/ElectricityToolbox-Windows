@@ -720,20 +720,42 @@ class OnlineEnergyOutputTests(unittest.TestCase):
 
         module = self.module
         raw_context = SimpleNamespace(add_cookies=Mock(), clear_cookies=Mock(),
-                                      storage_state=Mock(return_value={}))
-        chromium = SimpleNamespace(launch_persistent_context=Mock(return_value=raw_context))
-        playwright = SimpleNamespace(chromium=chromium)
-        with (patch.object(module, "PROFILE_DIR", mock.MagicMock()),
+                                      close=Mock(), storage_state=Mock(return_value={}))
+        browser = SimpleNamespace(new_context=Mock(return_value=raw_context), close=Mock())
+        playwright = SimpleNamespace()
+        with (patch.object(module, "launch_playwright_browser", return_value=browser) as launch,
               patch.object(module, "playwright_proxy", return_value=None),
               patch.object(module, "prepare_browser_session", return_value=True),
               patch.object(module, "load_saved_auth_state") as load_saved):
             wrapped = module.launch_context(playwright, headless=False)
+        launch.assert_called_once_with(playwright, headless=False, proxy=None)
+        browser.new_context.assert_called_once_with(accept_downloads=True)
         self.assertIsInstance(wrapped, toolbox_auth_requests.AuthenticatedContext)
         self.assertIs(wrapped._context, raw_context)
         self.assertIs(wrapped._auth, module)
         self.assertIs(wrapped._auth, module._SELF_MODULE)
         self.assertFalse(raw_context._qingneng_headless)
         load_saved.assert_not_called()
+        wrapped.close()
+        raw_context.close.assert_called_once()
+        browser.close.assert_called_once()
+
+    def test_auth_state_save_failure_preserves_previous_snapshot_and_profile(self):
+        module = self.module
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "auth_state.json"
+            state_file.write_text('{"cookies": []}', encoding="utf-8")
+            context = Mock(storage_state=Mock(return_value={"cookies": [{"name": "test"}]}))
+            with (patch.object(module, "AUTH_STATE_PATH", state_file),
+                  patch.object(module, "mark_browser_session") as mark,
+                  patch.object(module, "cleanup_legacy_profile_dir") as cleanup,
+                  patch("toolbox_credentials.os.fsync", side_effect=OSError("write failed"))):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    module.save_auth_state(context)
+            self.assertEqual(state_file.read_text(encoding="utf-8"), '{"cookies": []}')
+            self.assertEqual(list(state_file.parent.iterdir()), [state_file])
+            mark.assert_not_called()
+            cleanup.assert_not_called()
 
     def test_main_reports_structured_login_error(self):
         module = self.module

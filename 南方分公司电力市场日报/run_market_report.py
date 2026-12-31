@@ -37,6 +37,7 @@ def main() -> int:
     parser.add_argument("--dongguan-operation")
     parser.add_argument("--realtime-maintenance", type=float)
     parser.add_argument("--manual-market", type=json.loads, help="按报告日期绑定的市场补值 JSON")
+    parser.add_argument("--reuse-preview", action="store_true", help="复用本次预览抓取的网站数据并允许手动修改覆盖")
     args = parser.parse_args()
 
     day_source = validate_report_workbook(args.day_report)
@@ -61,6 +62,7 @@ def main() -> int:
         dongguan_operation_override=args.dongguan_operation,
         realtime_maintenance_capacity=args.realtime_maintenance,
         manual_market=args.manual_market,
+        reuse_preview=args.reuse_preview,
     )
     record_task_output(artifacts={"preview": result.preview_pdf_path, "print": result.print_pdf_path})
     print(f"手机预览版：{result.preview_pdf_path}")

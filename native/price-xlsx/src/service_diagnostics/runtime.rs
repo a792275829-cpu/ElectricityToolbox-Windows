@@ -187,39 +187,39 @@ pub(super) fn browser_cache(cfg: &Config) -> Option<PathBuf> {
     var("LOCALAPPDATA").map(|p| p.join("ms-playwright"))
 }
 pub(super) fn bundled(cache: &Path) -> Option<PathBuf> {
-    let folders = children(cache);
-    for (prefix, exe) in [
-        ("chromium-", "chrome.exe"),
-        ("chromium_headless_shell-", "headless_shell.exe"),
-    ] {
-        for path in &folders {
-            if !path
-                .file_name()?
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .starts_with(prefix)
-            {
-                continue;
-            }
-            for dir in ["chrome-win", "chrome-win64"] {
-                let p = path.join(dir).join(exe);
-                if p.is_file() {
-                    return Some(p);
-                }
+    for path in children(cache) {
+        if !path
+            .file_name()?
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("chromium_headless_shell-")
+        {
+            continue;
+        }
+        for directory in ["chrome-win", "chrome-win64"] {
+            let candidate = path.join(directory).join("headless_shell.exe");
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
     None
 }
 pub(super) fn system() -> Option<PathBuf> {
-    ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+    let roots: Vec<PathBuf> = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
         .into_iter()
         .filter_map(var)
-        .flat_map(|p| {
-            [
-                p.join("Google/Chrome/Application/chrome.exe"),
-                p.join("Microsoft/Edge/Application/msedge.exe"),
-            ]
-        })
-        .find(|p| p.is_file())
+        .collect();
+    for relative in [
+        "Microsoft/Edge/Application/msedge.exe",
+        "Google/Chrome/Application/chrome.exe",
+    ] {
+        for root in &roots {
+            let p = root.join(relative);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }

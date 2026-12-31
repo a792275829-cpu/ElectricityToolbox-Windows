@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from copy import copy
 from datetime import date, datetime, time as datetime_time, timedelta
 import hashlib
@@ -647,17 +649,18 @@ def build_modeling_frame(frame: pd.DataFrame) -> pd.DataFrame:
 def fetch_increment(client: GDFireClient, start: str, end: str) -> pd.DataFrame:
     """Bound API response size while sharing one tool-local authenticated session."""
     frames = []
-    for batch_start in pd.date_range(start, end, freq="31D"):
-        checkpoint()
-        batch_end = min(batch_start + pd.Timedelta(days=30), pd.Timestamp(end))
-        first, last = str(batch_start.date()), str(batch_end.date())
-        print(f"补抓总表数据：{first} 至 {last}", flush=True)
-        common = {"startDate": first, "endDate": last, "provinceAreaId": PROVINCE_AREA_ID}
-        load_payload = client.get("/gdfire/api/data/net/load", common)
-        price_payload = client.get(
-            "/gdfire/api/data/price/avg/node/price", {"startDate": first, "endDate": last},
-        )
-        frames.append(build_increment(first, last, load_payload, price_payload))
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for batch_start in pd.date_range(start, end, freq="31D"):
+            checkpoint()
+            batch_end = min(batch_start + pd.Timedelta(days=30), pd.Timestamp(end))
+            first, last = str(batch_start.date()), str(batch_end.date())
+            print(f"补抓总表数据：{first} 至 {last}", flush=True)
+            dates = {"startDate": first, "endDate": last}
+            prices = worker.submit(
+                copy_context().run, client.get, "/gdfire/api/data/price/avg/node/price", dates,
+            )
+            load_payload = client.get("/gdfire/api/data/net/load", {**dates, "provinceAreaId": PROVINCE_AREA_ID})
+            frames.append(build_increment(first, last, load_payload, prices.result()))
     return pd.concat(frames, ignore_index=True, sort=False)
 
 

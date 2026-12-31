@@ -103,6 +103,7 @@ struct Pilot {
     error: String,
     report_date: String,
     manual: Value,
+    market_preview_ready: bool,
     editor: Option<MarketEditor>,
     commands: bool,
     notes: bool,
@@ -349,6 +350,7 @@ impl Pilot {
             error: String::new(),
             report_date: String::new(),
             manual: Value::Null,
+            market_preview_ready: false,
             editor: None,
             commands: false,
             notes: false,
@@ -778,10 +780,17 @@ impl Pilot {
                         let date = text(&date);
                         if !view.manual.is_null() && view.manual["report_date"] != date {
                             view.manual = Value::Null;
+                            view.market_preview_ready = false;
+                        } else if view.manual.is_null() {
+                            view.market_preview_ready = false;
                         }
                         view.report_date = date.into();
                     }
-                    Err(error) => view.error = error,
+                    Err(error) => {
+                        view.manual = Value::Null;
+                        view.market_preview_ready = false;
+                        view.error = error;
+                    }
                 }
             },
         );
@@ -824,7 +833,10 @@ impl Pilot {
         );
         if key == "day_report" {
             self.report_date.clear();
-            if !value.is_empty() {
+            if value.is_empty() {
+                self.manual = Value::Null;
+                self.market_preview_ready = false;
+            } else {
                 self.detect_date(value, window, cx);
             }
         }

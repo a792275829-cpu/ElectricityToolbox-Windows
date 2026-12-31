@@ -33,6 +33,7 @@ pub struct Wps {
     selected: BTreeSet<usize>,
     pub draft: Option<Draft>,
     pub(crate) saving: bool,
+    save_feedback: Option<Result<(), String>>,
     recovery: Value,
     observed_task: String,
     details: Value,
@@ -51,6 +52,7 @@ pub struct Wps {
 pub struct Draft {
     index: usize,
     raw: Value,
+    initial: Value,
     fields: HashMap<&'static str, Entity<InputState>>,
     regions: Vec<[Entity<InputState>; 6]>,
 }
@@ -74,12 +76,16 @@ impl Draft {
             .iter()
             .map(|row| REGION_FIELDS.map(|(key, _)| input(text(&row[key]), window, cx)))
             .collect();
-        Self {
+        let mut draft = Self {
             index,
             raw,
+            initial: Value::Null,
             fields,
             regions,
-        }
+        };
+        // Compare against the form's original representation, including input normalization.
+        draft.initial = draft.value(cx);
+        draft
     }
 
     fn value(&self, cx: &App) -> Value {
@@ -130,9 +136,8 @@ impl Pilot {
 
     pub(crate) fn wps_dirty(&self, cx: &App) -> bool {
         self.wps.draft.as_ref().is_some_and(|draft| {
-            rows(&self.wps.config["configs"])
-                .get(draft.index)
-                .is_none_or(|original| draft.value(cx) != *original)
+            draft.index >= rows(&self.wps.config["configs"]).len()
+                || draft.value(cx) != draft.initial
         })
     }
 
@@ -204,6 +209,29 @@ impl Pilot {
             self.edit_wps(0, window, cx);
         }
         self.wps.drilled = false;
+        if self.wps.login.is_null() || self.wps.login["state"] == "unknown" {
+            self.check_wps_connection(window, cx);
+        }
+    }
+
+    fn check_wps_connection(&mut self, window: &Window, cx: &Context<Self>) {
+        let mode = self.wps.config["browser_mode"].clone();
+        let address = self.wps.config["cdp_url"].clone();
+        self.wps.login = json!({"state": "checking"});
+        self.call(
+            "ui.wps.login_status",
+            json!({"config": self.wps.config.to_string()}),
+            window,
+            cx,
+            move |view, result, _, _| {
+                if view.wps.login["state"] == "checking"
+                    && view.wps.config["browser_mode"] == mode
+                    && view.wps.config["cdp_url"] == address
+                {
+                    view.wps.login = result.unwrap_or_else(|_| json!({"state": "unknown"}));
+                }
+            },
+        );
     }
 
     fn edit_wps(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -221,6 +249,7 @@ impl Pilot {
                 })
             });
         self.wps.sheets.clear();
+        self.wps.save_feedback = None;
         self.wps.drilled = true;
         self.wps.draft = Some(Draft::make(index, raw, window, cx));
         cx.notify();
@@ -247,10 +276,14 @@ impl Pilot {
                                 .cloned()
                                 .map(|row| Draft::make(index, row, window, cx))
                         });
+                        view.wps.save_feedback = view.wps.draft.as_ref().map(|_| Ok(()));
                         view.load_wps_recovery(window, cx);
                         if let Some(next) = after_save {
                             view.complete_wps_exit(next, window, cx);
                         }
+                    }
+                    Err(error) if editing.is_some() => {
+                        view.wps.save_feedback = Some(Err(error));
                     }
                     Err(error) => view.error = error,
                 }
@@ -259,9 +292,20 @@ impl Pilot {
         cx.notify();
     }
 
-    pub(crate) fn validate_wps(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn validate_wps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.wps.saving || self.busy() {
             self.wps.after_save = None;
+            if !self.wps.saving {
+                self.wps.save_feedback = Some(Err("请等待当前任务完成后再保存配置。".into()));
+                cx.notify();
+            }
+            return;
+        }
+        if !self.wps_dirty(cx) {
+            self.wps.save_feedback = None;
+            if let Some(next) = self.wps.after_save.take() {
+                self.complete_wps_exit(next, window, cx);
+            }
             return;
         }
         let Some(draft) = &self.wps.draft else {
@@ -285,11 +329,12 @@ impl Pilot {
         };
         if !error.is_empty() {
             self.wps.after_save = None;
-            self.error = error.into();
+            self.wps.save_feedback = Some(Err(error.into()));
             cx.notify();
             return;
         }
         self.wps.saving = true;
+        self.wps.save_feedback = None;
         self.error.clear();
         let backend = self.backend.clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -322,11 +367,14 @@ impl Pilot {
                                 list.push(row);
                             }
                             view.persist_wps(config, window, cx);
+                        } else {
+                            view.wps.after_save = None;
+                            view.wps.save_feedback = Some(Err("WPS 配置列表格式无效。".into()));
                         }
                     }
                     Err(error) => {
                         view.wps.after_save = None;
-                        view.error = error;
+                        view.wps.save_feedback = Some(Err(error));
                     }
                 }
                 cx.notify();
@@ -673,6 +721,7 @@ impl Pilot {
                                             let next = rows(&view.wps.config["configs"]).len();
                                             view.wps.draft =
                                                 Some(Draft::make(next, row, window, cx));
+                                            view.wps.save_feedback = None;
                                             view.wps.drilled = true;
                                             cx.notify();
                                         }
@@ -902,6 +951,7 @@ impl Pilot {
         let label = match text(&self.wps.login["state"]) {
             "logged_in" => "WPS 已连接",
             "logged_out" => "等待 WPS 登录",
+            "checking" => "正在检查 WPS 登录",
             _ => "WPS 未检查",
         };
         let disabled = self.busy() || self.wps.saving;
@@ -967,7 +1017,7 @@ impl Pilot {
                                     .child(
                                         line().gap_2().children(
                                             [
-                                                ("managed_cdp", "WPS 专用浏览器"),
+                                                ("managed_cdp", "内置轻量模式"),
                                                 ("cdp", "已有浏览器"),
                                             ]
                                             .map(
@@ -984,7 +1034,6 @@ impl Pilot {
                                                                         view.wps.config.clone();
                                                                     config["browser_mode"] =
                                                                         json!(mode);
-                                                                    view.wps.login = Value::Null;
                                                                     view.save_wps_connection(
                                                                         config, window, cx,
                                                                     );
@@ -1020,7 +1069,6 @@ impl Pilot {
                                                                 config["cdp_url"] = json!(
                                                                     address.read(cx).value().trim()
                                                                 );
-                                                                view.wps.login = Value::Null;
                                                                 view.save_wps_connection(
                                                                     config, window, cx,
                                                                 );
@@ -1045,10 +1093,13 @@ impl Pilot {
             json!({"config": config}),
             window,
             cx,
-            move |view, result, _, _| {
+            move |view, result, window, cx| {
                 view.wps.saving = false;
                 match result {
-                    Ok(_) => view.wps.config = config,
+                    Ok(_) => {
+                        view.wps.config = config;
+                        view.check_wps_connection(window, cx);
+                    }
                     Err(error) => view.error = error,
                 }
             },
@@ -1215,6 +1266,7 @@ impl Pilot {
         cx: &Context<Self>,
     ) -> Div {
         let excel = draft.raw["source_type"] != "kdocs";
+        let dirty = self.wps_dirty(cx);
         let mut form = column().gap(px(10.)).child(
             line()
                 .gap(px(10.))
@@ -1475,7 +1527,7 @@ impl Pilot {
                 .overflow_y_scroll()
                 .child(table),
         )
-        .when(self.wps_dirty(cx) || self.wps.saving, |form| {
+        .when(dirty || self.wps.saving, |form| {
             form.child(
                 line()
                     .gap_2()
@@ -1521,6 +1573,11 @@ impl Pilot {
                             })),
                     ),
             )
+        })
+        .when_some(self.wps.save_feedback.as_ref(), |form, feedback| match feedback {
+            Err(error) => form.child(div().text_color(rgb(p.danger)).child(error.clone())),
+            Ok(()) if !dirty => form.child(div().text_color(rgb(p.muted)).child("配置已保存")),
+            Ok(()) => form,
         })
     }
 

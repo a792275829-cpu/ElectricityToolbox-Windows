@@ -25,6 +25,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORKSPACE_DIR = SCRIPT_DIR.parent
 if str(WORKSPACE_DIR) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_DIR))
+from toolbox_read_context import launch_read_context
 from toolbox_auth_loader import load_login_module
 from toolbox_dates import parse_date_input
 from toolbox_credentials import apply_credentials
@@ -407,7 +408,7 @@ def collect_target_prices(
     collected: list[TargetPrices] = []
     with auth.AuthStateLock():
         with sync_playwright() as playwright:
-            context = auth.launch_context(playwright, headless=config.headless)
+            context = launch_read_context(playwright, auth, headless=config.headless)
             try:
                 auth.ensure_login(context, config)
                 companies = auth.get_companies(context)

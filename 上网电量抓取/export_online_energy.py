@@ -26,11 +26,18 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 WORKSPACE = SCRIPT_DIR.parent
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
+from toolbox_read_context import launch_read_context
+from toolbox_parallel_reads import read_many
 from toolbox_task_output import record_task_output
 from toolbox_native_domain import invoke, with_native_session
-from toolbox_credentials import mark_browser_session, prepare_browser_session, read_login_config
+from toolbox_credentials import mark_browser_session, prepare_browser_session, read_login_config, write_private_json
 from toolbox_auth_loader import wait_for_login
 from toolbox_dates import normalize_date_input
+from toolbox_platform import (
+    cleanup_legacy_profile_dir,
+    launch_playwright_browser,
+    playwright_proxy_from_env,
+)
 import toolbox_qingneng_login as qingneng_login
 
 # Report-local wrappers load this file through importlib and can be evicted from
@@ -267,43 +274,34 @@ def load_saved_auth_state(context) -> None:
 
 
 def save_auth_state(context) -> None:
-    AUTH_STATE_PATH.write_text(json.dumps(context.storage_state(), ensure_ascii=False, indent=2), encoding="utf-8")
+    write_private_json(AUTH_STATE_PATH, context.storage_state())
     mark_browser_session(context, AUTH_STATE_PATH)
+    cleanup_legacy_profile_dir(PROFILE_DIR, state_file=AUTH_STATE_PATH, log=log)
 
 
 def playwright_proxy() -> dict[str, str] | None:
-    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
-        value = os.environ.get(name)
-        if value:
-            return {"server": value}
-    return None
+    return playwright_proxy_from_env()
 
 
 def launch_context(playwright, *, headless: bool):
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    launch_options = {
-        "headless": headless,
-        "accept_downloads": True,
-    }
-    proxy = playwright_proxy()
-    if proxy is not None:
-        launch_options["proxy"] = proxy
+    browser = launch_playwright_browser(
+        playwright,
+        headless=headless,
+        proxy=playwright_proxy(),
+    )
     try:
-        context = playwright.chromium.launch_persistent_context(
-            str(PROFILE_DIR),
-            channel=None if os.environ.get("TOOLBOX_PORTABLE") == "1" else "chrome",
-            **launch_options,
-        )
-    except PlaywrightError:
-        context = playwright.chromium.launch_persistent_context(
-            str(PROFILE_DIR),
-            **launch_options,
-        )
-    context._qingneng_headless = headless
-    if not prepare_browser_session(context, AUTH_STATE_PATH):
-        load_saved_auth_state(context)
+        context = browser.new_context(accept_downloads=True)
+        context._qingneng_headless = headless
+        if not prepare_browser_session(context, AUTH_STATE_PATH):
+            load_saved_auth_state(context)
+    except Exception:
+        try:
+            browser.close()
+        except Exception:
+            pass
+        raise
     from toolbox_auth_requests import AuthenticatedContext
-    return AuthenticatedContext(context, _SELF_MODULE)
+    return AuthenticatedContext(context, _SELF_MODULE, browser=browser)
 
 
 def is_logged_in(context) -> bool:
@@ -515,12 +513,9 @@ def fetch_qingyuan_rows(context, run_date: str, tenant_id: str, *, metric: str =
 
 
 def fetch_energy_rows(context, run_date: str, tenant_id: str, units: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for unit in units:
+    def fetch(reader, unit):
         unit_id = str(unit.get("id") or "")
-        if not unit_id:
-            continue
-        response = context.request.get(
+        response = reader.request.get(
             f"{BASE_URL}/gdfire/api/data/unit/power/energy",
             params={"runDate": run_date, "orgIds": tenant_id, "unitIds": unit_id},
             timeout=30000,
@@ -529,8 +524,13 @@ def fetch_energy_rows(context, run_date: str, tenant_id: str, units: list[dict[s
         items = data.get("data") or []
         if not isinstance(items, list):
             raise RuntimeError("新能源上网电量返回格式不正确")
-        rows.extend(items)
-    return rows
+        return items
+
+    groups = read_many(context, *(
+        lambda reader, unit=unit: fetch(reader, unit)
+        for unit in units if str(unit.get("id") or "")
+    ))
+    return [row for group in groups for row in group]
 
 
 def unit_created_date(unit: dict[str, Any]) -> str:
@@ -569,6 +569,8 @@ def collect_date_rows(run_date: str, context, companies: list[dict[str, str]],
     companies = online_energy_companies(companies)
 
     for index, company in enumerate(companies, start=1):
+        if index > 1:
+            time.sleep(config.request_delay_seconds)
         tenant_id = company["tenantId"]
         company_name = company["name"]
         energy_multiplier = 1 if display_company_name(company_name) in {"海门", "汕头", "东莞"} else 10
@@ -656,7 +658,6 @@ def collect_date_rows(run_date: str, context, companies: list[dict[str, str]],
                 )
 
         log(f"  完成：{company_name}，记录 {len(units)} 条。")
-        time.sleep(config.request_delay_seconds)
 
     return detail_rows
 
@@ -664,13 +665,15 @@ def collect_date_rows(run_date: str, context, companies: list[dict[str, str]],
 def iter_detail_rows(dates: list[str], config: Config):
     """Yield ``(日期, 明细行)`` per date while reusing one login session."""
     with sync_playwright() as playwright:
-        context = launch_context(playwright, headless=config.headless)
+        context = launch_read_context(playwright, _SELF_MODULE, headless=config.headless, launch=launch_context)
         try:
             ensure_login(context, config)
             companies = online_energy_companies(get_companies(context))
             if not companies:
                 raise ValueError("未返回可采集公司，停止导出。")
             for index, run_date in enumerate(dates, start=1):
+                if index > 1:
+                    time.sleep(config.request_delay_seconds)
                 log(f"[{index}/{len(dates)}] 抓取 {run_date} 上网电量，共 {len(companies)} 家公司。")
                 yield run_date, collect_date_rows(run_date, context, companies, config)
         finally:

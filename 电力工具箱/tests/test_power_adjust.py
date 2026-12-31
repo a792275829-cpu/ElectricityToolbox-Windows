@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from openpyxl import Workbook, load_workbook
 
@@ -639,17 +639,64 @@ class PowerAdjustEndToEndTests(unittest.TestCase):
 
 
 class PowerAdjustFetchAndContractTests(unittest.TestCase):
+    def test_read_recovery_restores_company_and_retries_on_promoted_browser(self) -> None:
+        from toolbox_auth_requests import AuthenticatedContext
+        from toolbox_read_context import launch_read_context
+
+        playwright, auth, browser = Mock(), Mock(), Mock()
+        auth.BASE_URL = "https://test.invalid"
+        auth.playwright_proxy.return_value = None
+        owned_browser = Mock()
+        auth.launch_context.return_value = AuthenticatedContext(browser, auth, browser=owned_browser)
+        api = playwright.request.new_context.return_value
+        api.get.return_value = Mock(status=401)
+        browser.request.get.side_effect = [Mock(status=200), Mock(status=200)]
+        url = auth.BASE_URL + "/gdfire/api/data/net/load"
+
+        def recover(context, *_credentials):
+            context.new_page()
+            return True
+
+        auth.try_auto_login.side_effect = recover
+        with tempfile.TemporaryDirectory() as directory:
+            auth.AUTH_STATE_PATH = Path(directory) / "auth_state.json"
+            state = {"cookies": [{"name": "test", "value": "mock"}], "origins": []}
+            auth.AUTH_STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+            api.storage_state.return_value = state
+            with patch("toolbox_read_context.prepare_browser_session", return_value=False):
+                context = launch_read_context(playwright, auth, headless=True)
+                auth.launch_context.assert_not_called()
+            try:
+                context._qingneng_credentials = ("test", "mock")
+                context._qingneng_revision = "test"
+                context._qingneng_tenant = "test-company"
+                with patch("toolbox_credentials.read_json", return_value={"revision": "test"}):
+                    context.request.get(url, timeout=1000)
+            finally:
+                context.close()
+
+        api.get.assert_called_once_with(url, timeout=1000)
+        api.dispose.assert_called_once()
+        browser.add_cookies.assert_called_once_with(state["cookies"])
+        browser.close.assert_called_once()
+        owned_browser.close.assert_called_once()
+        self.assertEqual(browser.request.get.call_args_list, [
+            call(auth.BASE_URL + "/usercenter/web/switchTenant", params={"tenantId": "test-company"}, timeout=20000),
+            call(url, timeout=1000),
+        ])
+
     def test_expired_parallel_session_replays_only_unfinished_reads(self) -> None:
         from contextlib import nullcontext
 
         mod = _load_module("pa_read_pool_test", ROOT / "功率调整助手/fetch_power_adjust.py")
         login_context, auth, playwright, handle, log = Mock(), Mock(), Mock(), Mock(), Mock()
+        auth.BASE_URL = "https://test.invalid"
         fake_response = Mock(status=401)
         playwright.request.new_context.return_value.get.return_value = fake_response
 
         def read(index, context):
             if context is not login_context and index == 1:
-                context.request.get("https://test.invalid")
+                context.request.get(auth.BASE_URL + "/gdfire/api/data/spot/trade/unit")
             return (index, context is login_context)
 
         jobs = [mod._ReadJob("trade", str(i), "", lambda context, i=i: read(i, context))
