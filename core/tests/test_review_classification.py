@@ -115,6 +115,38 @@ class ReviewClassificationTests(unittest.TestCase):
         result = prepare_review_folder(station, logger=lambda _: None, token=CancellationToken(), template=self.template)
         self.assertEqual(result, station.resolve())
 
+    def test_nested_exports_with_same_unit_number_are_classified_by_workbook(self) -> None:
+        nested = self.source / self.source.name
+        name = "实时交易结果查询(2026-12-29).xlsx"
+        haimen = self.workbook(f"海门{name}", "海门#3机组", folder=nested)
+        dongguan = self.workbook(f"东莞{name}", "东莞#3机组", folder=nested)
+        node_prices = self.workbook("实时节点电价查询(2026-12-29).xlsx", "Sheet1", folder=nested)
+        unrelated = self.workbook("实时备份(2026-12-29).xlsx", "Sheet1", folder=nested)
+        originals = haimen.read_bytes(), dongguan.read_bytes()
+
+        result = self.prepare()
+        self.assertEqual((result / "海门" / name).read_bytes(), originals[0])
+        self.assertEqual((result / "东莞" / name).read_bytes(), originals[1])
+        self.assertEqual(set(nested.iterdir()), {node_prices, unrelated})
+        self.assertEqual(self.prepare(), result)
+
+    def test_nested_station_folders_are_included_in_review(self) -> None:
+        nested = self.source / self.source.name
+        name = "实时交易结果查询(2026-12-29).xlsx"
+        originals = {
+            station: self.workbook(name, f"{station}#3机组", folder=nested / station).read_bytes()
+            for station in STATION_ALIASES
+        }
+        node_prices = self.workbook("实时节点电价查询(2026-12-29).xlsx", "Sheet1", folder=nested)
+
+        result = self.prepare()
+        self.assertEqual(missing_review_stations(result), ())
+        for station, content in originals.items():
+            self.assertEqual((result / station / name).read_bytes(), content)
+            self.assertFalse((nested / station / name).exists())
+        self.assertTrue(node_prices.exists())
+        self.assertEqual(self.prepare(), result)
+
     def test_template_folder_is_never_used_as_output(self) -> None:
         with self.assertRaisesRegex(ValueError, "模板目录只用于参考"):
             prepare_review_folder(self.template, logger=lambda _: None, token=CancellationToken(), template=self.template)

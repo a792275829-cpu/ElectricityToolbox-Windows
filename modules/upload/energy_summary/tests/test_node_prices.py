@@ -13,7 +13,9 @@ TOOLBOX_TEST_TAGS = ()
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "core"))
-from shared.trade.node_prices import NODE_TIME_SLOTS, parse_node_prices, collect_node_prices
+from shared.trade.node_prices import (
+    NODE_GROUPS, NODE_TIME_SLOTS, QINGYUAN_NODE, collect_node_prices, parse_node_prices,
+)
 from toolbox.review_classification import prepare_review_folder
 from toolbox.tasks import CancellationToken
 
@@ -71,20 +73,19 @@ class NodePriceTests(unittest.TestCase):
             output = summary.run_summary(self.folder, self.folder / "测试汇总.xlsx")
         workbook = load_workbook(output, data_only=True)
         try:
-            self.assertEqual(workbook.sheetnames, ["海门", "海风汇总", "全省汇总"])
-            sheet = workbook["海风汇总"]
-            self.assertEqual(sheet["A1"].value, "海风日前2026-11-12")
-            self.assertEqual(sheet["A3"].value, "海风实时2026-11-10")
-            for row in (2, 4):
-                self.assertEqual([sheet.cell(row, i + 1).value for i in range(96)], list(range(96)))
-                self.assertEqual(sheet.cell(row, 1).number_format, "0.00")
-            province = workbook["全省汇总"]
-            self.assertEqual(province["A1"].value, "全省日前2026-11-12")
-            self.assertEqual(province["A3"].value, "全省实时2026-11-10")
-            for row in (2, 4):
-                self.assertEqual([province.cell(row, i + 1).value for i in range(96)],
-                                 [i - 50.25 for i in range(96)])
-                self.assertEqual(province.cell(row, 1).number_format, "0.00")
+            self.assertEqual(workbook.sheetnames, ["海门", "节点电价汇总"])
+            sheet = workbook["节点电价汇总"]
+            for row, label, expected in (
+                (2, "全省日前", [i - 50.25 for i in range(96)]),
+                (3, "全省实时", [i - 50.25 for i in range(96)]),
+                (8, "海风日前", list(range(96))),
+                (9, "海风实时", list(range(96))),
+            ):
+                self.assertEqual(sheet.cell(row, 1).value, label)
+                self.assertEqual([cell.value for cell in sheet[row][1:]], expected)
+                self.assertTrue(all(cell.number_format == "0.00" for cell in sheet[row][1:]))
+            self.assertEqual(sheet["B15"].value, "2026-11-12")
+            self.assertEqual(sheet["B16"].value, "2026-11-10")
         finally:
             workbook.close()
         self.assertEqual([p.read_bytes() for p in paths], originals)
@@ -113,11 +114,39 @@ class NodePriceTests(unittest.TestCase):
         self.source()
         output = summary.run_summary(self.folder, self.folder / "测试汇总.xlsx")
         workbook = load_workbook(output, data_only=True)
-        self.assertEqual(workbook.sheetnames, ["海风汇总", "全省汇总"])
-        self.assertIn("未提供", workbook.active["A3"].value)
-        self.assertIsNone(workbook.active["A4"].value)
-        self.assertIsNone(workbook["全省汇总"]["A4"].value)
+        self.assertEqual(workbook.sheetnames, ["节点电价汇总"])
+        self.assertEqual(workbook.active["B16"].value, "未提供")
+        for row in (3, 4, 9):
+            self.assertTrue(all(cell.value is None for cell in workbook.active[row][1:]))
         workbook.close()
+
+    def test_builtin_summary_uses_matched_nodes_and_leaves_missing_market_blank(self):
+        path = self.source()
+        workbook = load_workbook(path)
+        coal, other_coal = NODE_GROUPS["煤核"][:2]
+        for name, value in ((coal, 10), (other_coal, 30), (f"{coal}同名测试", 900),
+                            (NODE_GROUPS["气机"][0], 40), (NODE_GROUPS["光伏"][0], 50), (QINGYUAN_NODE, 60),
+                            ("其他清远站220_KV#2", 800)):
+            workbook.active.append([name, "电价(元/MWh)", *([value] * 96)])
+        workbook.save(path)
+        workbook.close()
+
+        output = summary.run_summary(self.folder, self.folder / "测试汇总.xlsx")
+        workbook = load_workbook(output, data_only=True)
+        try:
+            sheet = workbook["节点电价汇总"]
+            self.assertEqual([cell.value for cell in sheet[1]][1:], NODE_TIME_SLOTS)
+            for row, label, expected in ((4, "煤核日前", 20), (6, "气机日前", 40),
+                                         (10, "光伏日前", 50), (12, "清远日前", 60)):
+                self.assertEqual(sheet.cell(row, 1).value, label)
+                self.assertEqual([cell.value for cell in sheet[row][1:]], [expected] * 96)
+                self.assertTrue(all(cell.number_format == "0.00" for cell in sheet[row][1:]))
+                self.assertTrue(all(cell.value is None for cell in sheet[row + 1][1:]))
+            self.assertEqual(sheet["B15"].value, "2026-11-12")
+            self.assertEqual(sheet["B16"].value, "未提供")
+        finally:
+            workbook.close()
+        self.assertEqual(parse_node_prices(path).group_counts, {"煤核": 2, "气机": 1, "光伏": 1, "清远": 1})
 
     def test_invalid_price_duplicate_node_and_source_rejected(self):
         for bad in ("", "NaN", "不是数字"):

@@ -48,6 +48,8 @@ def _write_node_price_book(path: Path, *, conflict=False, bad_item=False, bad_va
     else:
         ws1.append(["阳江升压站", "日前节点电价", *[200.0 + i * 0.5 for i in range(96)]])
     ws1.append(["普通220kV站", "日前节点电价", *[999.0 for _ in range(96)]])
+    for node, price in zip(tnp.NODE_GROUPS["煤核"], (10.0, 30.0)):
+        ws1.append([node, "日前节点电价", *([price] * 96)])
     ws2 = wb.create_sheet("2026.12.21全省")
     ws2.append(["节点名称", "数据项", *tnp.NODE_TIME_SLOTS])
     vals = [350.0 + i * 0.1 for i in range(96)]
@@ -69,6 +71,8 @@ class NativeP0MigrationsTests(unittest.TestCase):
             with patch.dict(os.environ, {"TOOLBOX_DOMAIN_BACKEND": "rust"}):
                 rs_res = tnp.parse_node_prices(valid)
             self.assertEqual(rs_res, py_res)
+            self.assertEqual(rs_res.group_prices, {"煤核": [20.0] * 96})
+            self.assertEqual(rs_res.group_counts, {"煤核": 2, "气机": 0, "光伏": 0, "清远": 0})
 
             for name, kwargs in (
                 ("conflict", {"conflict": True}),

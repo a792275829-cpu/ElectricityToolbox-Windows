@@ -825,6 +825,14 @@ def _read_native_regions(path, archive, grouped, members, binary, version, share
     return results
 
 
+_LEGACY_NODE_PRICE_RANGES = {
+    ("全省汇总", "A2:CR2"): ("节点电价汇总", "B2:CS2"),
+    ("全省汇总", "A4:CR4"): ("节点电价汇总", "B3:CS3"),
+    ("海风汇总", "A2:CR2"): ("节点电价汇总", "B8:CS8"),
+    ("海风汇总", "A4:CR4"): ("节点电价汇总", "B9:CS9"),
+}
+
+
 def read_excel_ranges(
     workbook_path: Path, requests: list[tuple[str, str]]
 ) -> list[tuple[list[list[Any]], int, int]]:
@@ -833,6 +841,13 @@ def read_excel_ranges(
         raise FileNotFoundError(f"找不到表格文件：{workbook_path}")
     if not requests:
         return []
+    if any(request in _LEGACY_NODE_PRICE_RANGES for request in requests):
+        sheets = set(read_excel_sheet_names(workbook_path))
+        if "节点电价汇总" in sheets:
+            requests = [
+                request if request[0] in sheets else _LEGACY_NODE_PRICE_RANGES.get(request, request)
+                for request in requests
+            ]
 
     from shared.native.excel import backend_mode, native_binary
 

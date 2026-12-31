@@ -27,7 +27,7 @@ _DEFAULT_LOAD_VALUE_WORKBOOK = load_value_workbook
 from shared.native.write import save_workbook as save_native_workbook
 from shared.common.platform import open_path
 from shared.native.domain import invoke as invoke_domain, backend_mode, with_native_session
-from shared.trade.node_prices import collect_node_prices
+from shared.trade.node_prices import NODE_TIME_SLOTS, collect_node_prices
 
 FILE_TYPE_PATTERNS = {
     "realtime": "实时交易结果查询",
@@ -381,14 +381,8 @@ def write_workbook(
         grouped.setdefault(unit.station_name, []).append(unit)
 
     station_names = ordered_station_names(grouped)
-    first_sheet = True
-    for station_name in station_names:
-        if first_sheet:
-            worksheet = workbook.active
-            first_sheet = False
-        else:
-            worksheet = workbook.create_sheet()
-
+    for index, station_name in enumerate(station_names):
+        worksheet = workbook.active if index == 0 else workbook.create_sheet()
         worksheet.title = safe_sheet_title(station_name, workbook)
         worksheet.freeze_panes = "B5"
         write_station_block(worksheet, 1, station_name, grouped[station_name], include_station_title=False)
@@ -396,29 +390,66 @@ def write_workbook(
         logger(f"已生成工作表：{worksheet.title}")
 
     if node_prices:
-        for region in ("海风", "全省"):
-            worksheet = workbook.active if first_sheet else workbook.create_sheet()
-            first_sheet = False
-            worksheet.title = f"{region}汇总"
-            for market, title_row in (("日前", 1), ("实时", 3)):
-                result = node_prices.get(market)
-                worksheet.merge_cells(start_row=title_row, start_column=1, end_row=title_row, end_column=96)
-                cell = worksheet.cell(title_row, 1, f"{region}{market}{result.day.isoformat()}" if result else f"{region}{market}（未提供）")
-                style_header(cell)
-                cell.alignment = Alignment(horizontal="left", vertical="center")
-                if result:
-                    prices = result.prices if region == "海风" else result.province_prices
-                    for col, value in enumerate(prices, 1):
-                        cell = worksheet.cell(title_row + 1, col, value)
-                        cell.number_format = "0.00"
-                        style_body(cell, bold=False)
-            set_widths(worksheet)
-            logger(f"已生成工作表：{worksheet.title}（96 点，单位元/MWh）")
+        if not station_names:
+            workbook.remove(workbook.active)
+        write_node_price_sheet(workbook, node_prices)
+        logger("已生成工作表：节点电价汇总（96 点，单位元/MWh）")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     final_path = save_workbook_with_fallback(workbook, output_path)
     logger(f"输出文件：{final_path}")
     return final_path
+
+
+NODE_PRICE_SHEET = "节点电价汇总"
+
+
+def write_node_price_sheet(workbook: Workbook, node_prices) -> None:
+    worksheet = workbook.create_sheet(NODE_PRICE_SHEET)
+    worksheet.freeze_panes = "B2"
+    style_header(worksheet.cell(1, 1, "元/MWh"))
+    for column, slot in enumerate(NODE_TIME_SLOTS, 2):
+        style_header(worksheet.cell(1, column, slot))
+    fill = PatternFill("solid", fgColor="92D050")
+    row = 2
+    for group in ("全省", "煤核", "气机", "海风", "光伏", "清远"):
+        for market in ("日前", "实时"):
+            style_body(worksheet.cell(row, 1, f"{group}{market}"), bold=False)
+            result = node_prices.get(market)
+            values = ()
+            if result:
+                values = {
+                    "全省": result.province_prices,
+                    "海风": result.prices,
+                    **result.group_prices,
+                }.get(group, ())
+            for column in range(2, len(NODE_TIME_SLOTS) + 2):
+                cell = worksheet.cell(row, column)
+                style_body(cell, bold=False)
+                cell.number_format = "0.00"
+                if values:
+                    cell.value = values[column - 2]
+                    cell.fill = fill
+            row += 1
+    for row, market in enumerate(("日前", "实时"), 15):
+        result = node_prices.get(market)
+        worksheet.cell(row, 1, f"{market}来源日期")
+        worksheet.cell(row, 2, result.day.isoformat() if result else "未提供")
+    set_widths(worksheet)
+    worksheet.column_dimensions["A"].width = 16
+
+
+def verify_node_price_sheet(expected, actual) -> None:
+    if (actual.max_row, actual.max_column) != (expected.max_row, expected.max_column):
+        raise ValueError("节点电价汇总回读：工作表尺寸不一致")
+    for expected_row, actual_row in zip(expected.iter_rows(), actual.iter_rows()):
+        for source, saved in zip(expected_row, actual_row):
+            matches = source.value == saved.value
+            if type(source.value) in (float, int) and type(saved.value) in (float, int):
+                matches = math.isclose(source.value, saved.value, rel_tol=1e-14)
+            saved_format = getattr(saved, "number_format", None) or "General"
+            if not matches or source.number_format != saved_format:
+                raise ValueError(f"节点电价汇总回读：{source.coordinate} 的值或格式不一致")
 
 
 def ordered_station_names(groups: dict[str, list[UnitData]]) -> list[str]:
@@ -623,6 +654,8 @@ def save_workbook_atomically(workbook: Workbook, output_path: Path) -> None:
         try:
             if not verification.sheetnames:
                 raise ValueError("生成的汇总工作簿不包含任何工作表")
+            if NODE_PRICE_SHEET in workbook.sheetnames:
+                verify_node_price_sheet(workbook[NODE_PRICE_SHEET], verification[NODE_PRICE_SHEET])
         finally:
             verification.close()
         temporary_path.replace(output_path)

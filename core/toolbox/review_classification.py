@@ -196,17 +196,34 @@ def plan_review_folder(
     errors = []
     excluded_paths = {path.resolve() for path in excluded}
     candidates = _excel_files(source, excluded_paths)
-    # Normalize exports that were already sorted into station folders, too.
+    # An archive can contain loose exports or its own station folders.
     for folder in sorted(source.iterdir()):
-        if folder.is_dir() and not folder.is_symlink() and len(_station_matches(folder.name)) == 1:
-            candidates.extend(_excel_files(folder, excluded_paths))
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        files = _excel_files(folder, excluded_paths)
+        if len(_station_matches(folder.name)) == 1:
+            candidates.extend(files)
+        else:
+            candidates.extend(
+                path for path in files
+                if is_node_price_file(path) or any(
+                    f"{market}交易结果查询" in path.stem for market in ("日前", "实时")
+                )
+            )
+            for station_folder in sorted(folder.iterdir()):
+                if (station_folder.is_dir() and not station_folder.is_symlink()
+                        and len(_station_matches(station_folder.name)) == 1):
+                    candidates.extend(
+                        path for path in _excel_files(station_folder, excluded_paths)
+                        if any(f"{market}交易结果查询" in path.stem for market in ("日前", "实时"))
+                    )
     with ExitStack() as stack:
         if candidates and backend_mode() == "rust":
             stack.enter_context(excel_session())
         for path in candidates:
             check()
             if is_node_price_file(path):
-                logger(f"保留节点电价文件供海风汇总：{path.name}")
+                logger(f"保留节点电价文件供电价汇总：{path.name}")
                 continue
             markets = [market for market in ("日前", "实时") if market in path.stem]
             if not markets:
