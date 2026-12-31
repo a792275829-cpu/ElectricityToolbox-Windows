@@ -485,9 +485,14 @@ def _section_text(
     return preferred
 
 
-def _dated_day_narrative(workbook: Any, report_date: date) -> str | None:
+def _dated_day_narrative(
+    workbook: Any, report_date: date, *, sheet_name: str | None = None
+) -> str | None:
     candidates: list[tuple[int, int, str]] = []
-    for sheet_index, sheet in enumerate(workbook.worksheets):
+    if sheet_name is not None and sheet_name not in workbook.sheetnames:
+        return None
+    sheets = workbook.worksheets if sheet_name is None else [workbook[sheet_name]]
+    for sheet_index, sheet in enumerate(sheets):
         if not sheet.title.strip().startswith(FALLBACK_SHEET_PREFIX):
             continue
         for row in range(1, min(int(sheet.max_row or 1), 200) + 1):
@@ -1641,15 +1646,15 @@ def _operations(workbook: Any) -> dict[str, str]:
         "清远厂": "清远厂",
     }
     groups: dict[str, list[tuple[str, str]]] = {plant: [] for plant in set(plant_names.values())}
+    labeled_plants: set[str] = set()
     current_plant: str | None = None
     set_numbers = "一二三四五六七八九十"
     for row in range(1, limit + 1):
         plant_label = str(sheet.cell(row, 1).value or "").strip()
-        if plant_label in plant_names:
-            current_plant = plant_names[plant_label]
-            continue
         if plant_label:
-            current_plant = None
+            current_plant = plant_names.get(plant_label)
+            if current_plant is not None:
+                labeled_plants.add(current_plant)
         if current_plant is None:
             continue
         unit_label = str(sheet.cell(row, 2).value or "").strip()
@@ -1678,6 +1683,16 @@ def _operations(workbook: Any) -> dict[str, str]:
             status = str(sheet.cell(row, 3).value or "").strip()
             if status:
                 groups[plant].append((unit, status))
+
+    if "汕头厂" in labeled_plants:
+        shantou = groups["汕头厂"]
+        reported_units = {
+            re.sub(r"\s+", "", unit).replace("１", "1").replace("２", "2")
+            for unit, _ in shantou
+        }
+        shantou[:0] = [
+            (unit, "应急备用") for unit in ("#1", "#2") if unit not in reported_units
+        ]
 
     result: dict[str, str] = {}
     for plant, units in groups.items():
@@ -2721,8 +2736,13 @@ def parse_daily_report_workbook(
     )
     dated_day_narrative = _dated_day_narrative(workbook, report_date)
     day_narrative_text = dated_day_narrative or _section_text(sheet, DAY_NARRATIVE_MARKERS, "A4")
-    strategies = _strategy_lines(day_narrative_text)
-    if dated_day_narrative is not None:
+    # The main 快报 owns this section, even when a same-day snapshot follows it.
+    quick_report_narrative = _dated_day_narrative(
+        workbook, report_date, sheet_name=FALLBACK_SHEET_PREFIX
+    )
+    quick_report_strategies = _strategy_lines(quick_report_narrative)
+    strategies = quick_report_strategies or _strategy_lines(day_narrative_text)
+    if quick_report_strategies or dated_day_narrative is not None:
         strategies = _sync_strategy_profits(strategies, sheet, report_date)
     realtime_narrative_text = _date_matched_realtime_narrative(
         workbook,

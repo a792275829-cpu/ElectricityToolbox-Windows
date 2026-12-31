@@ -119,14 +119,19 @@ fn series<'a>(items: &'a [Value], kind: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 fn board<'a>(p: &'a Value, date: &str, kind: &str) -> &'a Value {
-    arr(&p["data"]["dataApplyConfigDOList"])
-        .iter()
-        .find(|r| {
-            dt(&r["date"]) == date
-                && txt(&r["dataType"]) == kind
-                && (r["id"] != "" || truthy(&r["createTime"]) || truthy(&r["updateTime"]))
-        })
-        .unwrap_or(&Value::Null)
+    let mut forecast = None;
+    for row in arr(&p["data"]["dataApplyConfigDOList"]) {
+        if dt(&row["date"]) != date || txt(&row["dataType"]) != kind {
+            continue;
+        }
+        if row["id"] != "" || truthy(&row["createTime"]) || truthy(&row["updateTime"]) {
+            return row;
+        }
+        if kind == "1" && forecast.is_none() && num(&row["overHaulCapacity"]).unwrap_or(0.) > 0. {
+            forecast = Some(row);
+        }
+    }
+    forecast.unwrap_or(&Value::Null)
 }
 fn card(label: &str, value: Option<f64>, base: Option<f64>, unit: &str) -> Value {
     json!({"label":label,"value":value,"unit":unit,"delta":value.zip(base).map(|(v,b)|v-b),"pending":value.is_none(),"comparison_value":base})
@@ -914,14 +919,36 @@ pub fn execute(p: &Value) -> R {
         }
         "board_values" => {
             let date = txt(&p["date"]);
-            let row = arr(&p["payload"]["dataApplyConfigDOList"])
-                .iter()
-                .find(|r| market_date(&r["date"]) == date && txt(&r["dataType"]) == "1")
-                .ok_or("市场行情看板没有返回日前在线机组数据")?;
-            Ok(json!([
-                required(&row["onlineUnit"], "在线机组数", 4)?,
-                required(&row["overHaulCapacity"], "省内机组预测检修容量", 4)?
-            ]))
+            let mut forecast = None;
+            for row in arr(&p["payload"]["dataApplyConfigDOList"]) {
+                if market_date(&row["date"]) != date || txt(&row["dataType"]) != "1" {
+                    continue;
+                }
+                let Some((online, capacity)) =
+                    num(&row["onlineUnit"]).zip(num(&row["overHaulCapacity"]))
+                else {
+                    continue;
+                };
+                if online < 0. || capacity < 0. {
+                    continue;
+                }
+                let values = [rounded(online, 4), rounded(capacity, 4)];
+                if !txt(&row["id"]).is_empty()
+                    || truthy(&row["createTime"])
+                    || truthy(&row["updateTime"])
+                {
+                    return Ok(json!(values));
+                }
+                if forecast.is_none() && (online > 0. || capacity > 0.) {
+                    forecast = Some(values);
+                }
+            }
+            match forecast {
+                Some(values) => Ok(json!(values)),
+                None => Err(
+                    format!("市场行情看板没有返回 {date} 有效的日前在线机组数和检修容量").into(),
+                ),
+            }
         }
         "clearing_counts" => {
             let date = txt(&p["date"]);
