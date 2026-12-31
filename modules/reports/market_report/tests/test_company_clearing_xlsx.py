@@ -173,6 +173,42 @@ class SheetSelectionTests(unittest.TestCase):
 
 
 class WorkbookFileTests(unittest.TestCase):
+    def test_strategies_prefer_the_main_quick_report_for_the_report_date(self):
+        report_date = date(2027, 1, 1)
+        sheet = report_sheet()
+        sheet["A6"] = report_date
+        workbook = sheet.parent
+        quick = workbook.create_sheet("快报")
+        quick.merge_cells("A42:AG42")
+        quick["A42"] = (
+            "日前简析：\n 1. 市场简析。\n 2. 汕头厂：汕头策略。\n"
+            " 3. 海门厂：海门策略。各机组日前偏差收益分别为：1万元与2万元。\n"
+            " 4. 东莞厂：东莞策略。"
+        )
+        quick["A43"] = "实时简析：实时均价。"
+        quick["A44"].number_format = '"分公司火电出清明细（"yyyy/m/d"）"'
+        snapshot = workbook.create_sheet("快报(实时) (2)")
+        snapshot["A42"] = "日前简析：\n 2. 汕头厂：快照策略。"
+        snapshot["A43"] = report_date
+
+        with tempfile.TemporaryDirectory() as folder:
+            for day, expected in (
+                (report_date, [
+                    {"plant": "汕头厂", "text": "汕头策略。"},
+                    {"plant": "海门厂", "text": "海门策略。各机组日前偏差收益分别为：1万元与2万元。"},
+                    {"plant": "东莞厂", "text": "东莞策略。"},
+                ]),
+                (date(2026, 12, 31), [{"plant": "汕头厂", "text": "快照策略。"}]),
+            ):
+                with self.subTest(quick_report_date=day):
+                    quick["A44"] = day
+                    source = Path(folder) / f"出清情况-{day.isoformat()}.xlsx"
+                    workbook.save(source)
+                    report = MODULE.parse_daily_report_workbook(source)
+                    self.assertEqual(report["report_date"], report_date.isoformat())
+                    self.assertEqual(report["strategies"], expected)
+        workbook.close()
+
     def test_report_date_comes_from_a6_then_a2_then_filename(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -652,6 +688,17 @@ def haimen_recap_sheet(
 
 
 class RenewableAppendixTests(unittest.TestCase):
+    def test_merged_day_ahead_headers_stay_on_one_line(self):
+        from gd_power_report.report import _classify_appendix_rows
+
+        labels = ("日前偏差", "日前全电量")
+        rows = [{"cells": [{"value": label, "colspan": 3} for label in labels]}]
+        for preserve_source_labels in (False, True):
+            with self.subTest(preserve_source_labels=preserve_source_labels):
+                prepared = _classify_appendix_rows(rows, preserve_source_labels=preserve_source_labels)
+                self.assertEqual([cell["wrap_parts"] for cell in prepared[0]["cells"]],
+                                 [[label] for label in labels])
+
     def test_huadu_uses_new_sheet_values_and_guihu_format(self):
         from gd_power_report.report import _prepare_appendix_for_display
 

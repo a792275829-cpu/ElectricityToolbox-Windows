@@ -584,21 +584,16 @@ def _market_board_row(
         return result["value"]
     target = target_date.isoformat()
     rows = (payload.get("data") or {}).get("dataApplyConfigDOList") or []
-    return next(
-        (
-            item
-            for item in rows
-            if _date_text(item.get("date")) == target
-            and str(item.get("dataType") or "") == data_type
-            # The API emits unsaved rows with id="" and zero capacity placeholders.
-            and (
-                item.get("id") != ""
-                or item.get("createTime")
-                or item.get("updateTime")
-            )
-        ),
-        None,
-    )
+    forecast = None
+    for item in rows:
+        if _date_text(item.get("date")) != target or str(item.get("dataType") or "") != data_type:
+            continue
+        if item.get("id") != "" or item.get("createTime") or item.get("updateTime"):
+            return item
+        # A positive forecast can arrive before the row has been saved.
+        if data_type == "1" and forecast is None and (_number(item.get("overHaulCapacity")) or 0) > 0:
+            forecast = item
+    return forecast
 
 
 def _maintenance_comparison_card(

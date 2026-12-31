@@ -3,6 +3,8 @@ import unittest
 from unittest.mock import patch
 from shared.native.domain import invoke
 
+TOOLBOX_TEST_TAGS = ()
+
 class MarketPayloadNativeTests(unittest.TestCase):
     def native(self, action, **payload):
         with patch.dict(os.environ, TOOLBOX_DOMAIN_BACKEND='rust'):
@@ -73,6 +75,52 @@ class MarketPayloadParityTests(unittest.TestCase):
         self.parity(m.parse_realtime_market_comparison,{},date(2026,10,27),allow_partial=True)
         self.parity(m._period_for_date,periods,date(2026,10,27))
         self.parity(m._period_for_date,periods+[periods[1]],date(2026,10,27))
+
+    def test_day_ahead_maintenance_uses_positive_forecast_before_save(self):
+        from datetime import date
+
+        target = date(2027, 1, 1)
+        placeholder = {"date": target.isoformat(), "dataType": "1", "id": "", "overHaulCapacity": 0}
+        forecast = {**placeholder, "overHaulCapacity": 125.5}
+        previous = {**placeholder, "date": "2026-12-31", "id": "saved", "overHaulCapacity": 100}
+        actual = {**forecast, "dataType": "2"}
+        rows = [previous, placeholder, actual, forecast]
+        board = {"data": {"dataApplyConfigDOList": rows}}
+        market = self.market
+
+        cards = self.parity(market.parse_day_ahead_market_cards, {}, board, target, allow_partial=True)
+        maintenance = next(card for card in cards if card["label"] == "检修容量")
+        self.assertEqual(maintenance["value"], 12.55)
+        self.assertEqual(maintenance["comparison_value"], 10)
+        self.assertFalse(maintenance["pending"])
+        self.assertIsNone(self.parity(market._market_board_row, board, target, data_type="2"))
+
+        rows.pop()
+        self.assertIsNone(self.parity(market._market_board_row, board, target))
+        saved = {**placeholder, "id": "saved"}
+        rows.extend([forecast, saved])
+        self.assertEqual(self.parity(market._market_board_row, board, target), saved)
+
+    def test_market_table_board_values_skip_placeholders_and_prefer_saved(self):
+        from datetime import date
+        from modules.collectors.market_table.update_market_table import extract_market_board_online_unit_values
+
+        target = date(2027, 1, 1)
+        placeholder = {"date": str(target), "dataType": "1", "id": "", "onlineUnit": 0, "overHaulCapacity": 0}
+        forecast = {**placeholder, "onlineUnit": 7, "overHaulCapacity": "125.5"}
+        previous = {**forecast, "date": "2026-12-31", "id": "saved"}
+        realtime = {**forecast, "dataType": "2", "id": "saved"}
+        incomplete = {**forecast, "id": "incomplete", "overHaulCapacity": None}
+        saved = {**placeholder, "id": "saved"}
+        rows = [placeholder, previous, realtime, incomplete]
+        for mode in ("python", "rust"):
+            with self.subTest(mode=mode), patch.dict(os.environ, TOOLBOX_DOMAIN_BACKEND=mode):
+                with self.assertRaisesRegex((RuntimeError, ValueError), "没有返回.*有效"):
+                    extract_market_board_online_unit_values({"dataApplyConfigDOList": rows}, target)
+                result = extract_market_board_online_unit_values({"dataApplyConfigDOList": rows + [forecast]}, target)
+                self.assertEqual(result, [7, 125.5])
+                result = extract_market_board_online_unit_values({"dataApplyConfigDOList": rows + [forecast, saved]}, target)
+                self.assertEqual(result, [0, 0])
 
     def test_unit_status_priority_and_summary(self):
         a=self.analysis

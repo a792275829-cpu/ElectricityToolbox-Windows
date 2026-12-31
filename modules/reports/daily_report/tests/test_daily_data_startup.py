@@ -15,6 +15,25 @@ import fetch_daily_data as daily
 TOOLBOX_TEST_TAGS = ()
 
 
+class StartupCountSourceTests(unittest.TestCase):
+    def test_startup_count_requires_matching_day_ahead_date(self):
+        target = "2027-01-01"
+        previous = {"date": "2026-12-31", "dataType": 1, "onlineUnit": 51}
+        realtime = {"date": target, "dataType": 2, "onlineUnit": 52}
+        forecast = {"date": target, "dataType": 1, "onlineUnit": 0}
+        for rows, expected in (
+            ([previous, realtime], None),
+            ([realtime, previous], None),
+            ([previous, realtime, forecast], 0),
+        ):
+            payload = {"data": {"dataApplyConfigDOList": rows}}
+            with self.subTest(expected=expected), patch.object(daily, "request_json_with_retry", return_value=payload):
+                result = daily.fetch_startup_count_summary(None, date_text=target, province_area_id="044")
+                self.assertEqual(result["maxStartupCount"], expected)
+                self.assertEqual(result["unitCount"], [] if expected is None else [0])
+                self.assertEqual(result["raw"], {} if expected is None else forecast)
+
+
 class DailyDataStartupTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()

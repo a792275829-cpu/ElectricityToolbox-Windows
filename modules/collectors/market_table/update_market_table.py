@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from copy import copy
 from functools import wraps
 from datetime import date, datetime, timedelta
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -1138,28 +1139,27 @@ def extract_market_board_online_unit_values(
     result = _native_payload("market_payload", "board_values", {"payload": payload, "date": run_date.isoformat()})
     if result is not None:
         return result
-    rows = [
-        row
-        for row in payload.get("dataApplyConfigDOList") or []
-        if date_matches(row.get("date"), run_date)
-        and str(row.get("dataType")) == "1"
-    ]
-    if not rows:
-        raise RuntimeError(
-            f"市场行情看板没有返回日期 {run_date.isoformat()} 的日前在线机组数据"
-        )
-
-    row = rows[0]
-    values = []
-    for field, label in (
-        ("onlineUnit", "在线机组数"),
-        ("overHaulCapacity", "省内机组预测检修容量"),
-    ):
-        value = row.get(field)
-        if value in (None, ""):
-            raise RuntimeError(f"市场行情看板缺少{label}：{field}")
-        values.append(normalize_report_number(value))
-    return values
+    forecast = None
+    for row in payload.get("dataApplyConfigDOList") or []:
+        if not date_matches(row.get("date"), run_date) or str(row.get("dataType")) != "1":
+            continue
+        online, capacity = row.get("onlineUnit"), row.get("overHaulCapacity")
+        if isinstance(online, bool) or isinstance(capacity, bool):
+            continue
+        try:
+            values = [float(online), float(capacity)]
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not all(isfinite(value) and value >= 0 for value in values):
+            continue
+        if row.get("id") not in (None, "") or row.get("createTime") or row.get("updateTime"):
+            return [normalize_number(value) for value in values]
+        # The board can return an unsaved forecast alongside an all-zero placeholder.
+        if forecast is None and any(values):
+            forecast = values
+    if forecast is not None:
+        return [normalize_number(value) for value in forecast]
+    raise RuntimeError(f"市场行情看板没有返回 {run_date.isoformat()} 有效的日前在线机组数和检修容量")
 
 
 def fetch_market_board_online_unit_values(

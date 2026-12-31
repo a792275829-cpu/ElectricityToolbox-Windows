@@ -125,9 +125,27 @@ class OperationsAndEnergyTests(unittest.TestCase):
             sheet.cell(row, 3, "运行" if row == 51 else "备用")
         sheet["B151"], sheet["C151"] = "机组", "跳过"
         self.assertEqual(compare(self, lambda: report._operations(sheet.parent)), {
-            "汕头厂": "#4、#\t２机组备用；甲机组运行。",
+            "汕头厂": "#1机组应急备用；#4、#\t２机组备用；甲机组运行。",
             "海门厂": "#1机组运行；#6机组调试。",
             "东莞厂": "一、二、三、四、五、六、七、八、九、十套机组备用；11套机组运行。",
+        })
+
+    def test_operation_reads_unit_on_plant_label_row_and_defaults_missing_shantou_units(self):
+        from gd_power_report import company_clearing_xlsx as report
+
+        sheet = openpyxl.Workbook().active
+        sheet.title = "基础信息"
+        sheet["A6"], sheet["B6"], sheet["C6"] = "汕头", "#3", "运行"
+        sheet["A7"], sheet["B7"], sheet["C7"] = "海门", "合计", "/"
+        sheet["B8"], sheet["C8"] = "#3", "检修"
+        sheet["A14"], sheet["B14"], sheet["C14"] = "东莞", "合计", "/"
+        sheet["B15"], sheet["C15"] = "#1,2", "备用"
+        sheet["B16"], sheet["C16"] = "#3,4", "备用"
+        sheet["B17"], sheet["C17"] = "#5,6", "备用"
+        self.assertEqual(compare(self, lambda: report._operations(sheet.parent)), {
+            "汕头厂": "#1、#2机组应急备用；#3机组运行。",
+            "海门厂": "#3机组检修。",
+            "东莞厂": "一、二、三套机组备用。",
         })
 
     def test_capacity_uses_first_label_and_three_cells_to_its_right(self):

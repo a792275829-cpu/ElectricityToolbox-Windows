@@ -26,12 +26,15 @@ pub(super) fn compute(p: &Value) -> R {
     }
     let mut active = None;
     let mut plants: [Vec<(String, &str)>; 4] = Default::default();
+    let mut labeled_plants = [false; PLANTS.len()];
     for [plant, label, status] in rows.iter().copied() {
         if !plant.is_empty() {
             active = PLANTS
                 .iter()
                 .position(|&name| name == plant || name.strip_suffix('厂') == Some(plant));
-            continue;
+            if let Some(i) = active {
+                labeled_plants[i] = true;
+            }
         }
         let Some(i) = active else { continue };
         if matches!(label, "" | "合计" | "约束情况") || status.is_empty() {
@@ -61,6 +64,23 @@ pub(super) fn compute(p: &Value) -> R {
                     }
                 }
             }
+        }
+        if PLANTS[i] == "汕头厂" && labeled_plants[i] {
+            let defaults: Vec<_> = [("#1", "1", "１"), ("#2", "2", "２")]
+                .into_iter()
+                .filter(|(_, digit, fullwidth)| {
+                    !units.iter().any(|(reported, _)| {
+                        reported.strip_prefix('#').is_some_and(|number| {
+                            let number = number.trim_start_matches(|c: char| {
+                                c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}')
+                            });
+                            number == *digit || number == *fullwidth
+                        })
+                    })
+                })
+                .map(|(unit, _, _)| (unit.to_string(), "应急备用"))
+                .collect();
+            units.splice(..0, defaults);
         }
         if units.is_empty() {
             continue;
