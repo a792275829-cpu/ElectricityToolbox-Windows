@@ -488,14 +488,15 @@ def _section_text(
 def _dated_day_narrative(
     workbook: Any, report_date: date, *, sheet_name: str | None = None
 ) -> str | None:
-    candidates: list[tuple[int, int, str]] = []
     if sheet_name is not None and sheet_name not in workbook.sheetnames:
         return None
     sheets = workbook.worksheets if sheet_name is None else [workbook[sheet_name]]
-    for sheet_index, sheet in enumerate(sheets):
+    # 同日的实时副本可能保留旧简析。优先取“快报”，其他副本沿用后表、后行优先。
+    sheets = sorted(sheets, key=lambda sheet: sheet.title.strip() == FALLBACK_SHEET_PREFIX)
+    for sheet in reversed(sheets):
         if not sheet.title.strip().startswith(FALLBACK_SHEET_PREFIX):
             continue
-        for row in range(1, min(int(sheet.max_row or 1), 200) + 1):
+        for row in range(min(int(sheet.max_row or 1), 200), 0, -1):
             value = sheet.cell(row, 1).value
             if not isinstance(value, str) or not _is_day_narrative(value):
                 continue
@@ -505,9 +506,7 @@ def _dated_day_narrative(
                 if candidate_row != row
             ]
             if report_date in nearby_dates:
-                candidates.append((sheet_index, row, value))
-    if candidates:
-        return max(candidates, key=lambda item: (item[0], item[1]))[2]
+                return value
     return None
 
 
