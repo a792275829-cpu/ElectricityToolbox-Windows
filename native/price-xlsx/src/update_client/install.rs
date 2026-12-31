@@ -13,7 +13,7 @@ use std::{
     sync::mpsc,
     time::Instant,
 };
-const SERVICE: &str = "app/电力工具箱/bin/toolbox-service.exe";
+const SERVICE: &str = "app/core/bin/toolbox-service.exe";
 
 struct Controls {
     cancel: Arc<AtomicBool>,

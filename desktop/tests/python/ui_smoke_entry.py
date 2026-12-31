@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱"), str(ROOT / "desktop/python")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core"), str(ROOT / "desktop/python")]
 import native_bridge
 from toolbox.app import ToolboxApp
 

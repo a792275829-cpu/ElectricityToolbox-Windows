@@ -26,7 +26,7 @@ class PayloadVerifyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="payload-verify-")
         self.root = Path(self.temp.name)
-        self.helper = self.root / "dist/windows-payload/app/电力工具箱/bin/toolbox-service.exe"
+        self.helper = self.root / "dist/windows-payload/app/core/bin/toolbox-service.exe"
         self.helper.parent.mkdir(parents=True)
         self.helper.write_bytes(b"MZhelper")
         self.manifest = self.root / "dist/windows-payload/manifest.json"
@@ -41,10 +41,13 @@ class PayloadVerifyTests(unittest.TestCase):
         self.runtime = self.root / "dist/windows-payload/runtime/python/python.exe"
         self.runtime.parent.mkdir(parents=True)
         self.runtime.write_bytes(b"MZruntime")
-        self.business_source = self.root / "toolbox_sample.py"
+        self.business_rel = "shared/common/sample.py"
+        self.business_source = self.root / self.business_rel
+        self.business_source.parent.mkdir(parents=True, exist_ok=True)
         self.business_source.write_text("VALUE = 1\n", encoding="utf-8")
         self.app = self.manifest.parent / "app"
-        self.packaged_source = self.app / self.business_source.name
+        self.packaged_source = self.app / self.business_rel
+        self.packaged_source.parent.mkdir(parents=True, exist_ok=True)
         copy2(self.business_source, self.packaged_source)
         (self.root / ".gitignore").write_text("dist/\n", encoding="utf-8")
         self.git("init", "--quiet")
@@ -67,12 +70,12 @@ class PayloadVerifyTests(unittest.TestCase):
     def write_manifest(self, version, helper_hash, *, development=False):
         digest = hashlib.sha256(self.packaged_source.read_bytes()).hexdigest()
         self.manifest.write_text(json.dumps({
-            "version": version, "layout": 2,
+            "version": version, "layout": 3,
             "source": {"commit": self.git("rev-parse", "HEAD"), "development": development,
                        "dirty": bool(self.git("status", "--porcelain"))},
-            "source_files": {self.business_source.name: digest},
-            "files": {"电力工具箱/bin/toolbox-service.exe": helper_hash,
-                      self.business_source.name: digest},
+            "source_files": {self.business_rel: digest},
+            "files": {"core/bin/toolbox-service.exe": helper_hash,
+                      self.business_rel: digest},
         }), encoding="utf-8")
 
     def test_freshly_rebuilt_payload_passes(self):
@@ -90,7 +93,7 @@ class PayloadVerifyTests(unittest.TestCase):
 
     def test_same_version_payload_from_previous_commit_is_rejected(self):
         self.business_source.write_text("VALUE = 2\n", encoding="utf-8")
-        self.git("add", self.business_source.name)
+        self.git("add", self.business_rel)
         self.git("commit", "--quiet", "-m", "Update business source")
         with self.assertRaisesRegex(RuntimeError, "来源提交与当前 Git HEAD 不一致"):
             verify_payload.verify(self.root)
@@ -111,16 +114,16 @@ class PayloadVerifyTests(unittest.TestCase):
 
     def test_incomplete_manifest_is_rejected_even_if_file_is_also_missing(self):
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
-        del manifest["files"][self.business_source.name]
-        del manifest["source_files"][self.business_source.name]
+        del manifest["files"][self.business_rel]
+        del manifest["source_files"][self.business_rel]
         self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
         self.packaged_source.unlink()
-        with self.assertRaisesRegex(RuntimeError, "源码文件清单已变更.*toolbox_sample"):
+        with self.assertRaisesRegex(RuntimeError, "源码文件清单已变更.*shared/common/sample"):
             verify_payload.verify(self.root)
 
     def test_managed_business_file_hash_is_verified(self):
         self.packaged_source.write_text("VALUE = 2\n", encoding="utf-8")
-        with self.assertRaisesRegex(RuntimeError, "哈希不一致.*toolbox_sample"):
+        with self.assertRaisesRegex(RuntimeError, "哈希不一致.*shared/common/sample"):
             verify_payload.verify(self.root)
 
     def test_helper_older_than_rust_source_is_rejected(self):

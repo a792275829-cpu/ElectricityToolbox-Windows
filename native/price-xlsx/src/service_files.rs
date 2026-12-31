@@ -148,7 +148,13 @@ fn scan(directory: &Path, energy: bool) -> HashMap<Date, PathBuf> {
     rows.into_iter().map(|(d, (p, _))| (d, p)).collect()
 }
 pub fn group_files(cfg: &Config, today: Date) -> Vec<PathBuf> {
-    scan(&cfg.workspace.join("集团每日上传"), true)
+    scan(
+        &cfg.workspace
+            .join("modules")
+            .join("upload")
+            .join("group_upload"),
+        true,
+    )
         .remove(&(today - Days::new(2)))
         .into_iter()
         .collect()
@@ -159,9 +165,11 @@ fn inspect(cfg: &Config, paths: &[PathBuf]) -> Result<Value, String> {
     }
     let template = cfg
         .workspace
-        .join("集团每日上传")
+        .join("modules")
+        .join("upload")
+        .join("group_upload")
         .join("templates")
-        .join("省内数据模板.xlsx");
+        .join("provincial_data_template.xlsx");
     let mut names = HashMap::new();
     let mut energy = None;
     for raw in paths {
@@ -174,14 +182,18 @@ fn inspect(cfg: &Config, paths: &[PathBuf]) -> Result<Value, String> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let kind = match (name.contains("能销"), name.contains("省内")) {
-            (true, false) => "能销",
-            (false, true) => "省内",
-            (true, true) => return Err(format!("文件名同时匹配多个上传类型：{name}")),
-            _ => {
-                return Err(format!(
-                    "无法从文件名判断上传类型，请包含“省内”或“能销”：{name}"
-                ))
+        let kind = if path == template {
+            "省内"
+        } else {
+            match (name.contains("能销"), name.contains("省内")) {
+                (true, false) => "能销",
+                (false, true) => "省内",
+                (true, true) => return Err(format!("文件名同时匹配多个上传类型：{name}")),
+                _ => {
+                    return Err(format!(
+                        "无法从文件名判断上传类型，请包含“省内”或“能销”：{name}"
+                    ))
+                }
             }
         };
         if names.insert(kind, name.clone()).is_some() {
@@ -209,7 +221,7 @@ fn inspect(cfg: &Config, paths: &[PathBuf]) -> Result<Value, String> {
                 template.display()
             ));
         }
-        names.insert("省内", "省内数据模板.xlsx".to_owned());
+        names.insert("省内", "provincial_data_template.xlsx".to_owned());
     }
     Ok(
         json!({"files":[p],"_summary":format!("已识别日期：{d}；目标省份：广东省"),"_selection":format!("省内数据：{}\n能销数据：{}",names["省内"],names["能销"])}),

@@ -187,6 +187,9 @@ impl Pilot {
             if !self.report_date.is_empty() && !self.manual.is_null() {
                 values["manual_market"] = json!(self.manual.to_string());
             }
+            if !self.report_date.is_empty() && self.market_preview_ready {
+                values["reuse_preview"] = json!(true);
+            }
             return values;
         }
         if self.current == "wps-writer" {

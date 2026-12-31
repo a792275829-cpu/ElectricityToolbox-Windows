@@ -10,12 +10,12 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HELPER = "电力工具箱/bin/toolbox-service.exe"
+HELPER = "core/bin/toolbox-service.exe"
 sys.path.insert(0, str(ROOT / "tools"))
 from release_source import inspect_source
 
 spec = importlib.util.spec_from_file_location(
-    "desktop_payload_sources", ROOT / "packaging/tauri/prepare_payload.py"
+    "desktop_payload_sources", ROOT / "packaging/common/prepare_payload.py"
 )
 common = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(common)
@@ -96,7 +96,7 @@ def verify(root: Path = ROOT, *, development_build: bool = False, payload_dir: P
                 f"内置 toolbox-service.exe 早于 Rust 源码 {newest.relative_to(root).as_posix()}；"
                 "请重新运行 build.ps1 重编译"
             )
-        price_xlsx_bin = app / "500kV断面分析/bin/toolbox-price-xlsx.exe"
+        price_xlsx_bin = app / "modules/analysis/section_analysis/bin/toolbox-price-xlsx.exe"
         if price_xlsx_bin.is_file() and price_xlsx_bin.stat().st_mtime < newest.stat().st_mtime:
             raise RuntimeError(
                 f"内置 toolbox-price-xlsx.exe 早于 Rust 源码 {newest.relative_to(root).as_posix()}；"

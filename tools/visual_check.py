@@ -29,7 +29,7 @@ DEFAULT_BUILD_LOG = ROOT / ".toolbox" / "logs" / "gpui-build.log"
 
 
 def catalog_tool_ids() -> list[str]:
-    text = (ROOT / "电力工具箱" / "toolbox" / "tool_metadata.py").read_text(encoding="utf-8")
+    text = (ROOT / "core" / "toolbox" / "tool_metadata.py").read_text(encoding="utf-8")
     return re.findall(r'ToolMetadata\(\s*"([^"]+)"', text)
 
 

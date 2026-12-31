@@ -1201,6 +1201,10 @@ fn data_price_float(cell: &Data) -> Option<f64> {
     }
 }
 
+fn is_offshore_node(node: &str) -> bool {
+    node.contains("海风") || node.contains("升压站")
+}
+
 fn node_prices(payload: &Value) -> Result<Value> {
     let path = payload["path"].as_str().ok_or("missing path")?;
     let filename = payload["filename"]
@@ -1216,6 +1220,11 @@ fn node_prices(payload: &Value) -> Result<Value> {
     let slots: Vec<String> = (0..24)
         .flat_map(|h| [0, 15, 30, 45].into_iter().map(move |m| format!("{h:02}:{m:02}")))
         .collect();
+    let groups: BTreeMap<String, Vec<String>> = match payload.get("node_groups") {
+        Some(groups) => serde_json::from_value(groups.clone())?,
+        None => BTreeMap::new(),
+    };
+    let selected: BTreeSet<&str> = groups.values().flatten().map(String::as_str).collect();
     let mut book: Xlsx<_> = open_workbook(path)?;
     let sheet_names = book.sheet_names().to_vec();
     let mut nodes: Vec<(String, Vec<f64>)> = Vec::new();
@@ -1271,7 +1280,7 @@ fn node_prices(payload: &Value) -> Result<Value> {
                 .map(data_trimmed_text)
                 .unwrap_or_default();
             let province = sheet_index == 1 && node == "全省";
-            if !province && !node.contains("海风") && !node.contains("升压站") {
+            if !province && !is_offshore_node(&node) && !selected.contains(node.as_str()) {
                 continue;
             }
             let item_ok = matches!(get_cell(row, item_col, col_offset), Some(Data::String(s)) if s.contains("电价"));
@@ -1316,22 +1325,43 @@ fn node_prices(payload: &Value) -> Result<Value> {
             matched_sheets.push(sheet_title.clone());
         }
     }
-    if nodes.is_empty() {
+    let offshore: Vec<_> = nodes
+        .iter()
+        .filter(|(node, _)| is_offshore_node(node))
+        .map(|(_, values)| values)
+        .collect();
+    if offshore.is_empty() {
         return Ok(json!({"error": format!("{filename}：没有找到名称含海风或升压站的节点")}));
     }
     let Some(province_prices) = province_prices else {
         return Ok(json!({"error": format!("{filename}：第二个工作表中没有找到全省 96 点电价")}));
     };
-    let count = nodes.len();
-    let prices: Vec<f64> = (0..96)
-        .map(|i| exact_fsum(nodes.iter().map(|(_, vals)| vals[i])) / count as f64)
-        .collect();
+    let mut group_prices = BTreeMap::new();
+    let mut group_counts = BTreeMap::new();
+    for (group, names) in &groups {
+        let rows: Vec<_> = names
+            .iter()
+            .filter_map(|name| node_index.get(name).map(|&idx| &nodes[idx].1))
+            .collect();
+        group_counts.insert(group, rows.len());
+        if !rows.is_empty() {
+            group_prices.insert(group, node_point_means(&rows));
+        }
+    }
     Ok(json!({
-        "prices": prices,
-        "count": count,
+        "prices": node_point_means(&offshore),
+        "count": offshore.len(),
         "province_prices": province_prices,
+        "group_prices": group_prices,
+        "group_counts": group_counts,
         "matched_sheets": matched_sheets,
     }))
+}
+
+fn node_point_means(rows: &[&Vec<f64>]) -> Vec<f64> {
+    (0..96)
+        .map(|i| exact_fsum(rows.iter().map(|values| values[i])) / rows.len() as f64)
+        .collect()
 }
 
 fn calamine_to_domain_value(cell: &Data) -> Value {

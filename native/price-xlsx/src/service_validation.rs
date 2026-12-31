@@ -36,6 +36,7 @@ pub fn credentials(p: &Value) -> bool {
             a == "login" || (a != "preview" && v.get("mode").is_some_and(|m| m != "summary"))
         }
         "report" => a == "login" || v["fetch_data"] != false,
+        "market-report" => a == "login" || v["reuse_preview"] != true,
         "guangdong-price" => a != "predict",
         "power-adjust" => true,
         "online-energy"
@@ -44,7 +45,6 @@ pub fn credentials(p: &Value) -> bool {
         | "transaction-info"
         | "power-benefit"
         | "spot-price"
-        | "market-report"
         | "group-upload"
         | "private-batch-upload" => true,
         _ => false,

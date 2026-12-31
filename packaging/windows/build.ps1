@@ -62,7 +62,7 @@ if ($PruneArchive) {
     Run-Native "$root/.venv/Scripts/python.exe" @('packaging/windows/prune_build_archive.py', '--root', $archiveRoot, '--keep', '1')
 }
 $sourceArgs = @('tools/release_source.py')
-$versionArgs = @('packaging/tauri/version.py', 'check')
+$versionArgs = @('packaging/common/version.py', 'check')
 if ($DevelopmentBuild) { $sourceArgs += '--development' }
 else { $versionArgs += '--require-notes' }
 Run-Native "$root/.venv/Scripts/python.exe" $sourceArgs

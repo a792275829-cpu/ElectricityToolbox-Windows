@@ -10,50 +10,50 @@ use std::{fs, io::Write, path::Path};
 
 const FILES: &str = "文件与权限";
 const ENV: &str = "运行环境";
-const SETUP: &str = "运行平台初始化脚本 setup_windows.ps1（在工具箱目录下用 PowerShell 执行）。";
+const SETUP: &str = "运行平台初始化脚本 scripts/setup_windows.ps1（在工具箱目录下用 PowerShell 执行）。";
 const TOOLS: [(&str, &str); 18] = [
-    ("上网电量", "上网电量抓取/export_online_energy.py"),
-    ("风力预测截图", "风力预测截图/wind_forecast_screenshot.py"),
+    ("上网电量", "modules/collectors/online_energy/export_online_energy.py"),
+    ("风力预测截图", "modules/collectors/wind_forecast/wind_forecast_screenshot.py"),
     (
         "交易分析",
-        "电力工具脚本/电力交易分析工具/generate_electricity_report.py",
+        "modules/analysis/trade_analysis/generate_electricity_report.py",
     ),
-    ("500kV断面分析", "500kV断面分析/run_500kv_analysis.py"),
-    ("500kV拓扑名单", "500kV断面分析/500kV节点拓扑.md"),
+    ("500kV断面分析", "modules/analysis/section_analysis/run_500kv_analysis.py"),
+    ("500kV拓扑名单", "modules/analysis/section_analysis/node_topology.md"),
     (
         "广东运行日报解析上传",
-        "广东运行日报PDF解析/run_daily_pdf_parser.py",
+        "modules/reports/daily_pdf_parser/run_daily_pdf_parser.py",
     ),
     (
         "南方分公司电力市场日报",
-        "南方分公司电力市场日报/run_market_report.py",
+        "modules/reports/market_report/run_market_report.py",
     ),
     (
         "电量汇总",
-        "电力工具脚本/电量汇总工具/summarize_511_excel.py",
+        "modules/upload/energy_summary/summarize_511_excel.py",
     ),
     (
         "报告工具",
-        "每日生产经营情况汇报自动生成工具/scripts/generate_red_marked_report.py",
+        "modules/reports/daily_report/scripts/generate_red_marked_report.py",
     ),
     (
         "私有上传",
-        "电力工具脚本/private-data-uploader-tool/scripts/upload-private-data.mjs",
+        "modules/upload/private_batch_upload/scripts/upload-private-data.mjs",
     ),
-    ("集团上传", "集团每日上传/upload_daily_report.py"),
-    ("市场表更新", "市场表更新/update_market_table.py"),
-    ("现货价格分析表更新", "现货价格更新/update_spot_prices.py"),
+    ("集团上传", "modules/upload/group_upload/upload_daily_report.py"),
+    ("市场表更新", "modules/collectors/market_table/update_market_table.py"),
+    ("现货价格分析表更新", "modules/collectors/spot_price/update_spot_prices.py"),
     (
         "交易系统信息更新",
-        "交易系统信息更新/update_transaction_info.py",
+        "modules/collectors/transaction_info/update_transaction_info.py",
     ),
     (
         "功率调整收益统计表更新",
-        "功率调整收益统计表更新/update_power_benefit.py",
+        "modules/collectors/power_benefit/update_power_benefit.py",
     ),
-    ("WPS写入", "wps自动/wps_operations.py"),
-    ("广东数据抓取", "广东电价预测/update_gdfire_data.py"),
-    ("广东电价预测", "广东电价预测/train_d1_forecast.py"),
+    ("WPS写入", "modules/upload/wps_writer/wps_operations.py"),
+    ("广东数据抓取", "modules/analysis/guangdong_price/update_gdfire_data.py"),
+    ("广东电价预测", "modules/analysis/guangdong_price/train_d1_forecast.py"),
 ];
 
 #[derive(Default)]
@@ -197,7 +197,7 @@ impl Report {
             if supported {
                 ""
             } else {
-                "请运行 setup_windows.ps1 初始化环境，或重新安装工具箱。"
+                "请运行 scripts/setup_windows.ps1 初始化环境，或重新安装工具箱。"
             },
             false,
         );
@@ -236,10 +236,10 @@ impl Report {
         let node = "Node.js（仅私有上传需要）";
         match runtime::node(cfg){
             Some(p)=>self.pass(ENV,node,&display(&p)),
-            None=>self.check(ENV,node,"未找到；其他工具不受影响","私有数据上传不可用时，运行 setup_windows.ps1 自动准备便携 Node.js，或配置 TOOLBOX_NODE 环境变量。",true),
+            None=>self.check(ENV,node,"未找到；其他工具不受影响","私有数据上传不可用时，运行 scripts/setup_windows.ps1 自动准备便携 Node.js，或配置 TOOLBOX_NODE 环境变量。",true),
         }
         let dep = "私有上传依赖（node_modules）";
-        let modules = root.join("电力工具脚本/private-data-uploader-tool/node_modules");
+        let modules = root.join("modules/upload/private_batch_upload/node_modules");
         if modules.is_dir() {
             self.pass(ENV, dep, &display(&modules))
         } else {
@@ -247,7 +247,7 @@ impl Report {
                 ENV,
                 dep,
                 "未安装；私有数据批量上传会直接失败",
-                "在电力工具脚本/private-data-uploader-tool 目录执行 npm ci。",
+                "在 modules/upload/private_batch_upload 目录执行 npm ci。",
                 true,
             )
         }
@@ -265,30 +265,48 @@ impl Report {
         let portable = std::env::var("TOOLBOX_PORTABLE").as_deref() == Ok("1");
         let cache = runtime::browser_cache(cfg);
         let bundled = cache.as_deref().and_then(runtime::bundled);
-        if let Some(p) = if portable { None } else { runtime::system() } {
-            let path = display(&p);
-            let detail = if bundled.is_some() {
-                format!("系统浏览器：{path}（已内置 Chromium 兜底）")
-            } else {
-                format!("使用系统浏览器：{path}")
-            };
-            self.pass(ENV, name, &detail)
-        } else if let Some(p) = bundled {
-            self.pass(ENV, name, &format!("内置 Chromium：{}", display(&p)))
+        let system = runtime::system();
+        if let (Some(b), Some(s)) = (&bundled, &system) {
+            self.pass(
+                ENV,
+                name,
+                &format!("后台引擎：{}；登录窗口：{}", display(b), display(s)),
+            )
+        } else if let Some(b) = &bundled {
+            self.check(
+                ENV,
+                name,
+                &format!(
+                    "后台引擎已就绪：{}；但未找到 Microsoft Edge 或 Google Chrome，无法打开可见登录窗口",
+                    display(b)
+                ),
+                "安装 Microsoft Edge 或 Google Chrome 以使用 WPS/清能可见登录窗口。",
+                true,
+            )
         } else {
             self.unavailable = true;
+            let dir = cache
+                .as_deref()
+                .map(display)
+                .unwrap_or_else(|| "None".into());
             if portable {
-                let dir = cache
-                    .as_deref()
-                    .map(display)
-                    .unwrap_or_else(|| "None".into());
-                self.check(ENV,name,&format!("便携版固定使用内置 Chromium，但内置浏览器缺失（查找目录：{dir}）；登录抓取和市场日报 PDF 不可用"),"重新安装工具箱（安装包自带 Chromium），或运行初始化脚本补齐运行时。",true)
+                self.check(
+                    ENV,
+                    name,
+                    &format!(
+                        "便携版内置无头浏览器缺失（查找目录：{dir}）；后台抓取、WPS 读写和市场日报 PDF 不可用"
+                    ),
+                    "重新安装工具箱（安装包自带无头浏览器），或运行初始化脚本补齐运行时。",
+                    true,
+                )
             } else {
                 self.check(
                     ENV,
                     name,
-                    "未找到 Chrome/Edge，也没有内置 Chromium；登录抓取和市场日报 PDF 不可用",
-                    &format!("安装 Chrome 或 Edge，或{SETUP}"),
+                    &format!(
+                        "未找到内置无头浏览器（查找目录：{dir}）；后台抓取、WPS 读写和市场日报 PDF 不可用"
+                    ),
+                    SETUP,
                     true,
                 )
             }

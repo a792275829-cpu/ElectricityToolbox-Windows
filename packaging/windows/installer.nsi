@@ -140,6 +140,10 @@ FunctionEnd
   Call ${Prefix}CheckInUse
   Pop $0
   StrCmp $0 0 0 invalid_target
+  Push "$INSTDIR\payload\app\core\bin\toolbox-service.exe"
+  Call ${Prefix}CheckInUse
+  Pop $0
+  StrCmp $0 0 0 invalid_target
   Push "$INSTDIR\payload\app\电力工具箱\bin\toolbox-service.exe"
   Call ${Prefix}CheckInUse
   Pop $0

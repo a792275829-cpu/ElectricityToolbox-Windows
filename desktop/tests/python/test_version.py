@@ -9,7 +9,7 @@ from unittest.mock import patch
 TOOLBOX_TEST_TAGS = ()
 
 spec = importlib.util.spec_from_file_location(
-    "release_version", Path(__file__).resolve().parents[3] / "packaging/tauri/version.py"
+    "release_version", Path(__file__).resolve().parents[3] / "packaging/common/version.py"
 )
 version = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(version)

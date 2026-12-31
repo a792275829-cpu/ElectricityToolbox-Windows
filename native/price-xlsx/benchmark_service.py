@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[2]
-SERVICE = ROOT / "电力工具箱/bin/toolbox-service.exe"
+SERVICE = ROOT / "core/bin/toolbox-service.exe"
 
 
 def measure(engine: str, workspace: Path) -> dict[str, float]:

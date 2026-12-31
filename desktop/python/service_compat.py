@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core")]
 
 
 def adapter(workspace):
@@ -18,7 +18,7 @@ def adapter(workspace):
 def dispatch(workspace, method, params, *, service=None):
     from toolbox.runtime import ToolPaths, python_executable
     from toolbox.workflows import validate
-    from toolbox_cancellation import uses_checkpoints
+    from shared.common.cancellation import uses_checkpoints
     service = service or adapter(workspace)
     if method == "__prepare_start":
         # Older protocol-3 hosts still need launcher metadata and __new_log.
@@ -31,7 +31,7 @@ def dispatch(workspace, method, params, *, service=None):
                     cooperative=uses_checkpoints(tool, action),
                     python=python_executable(), worker=str(ROOT / "desktop/python/task_worker.py"))
     if method == "__new_log":
-        from toolbox_storage import data_path, new_run_log
+        from shared.common.storage import data_path, new_run_log
         return str(new_run_log(data_path(service.paths.workspace / "logs" / "runs")))
     if method == "tasks.maintenance":
         from toolbox.tasks.maintenance import maintain
@@ -73,7 +73,7 @@ def main():
                     result = dispatch(args.workspace, method, params, service=service)
                 row = dict(result=result)
             except Exception as exc:
-                from toolbox_redaction import redact
+                from shared.common.redaction import redact
                 row = dict(error=redact(str(exc)))
             output.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
             output.flush()

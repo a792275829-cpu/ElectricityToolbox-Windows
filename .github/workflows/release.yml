@@ -73,7 +73,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           New-Item -ItemType Directory -Force dist | Out-Null
-          python packaging/tauri/version.py check --tag $env:RELEASE_TAG --require-notes --release-notes dist/release-notes.md
+          python packaging/common/version.py check --tag $env:RELEASE_TAG --require-notes --release-notes dist/release-notes.md
       - name: Build and verify genuine Windows x64 installers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,7 +136,7 @@ jobs:
           name: electricity-toolbox-windows-x64
           path: dist/release-assets
       - name: Generate release notes
-        run: python packaging/tauri/version.py check --tag $env:RELEASE_TAG --require-notes --release-notes dist/release-notes.md
+        run: python packaging/common/version.py check --tag $env:RELEASE_TAG --require-notes --release-notes dist/release-notes.md
       - name: Create or resume a draft without overwriting assets
         env:
           GH_TOKEN: ${{ github.token }}

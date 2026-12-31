@@ -13,7 +13,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱"), str(ROOT / "南方分公司电力市场日报")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core"), str(ROOT / "modules/reports/market_report")]
 from toolbox.runtime import load_module
 from gd_power_report.realtime_unit_xlsx import parse_realtime_unit_workbook
 from openpyxl import load_workbook
@@ -35,7 +35,7 @@ def workbook_snapshot(path):
 
 
 def benchmark(summary_dir, market_file, market_date, repeats):
-    module = load_module("summary_native_benchmark", ROOT / "电力工具脚本/电量汇总工具/summarize_511_excel.py")
+    module = load_module("summary_native_benchmark", ROOT / "modules/upload/energy_summary/summarize_511_excel.py")
     report = {"repeats": repeats, "summary_input": summary_dir.name, "market_input": market_file.name,
               "market_date": market_date.isoformat(), "backends": {},
               "scope": "summary read/full local export; standalone realtime-unit parse; no network or PDF rendering"}

@@ -24,12 +24,12 @@ def build(destination: Path | None = None, target: str | None = None,
     windows = "windows" in target if target else os.name == "nt"
     name = "toolbox-price-xlsx.exe" if windows else "toolbox-price-xlsx"
     binary = artifacts / "release" / name
-    destination = destination or ROOT / "500kV断面分析/bin" / name
+    destination = destination or ROOT / "modules/analysis/section_analysis/bin" / name
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, destination)
     destination.chmod(0o755)
     service_name = "toolbox-service.exe" if windows else "toolbox-service"
-    service_destination = service_destination or ROOT / "电力工具箱/bin" / service_name
+    service_destination = service_destination or ROOT / "core/bin" / service_name
     service_destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(artifacts / "release" / service_name, service_destination)
     service_destination.chmod(0o755)

@@ -92,7 +92,9 @@ def accept_update_helper(old: Path, new: Path, expected: dict, target: str,
         shutil.copy2(new, installer)
         with installer.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        service = home / "app/电力工具箱/bin/toolbox-service.exe"
+        old_manifest = json.loads((root / "payload/manifest.json").read_text(encoding="utf-8"))
+        service_dir = "core" if old_manifest.get("layout") == 3 else "电力工具箱"
+        service = home / "app" / service_dir / "bin/toolbox-service.exe"
         helper = cache / "toolbox-update.exe"
         shutil.copy2(service, helper)
         host = root / "electricity-toolbox.exe"

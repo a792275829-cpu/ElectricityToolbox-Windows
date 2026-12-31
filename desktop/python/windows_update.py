@@ -298,12 +298,12 @@ class WindowsUpdater(GitHubUpdater):
         if (ping.get('protocol') != 3 or not isinstance(ping.get('pid'), int)
                 or ping['pid'] <= 0 or (engine != 'rust' and (gpui_ping is None or engine != 'python'))):
             raise UpdateError('界面与更新后台不匹配，请重新安装完整版本')
-        service = Path(__file__).resolve().parents[2]/'电力工具箱/bin/toolbox-service.exe'
+        service = Path(__file__).resolve().parents[2]/'core/bin/toolbox-service.exe'
         helper = Path(path).parent/'toolbox-update.exe'
         prepared = self._prepared
         if prepared is not None and Path(path) != prepared.manifest:
             raise UpdateError('增量更新计划不匹配')
-        helper_source = prepared.staging_dir/'payload/app/电力工具箱/bin/toolbox-service.exe' if prepared else service
+        helper_source = prepared.staging_dir/'payload/app/core/bin/toolbox-service.exe' if prepared else service
         shutil.copy2(helper_source, helper)
         unblock_file(helper)
         token = prepared.token if prepared else str(uuid.uuid4())

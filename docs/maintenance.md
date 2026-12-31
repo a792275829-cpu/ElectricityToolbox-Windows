@@ -10,20 +10,20 @@ Windows CI 与发行任务复用 `.github/actions/windows-toolchain`。更新 `.
 
 ```powershell
 # 首次初始化（建 .venv、装依赖/Chromium、编译 Rust、准备便携 Node；仅调 Python 可加 -SkipNative）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_windows.ps1
 
 # 正式源码启动 / GPUI 源码调试（测试数据在 .toolbox/gpui-test/data）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start_windows.ps1 -Source
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start_source_test.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start_source_test.ps1 -Smoke
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_windows.ps1 -Source
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_source_test.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_source_test.ps1 -Smoke
 
 # 单独重编 Rust 后端
 .venv\Scripts\python.exe native/price-xlsx/build.py
 ```
 
-也可双击 `00_启动/Windows初始化.cmd` 初始化，双击 `00_启动/Windows启动.cmd` 启动。修改 `requirements.txt` 或 `.python-version` 后，按 `runtime-win-x64.lock.txt` 头部命令重新生成锁文件，再运行严格测试。
+也可双击 `scripts/setup_windows.cmd` 初始化，双击 `scripts/start_windows.cmd` 启动。修改 `requirements.txt` 或 `.python-version` 后，按 `runtime-win-x64.lock.txt` 头部命令重新生成锁文件，再运行严格测试。
 
-双击 `00_启动/源码测试版.cmd` 可启动 GPUI 调试版。控制台和自检快捷方式分别对应 `-Console` 和 `-Smoke`。
+双击 `scripts/start_source_test.cmd` 可启动 GPUI 调试版。控制台和自检快捷方式分别对应 `scripts/start_source_test_console.cmd`（`-Console`）和 `scripts/start_source_test_smoke.cmd`（`-Smoke`）。
 
 ### 统一测试与文档校验入口
 
@@ -50,9 +50,9 @@ Pop-Location
 
 ### 打包模块分工
 - `packaging/windows/build.ps1`：构建 GPUI 主程序与 NSIS 3.11 安装包，输出 `.sha256`、`source-X.Y.Z.json` 和 `updates-X.Y.Z/`。常规发行提供更新索引及直达补丁，重设基线时提供空补丁索引。
-- `packaging/windows/prepare_payload.py` & `packaging/tauri/prepare_payload.py`：筛选运行源码、检查必需资源与 Playwright 版本一致、裁剪浏览器、生成默认配置。
-- `packaging/tauri/build_support.py` / `prepare_workspace.py` / `workspace_layout.py` / `migrate_*.py`：源码导出、托管源码更新回滚、用户目录迁移。
-- `packaging/tauri/version.py` & `packaging/tauri/release_notes.md`：同步 GPUI（`desktop/gpui/Cargo.toml`）和 Rust 后端（`native/price-xlsx/Cargo.toml`）的 Cargo 清单与锁文件；从 `CHANGELOG.md` 拼接通用安装说明生成发布正文。
+- `packaging/windows/prepare_payload.py` & `packaging/common/prepare_payload.py`：筛选运行源码、检查必需资源与 Playwright 版本一致、裁剪浏览器、生成默认配置。
+- `packaging/common/build_support.py` / `prepare_workspace.py` / `workspace_layout.py` / `migrate_*.py`：源码导出、托管源码更新回滚、用户目录迁移。
+- `packaging/common/version.py` & `packaging/common/release_notes.md`：同步 GPUI（`desktop/gpui/Cargo.toml`）和 Rust 后端（`native/price-xlsx/Cargo.toml`）的 Cargo 清单与锁文件；从 `CHANGELOG.md` 拼接通用安装说明生成发布正文。
 
 ### 构建与验收规则
 - **干净源码约束**：正式构建要求干净 Git 工作区，仅导出已跟踪源码，**禁止携带本地业务总表**。未提交改动验证使用 `build.ps1 -DevelopmentBuild -PythonRoot <目录>`，产物入 `dist/windows-development/`，禁止发布；`-ForecastWorkbook` 仅可与 `-DevelopmentBuild` 联用。
@@ -86,9 +86,9 @@ Windows 版本单调递增，已公开的稳定版和暂停分发的版本都占
 1. 同步远端并回读：`git fetch origin main --tags`。整理 `CHANGELOG.md` 的 `[Unreleased]`。
 2. 在短期分支执行版本同步与全量校验，提 PR 并等待 `windows` 检查。合并后等待该提交的 `main` push CI 通过，再从已回读的提交打附注标签：
    ```powershell
-   .venv\Scripts\python.exe packaging/tauri/version.py set X.Y.Z --from-unreleased
+   .venv\Scripts\python.exe packaging/common/version.py set X.Y.Z --from-unreleased
    # 校验前手动裁剪 CHANGELOG.md，仅保留 [Unreleased] 和最近 5 个已发布版本
-   .venv\Scripts\python.exe packaging/tauri/version.py check --tag vX.Y.Z --require-notes
+   .venv\Scripts\python.exe packaging/common/version.py check --tag vX.Y.Z --require-notes
    .venv\Scripts\python.exe tools/run_tests.py full --strict
    Push-Location desktop/gpui
    cargo test --locked

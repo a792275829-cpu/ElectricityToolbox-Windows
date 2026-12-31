@@ -30,7 +30,7 @@ pub fn can_install(paths: &ToolPaths) -> bool {
 }
 
 fn worker(paths: &ToolPaths) -> Command {
-    let mut command = Command::new(paths.code_root.join("电力工具箱/bin/toolbox-service.exe"));
+    let mut command = Command::new(paths.code_root.join("core/bin/toolbox-service.exe"));
     crate::platform::hide_console(&mut command);
     command
         .arg("--windows-update-install")
@@ -56,7 +56,7 @@ pub fn recovery_message(paths: &ToolPaths) -> Option<String> {
     if !can_install(paths) {
         return None;
     }
-    let mut command = Command::new(paths.code_root.join("电力工具箱/bin/toolbox-service.exe"));
+    let mut command = Command::new(paths.code_root.join("core/bin/toolbox-service.exe"));
     crate::platform::hide_console(&mut command);
     let output = command
         .arg("--windows-update-status")

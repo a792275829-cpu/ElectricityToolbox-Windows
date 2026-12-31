@@ -13,7 +13,7 @@ import urllib.error
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[3]
-sys.path[:0]=[str(ROOT),str(ROOT/'desktop/python'),str(ROOT/'电力工具箱')]
+sys.path[:0]=[str(ROOT),str(ROOT/'desktop/python'),str(ROOT/'core')]
 from github_update import Cancelled, UpdateError
 from windows_update import WindowsUpdater, WINDOWS_REPOSITORY, parse_windows_release, unblock_file
 import gpui_update
@@ -443,11 +443,11 @@ def installer_name_for_test(version):
 
 class SharedVersionTests(unittest.TestCase):
     def test_invalid_host_version_uses_installed_metadata_then_unknown(self):
-        import toolbox_version
+        from shared.common import version as toolbox_version
         with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,{'TOOLBOX_APP_VERSION':'bad\nversion'}):
             root=Path(directory);state=root/'state/installed.json';state.parent.mkdir()
             state.write_text('{"version":"0.1.22"}')
-            with patch.object(toolbox_version,'__file__',str(root/'app/toolbox_version.py')):
+            with patch.object(toolbox_version,'__file__',str(root/'app/shared/common/version.py')):
                 self.assertEqual(toolbox_version.application_version(),'0.1.22')
                 state.write_text('{"version":false}')
                 self.assertEqual(toolbox_version.application_version(),'未知')

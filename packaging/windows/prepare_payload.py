@@ -12,7 +12,7 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'packaging/tauri'))
+sys.path.insert(0, str(ROOT / 'packaging/common'))
 import prepare_payload as common
 import build_support
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -132,9 +132,9 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
     build_support.export_source(source, predicate=common.runtime_source,
                                 collected=exported, tracked_only=not development_build)
     source_files = {name: build_support.sha256(source / name) for name in exported}
-    binary = source / '500kV断面分析/bin/toolbox-price-xlsx.exe'
+    binary = source / 'modules/analysis/section_analysis/bin/toolbox-price-xlsx.exe'
     run([sys.executable, ROOT / 'native/price-xlsx/build.py', '--output', binary,
-         '--service-output', source / '电力工具箱/bin/toolbox-service.exe'])
+         '--service-output', source / 'core/bin/toolbox-service.exe'])
     common.validate_runtime_assets(source)
     defaults = payload / 'defaults'
     common.prepare_defaults(source, defaults)
@@ -158,15 +158,15 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
     unpack = cache / 'node'
     build_support.extract(archive, unpack)
     shutil.copytree(unpack / name, runtime / 'node', dirs_exist_ok=True)
-    uploader = source / '电力工具脚本/private-data-uploader-tool'
+    uploader = source / 'modules/upload/private_batch_upload'
     run([runtime / 'node/node.exe', runtime / 'node/node_modules/npm/bin/npm-cli.js',
          'ci', '--ignore-scripts', '--no-audit', '--no-fund'], cwd=uploader)
     browser_env = {**os.environ, 'PLAYWRIGHT_BROWSERS_PATH': str(runtime / 'ms-playwright')}
-    subprocess.run([str(python), '-m', 'playwright', 'install', 'chromium'],
+    # Bundle only Playwright's lean chromium_headless_shell for background/headless
+    # tasks; interactive login windows use system Edge or Chrome.
+    subprocess.run([str(python), '-m', 'playwright', 'install', 'chromium', '--only-shell'],
                    check=True, env=browser_env)
-    # Trim what the toolbox never loads (ffmpeg for record_video, non-zh/en locales,
-    # browser helper executables). Verified on a real copy: headed login, headless
-    # export and CJK rendering all still work, 43 MB smaller payload.
+    # Trim any unused static assets (ffmpeg, non-zh/en locales, helper exes) if present.
     saved = common.prune_browser_runtime(runtime / 'ms-playwright')
     if saved:
         print('Pruned browser runtime: ' + ', '.join(
@@ -177,13 +177,13 @@ def prepare(python_root: Path, forecast_workbook: Path | None = None,
     bootstrap = payload / 'bootstrap'
     bootstrap.mkdir(exist_ok=True)
     for name in ('prepare_workspace.py', 'workspace_layout.py'):
-        shutil.copy2(ROOT / 'packaging/tauri' / name, bootstrap / name)
+        shutil.copy2(ROOT / 'packaging/common' / name, bootstrap / name)
     files = {path.relative_to(source).as_posix(): build_support.sha256(path)
              for path in sorted(source.rglob('*')) if path.is_file()}
     hashes = {path.relative_to(defaults).as_posix(): build_support.sha256(path)
               for path in sorted(defaults.rglob('*')) if path.is_file()}
     version = tomllib.loads((ROOT / 'desktop/gpui/Cargo.toml').read_text(encoding='utf-8'))['package']['version']
-    manifest = dict(layout=2, version=version, target=target, files=files, source=provenance,
+    manifest = dict(layout=3, version=version, target=target, files=files, source=provenance,
                     source_files=source_files,
                     update_window_ready=True,
                     defaults=list(hashes), default_hashes=hashes,

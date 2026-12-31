@@ -11,9 +11,9 @@ from unittest import mock
 TOOLBOX_TEST_TAGS = ()
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱"), str(ROOT / "desktop/python")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core"), str(ROOT / "desktop/python")]
 spec = importlib.util.spec_from_file_location(
-    "prepare_workspace", ROOT / "packaging/tauri/prepare_workspace.py"
+    "prepare_workspace", ROOT / "packaging/common/prepare_workspace.py"
 )
 workspace = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(workspace)
@@ -32,10 +32,10 @@ class DesktopTests(unittest.TestCase):
                          "请运行 .venv/Scripts/python.exe native/price-xlsx/generate_catalog.py 并重新构建服务")
 
     def test_payload_export_keeps_required_sources_and_excludes_private_data(self):
-        spec = importlib.util.spec_from_file_location("payload_tests", ROOT / "packaging/tauri/prepare_payload.py")
+        spec = importlib.util.spec_from_file_location("payload_tests", ROOT / "packaging/common/prepare_payload.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        for name in ("上网电量抓取/auth_state.json", "x/config.json", "x/.browser-profile/Default/Cookies",
+        for name in ("modules/collectors/online_energy/auth_state.json", "x/config.json", "x/.browser-profile/Default/Cookies",
                      "x/.qingneng-session/config.json", ".toolbox/qingneng/config.json", "x/输出/report.xlsx",
                      "x/node_modules/package/index.js", "x/.state/cookies", "x/auth_state.json.lock",
                      "测试样例/市场表更新/业务副本.xlsx"):
@@ -45,9 +45,9 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(module.runtime_source(Path("desktop/python") / name))
         self.assertGreater((ROOT / "desktop/python/native_bridge.py").stat().st_size, 0)
         self.assertFalse(module.runtime_source(Path("desktop/python/update_ui.py")))
-        self.assertTrue(module.runtime_source(Path("500kV断面分析/data/500kv_node_positions.json")))
-        self.assertFalse(module.runtime_source(Path("电力工具箱/tests/test_toolbox.py")))
-        self.assertFalse(module.runtime_source(Path("packaging/tauri/build_support.py")))
+        self.assertTrue(module.runtime_source(Path("modules/analysis/section_analysis/data/500kv_node_positions.json")))
+        self.assertFalse(module.runtime_source(Path("core/tests/test_toolbox.py")))
+        self.assertFalse(module.runtime_source(Path("packaging/common/build_support.py")))
 
 
 

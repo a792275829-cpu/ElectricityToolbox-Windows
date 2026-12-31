@@ -43,7 +43,10 @@ pub struct Session {
 }
 
 fn data_dir(cfg: &Config) -> PathBuf {
-    cfg.data_root().join("功率调整助手")
+    cfg.data_root()
+        .join("modules")
+        .join("analysis")
+        .join("power_adjust")
 }
 
 fn config_path(cfg: &Config) -> PathBuf {
@@ -276,7 +279,9 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 fn run_export_templates_py(cfg: &Config, payload: &Value) -> Result<Value, String> {
     let script = cfg
         .code_root
-        .join("功率调整助手")
+        .join("modules")
+        .join("analysis")
+        .join("power_adjust")
         .join("export_templates.py");
     if !script.is_file() {
         return Err(format!("找不到模板导出脚本：{}", script.display()));

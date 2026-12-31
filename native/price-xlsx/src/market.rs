@@ -216,6 +216,10 @@ fn merge(payload: &Value) -> Result<Value, String> {
         &payload["data"],
         payload["report_date"].as_str().ok_or("缺少报告日期。")?,
     )?;
+    let override_existing = payload
+        .get("override_existing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let entries = &data[period];
     let mut missing = Vec::new();
     let mut used_count = 0;
@@ -266,8 +270,16 @@ fn merge(payload: &Value) -> Result<Value, String> {
                 .get(&source_key)
                 .or_else(|| card.get("source_kind"))
                 .and_then(Value::as_str);
-            if old.is_none() || (!thermal && source == Some("workbook")) {
-                if let Some(number) = numeric(&pair[key], field) {
+            if let Some(number) = numeric(&pair[key], field) {
+                let should_apply = if override_existing {
+                    match *old {
+                        None => true,
+                        Some(prev) => (number - prev).abs() > 1e-9,
+                    }
+                } else {
+                    old.is_none() || (!thermal && source == Some("workbook"))
+                };
+                if should_apply {
                     *old = Some(number);
                     used.push(key);
                     used_count += 1;
@@ -292,15 +304,20 @@ fn merge(payload: &Value) -> Result<Value, String> {
             b[format!("{}_comparison", field.key)] = json!(baseline);
             b[format!("{}_delta", field.key)] = json!(value.zip(baseline).map(|(a, b)| a - b));
             if !used.is_empty() {
-                b["basis"] = json!("website_first_manual_fallback");
+                b["basis"] = json!(if override_existing {
+                    "manual_override"
+                } else {
+                    "website_first_manual_fallback"
+                });
                 if !b["manual_fields"].is_array() {
                     b["manual_fields"] = json!([]);
                 }
                 for key in used {
-                    b["manual_fields"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!(format!("{}.{key}", field.key)));
+                    let tag = json!(format!("{}.{key}", field.key));
+                    let fields = b["manual_fields"].as_array_mut().unwrap();
+                    if !fields.iter().any(|item| item == &tag) {
+                        fields.push(tag);
+                    }
                     let prefix = if key == "value" {
                         format!("{}_", field.key)
                     } else {
@@ -414,5 +431,71 @@ mod tests {
         assert_eq!(r["cards"][0]["delta"], -19.0);
         assert_eq!(r["cards"][0]["thermal_breakdown"]["gas_delta"], -20.0);
         assert_eq!(r["cards"][1]["value"], 300.0);
+    }
+    #[test]
+    fn override_existing_replaces_changed_website_values_and_preserves_unchanged_metadata() {
+        let mut p = input();
+        p["override_existing"] = json!(true);
+        p["cards"] = json!([
+            {
+                "label": "统调实际负荷峰值",
+                "value": 1000.0,
+                "comparison_value": 980.0,
+                "source_kind": "website"
+            },
+            {
+                "label": "在线机组数",
+                "source_kind": "website",
+                "thermal_breakdown": {
+                    "basis": "coal_mode_gas_1900",
+                    "coal": 100.0,
+                    "coal_comparison": 98.0,
+                    "coal_mode_frequency": 12,
+                    "coal_mode_hours": [0, 1],
+                    "gas": 20.0,
+                    "gas_comparison": 19.0,
+                    "gas_hour_index": 19,
+                    "gas_comparison_hour_index": 19
+                }
+            },
+            {
+                "label": "全省实时均价",
+                "value": 310.0,
+                "comparison_value": 300.0,
+                "source_kind": "workbook"
+            }
+        ]);
+        // Load value modified, load comparison unchanged; coal modified, gas unchanged; price blank (must not overwrite).
+        p["data"] = json!({
+            "realtime": {
+                "load": {"value": 1050.0, "comparison": 980.0},
+                "coal": {"value": 105, "comparison": 98},
+                "gas": {"value": 20, "comparison": 19}
+            }
+        });
+        let r = merge(&p).unwrap();
+        assert_eq!(r["used"], 2);
+        // Load: value overridden -> manual; comparison unchanged -> not marked manual.
+        assert_eq!(r["cards"][0]["value"], 1050.0);
+        assert_eq!(r["cards"][0]["comparison_value"], 980.0);
+        assert_eq!(r["cards"][0]["delta"], 70.0);
+        assert_eq!(r["cards"][0]["value_source_kind"], "manual");
+        assert!(r["cards"][0].get("comparison_source_kind").is_none());
+        // Thermal: coal overridden and its mode metadata stripped; gas unchanged and hour_index preserved.
+        let tb = &r["cards"][1]["thermal_breakdown"];
+        assert_eq!(tb["coal"], 105.0);
+        assert_eq!(tb["coal_delta"], 7.0);
+        assert!(tb.get("coal_mode_frequency").is_none());
+        assert!(tb.get("coal_mode_hours").is_none());
+        assert_eq!(tb["gas"], 20.0);
+        assert_eq!(tb["gas_hour_index"], 19);
+        assert_eq!(tb["gas_comparison_hour_index"], 19);
+        assert_eq!(tb["manual_fields"], json!(["coal.value"]));
+        assert_eq!(r["cards"][1]["value"], 125.0);
+        assert_eq!(r["cards"][1]["delta"], 8.0);
+        // Price: omitted in data -> existing workbook values preserved.
+        assert_eq!(r["cards"][2]["value"], 310.0);
+        assert_eq!(r["cards"][2]["comparison_value"], 300.0);
+        assert_eq!(r["cards"][2]["source_kind"], "workbook");
     }
 }

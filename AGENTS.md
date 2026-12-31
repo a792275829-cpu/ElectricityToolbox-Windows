@@ -34,7 +34,7 @@
 .venv\Scripts\python.exe tools\run_tests.py --module <name> --check-tags # 校验新测试显式声明 TOOLBOX_TEST_TAGS
 .venv\Scripts\python.exe tools\run_tests.py --group desktop --compact  # 桌面/打包/文档/载荷护栏
 .venv\Scripts\python.exe -X utf8 tools\check_doc_links.py              # 链接与 #anchor 校验
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start_source_test.ps1 -Smoke -QuietBuild
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_source_test.ps1 -Smoke -QuietBuild
 ```
 
 被环境或外部服务阻塞时明确报告未验证部分，不冒充通过；不用生产数据跑自动上传测试。

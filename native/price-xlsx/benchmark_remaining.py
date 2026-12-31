@@ -17,7 +17,7 @@ import numpy as np
 from pandas.testing import assert_frame_equal, assert_series_equal
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT),str(ROOT/"电力工具箱"),str(ROOT/"广东电价预测"),str(ROOT/"广东运行日报PDF解析"),str(ROOT/"500kV断面分析")]
+sys.path[:0] = [str(ROOT),str(ROOT/"core"),str(ROOT/"modules/analysis/guangdong_price"),str(ROOT/"modules/reports/daily_pdf_parser"),str(ROOT/"modules/analysis/section_analysis")]
 from toolbox.runtime import load_module
 from src import deduplicate_500kv_prices as dedup
 from src import generate_500kv_blockage_map as pipeline
@@ -33,13 +33,13 @@ def module(name,path):
 
 
 def run(args):
-    old_d=module("old_dedup_remaining",args.baseline_dir/"500kV断面分析/src/deduplicate_500kv_prices.py")
-    old_data=module("gd_price_forecast.old_data_remaining",args.baseline_dir/"广东电价预测/gd_price_forecast/data.py")
-    old_features=module("gd_price_forecast.old_features_remaining",args.baseline_dir/"广东电价预测/gd_price_forecast/features.py")
-    old_pdf=module("gd_pdf_tool.old_parser_remaining",args.baseline_dir/"广东运行日报PDF解析/gd_pdf_tool/parser.py")
-    old_summary=load_module("old_summary_remaining",args.baseline_dir/"电力工具脚本/电量汇总工具/summarize_511_excel.py")
-    summary=load_module("new_summary_remaining",ROOT/"电力工具脚本/电量汇总工具/summarize_511_excel.py")
-    topology=ROOT/"500kV断面分析/500kV节点拓扑.md"
+    old_d=module("old_dedup_remaining",args.baseline_dir/"modules/analysis/section_analysis/src/deduplicate_500kv_prices.py")
+    old_data=module("gd_price_forecast.old_data_remaining",args.baseline_dir/"modules/analysis/guangdong_price/gd_price_forecast/data.py")
+    old_features=module("gd_price_forecast.old_features_remaining",args.baseline_dir/"modules/analysis/guangdong_price/gd_price_forecast/features.py")
+    old_pdf=module("gd_pdf_tool.old_parser_remaining",args.baseline_dir/"modules/reports/daily_pdf_parser/gd_pdf_tool/parser.py")
+    old_summary=load_module("old_summary_remaining",args.baseline_dir/"modules/upload/energy_summary/summarize_511_excel.py")
+    summary=load_module("new_summary_remaining",ROOT/"modules/upload/energy_summary/summarize_511_excel.py")
+    topology=ROOT/"modules/analysis/section_analysis/node_topology.md"
     os.environ.update(TOOLBOX_XLSX_BACKEND="rust",TOOLBOX_500KV_BACKEND="rust")
     chart=pdf.analyze_pdf(args.pdf)
     times={mode:{} for mode in ("before","after")};references={};counts={}
@@ -119,8 +119,8 @@ def run(args):
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--baseline-dir",type=Path,required=True)
-    parser.add_argument("--prices",type=Path,default=ROOT/"500kV断面分析/local_data/inputs/日前节点电价查询(2026-07-20).xlsx")
-    parser.add_argument("--forecast",type=Path,default=ROOT/"广东电价预测/输出/广东电价数据总表.xlsx")
+    parser.add_argument("--prices",type=Path,default=ROOT/"modules/analysis/section_analysis/local_data/inputs/日前节点电价查询(2026-07-20).xlsx")
+    parser.add_argument("--forecast",type=Path,default=ROOT/"modules/analysis/guangdong_price/输出/广东电价数据总表.xlsx")
     parser.add_argument("--summary-dir",type=Path,default=ROOT/".toolbox/migration-sample-source/summary-upload/10-8")
     parser.add_argument("--pdf",type=Path,default=ROOT/".toolbox/migration-sample-source/daily-pdf-parser/广东电力现货市场2026年10月运行日报（10.11）.pdf")
     parser.add_argument("--repeats",type=int,default=3)

@@ -1,5 +1,5 @@
 //! Native task retention maintenance and aggregate-only support diagnostics.
-//! Mirrors `电力工具箱/toolbox/tasks/maintenance.py` without spawning Python.
+//! Mirrors `core/toolbox/tasks/maintenance.py` without spawning Python.
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};

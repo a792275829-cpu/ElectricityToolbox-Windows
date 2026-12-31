@@ -107,8 +107,8 @@ from openpyxl import Workbook, load_workbook
 
 source, output = map(Path, sys.argv[1:3])
 sys.path.insert(0, str(Path.cwd()))
-from toolbox_native_write import save_workbook
-from wps自动 import wps_operations
+from shared.native.write import save_workbook
+from modules.upload.wps_writer import wps_operations
 
 if 'tkinter' in sys.modules:
     raise RuntimeError('WPS 后台操作导入了 Tk')
@@ -138,7 +138,7 @@ for path, expected in ((source, 0), (output, 0.125)):
         subprocess.run([python, "-I", "-X", "utf8", "-B", "-c", workbook_probe, source, output], cwd=app, env=env,
                        timeout=60, check=True)
 
-        service = [app / "电力工具箱/bin/toolbox-service.exe", "--workspace", app, "--code-root", app,
+        service = [app / "core/bin/toolbox-service.exe", "--workspace", app, "--code-root", app,
                    "--python", python]
         ui = [python, "-u", "-B", app / "desktop/python/native_bridge.py", "--workspace", app, "--remote-business"]
         with protocol(service, cwd=app, env=env) as (read_service, send_service):

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "packaging/tauri"))
+sys.path.insert(0, str(ROOT / "packaging/common"))
 import prepare_payload
 import prepare_workspace
 
@@ -14,7 +14,7 @@ import prepare_workspace
 class PriceXlsxPackagingTests(unittest.TestCase):
 
     def test_managed_install_preserves_executable_mode(self):
-        binary = ROOT / "500kV断面分析/bin" / ("toolbox-price-xlsx.exe" if os.name == "nt" else "toolbox-price-xlsx")
+        binary = ROOT / "modules/analysis/section_analysis/bin" / ("toolbox-price-xlsx.exe" if os.name == "nt" else "toolbox-price-xlsx")
         if not binary.is_file():
             self.skipTest("build native/price-xlsx first")
         with tempfile.TemporaryDirectory() as tmp:
@@ -26,13 +26,15 @@ class PriceXlsxPackagingTests(unittest.TestCase):
             staged = payload / "app" / name
             staged.parent.mkdir(parents=True)
             shutil.copy2(binary, staged)
-            adapter_name = "toolbox_native_excel.py"
+            adapter_name = "shared/native/excel.py"
             self.assertTrue(prepare_payload.runtime_source(Path(adapter_name)))
+            (payload / "app" / adapter_name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / adapter_name, payload / "app" / adapter_name)
-            helpers = sorted(path.name for path in ROOT.glob("toolbox_*.py")
-                             if path.name != adapter_name)
+            helpers = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "shared").rglob("*.py")
+                             if path.relative_to(ROOT).as_posix() != adapter_name)
             for helper in helpers:
                 self.assertTrue(prepare_payload.runtime_source(Path(helper)))
+                (payload / "app" / helper).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / helper, payload / "app" / helper)
             (payload / "manifest.json").write_text(json.dumps({
                 "version": "test", "build": "native-test",
@@ -61,7 +63,7 @@ class PriceXlsxPackagingTests(unittest.TestCase):
             # installed binary without consulting the source checkout.
             result = subprocess.run([sys.executable, "-c",
                 "import sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); "
-                "from toolbox_native_excel import load_value_workbook; "
+                "from shared.native.excel import load_value_workbook; "
                 "b=load_value_workbook(sys.argv[1]); "
                 "assert b.active['B1'].value == 123.45; b.close()", str(workbook)],
                 cwd=installed, env=dict(installed_env, TOOLBOX_XLSX_BACKEND="rust"),
@@ -70,8 +72,8 @@ class PriceXlsxPackagingTests(unittest.TestCase):
             result = subprocess.run([sys.executable, "-c",
                 "import sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); "
                 "import numpy as np; from openpyxl import Workbook,load_workbook; "
-                "from toolbox_native_write import save_workbook,save_frame; "
-                "from toolbox_native_compute import unmix,native_session; "
+                "from shared.native.write import save_workbook,save_frame; "
+                "from shared.native.compute import unmix,native_session; "
                 "b=Workbook(); b.active['A1']='installed'; save_workbook(b,sys.argv[1]); "
                 "assert load_workbook(sys.argv[1]).active['A1'].value=='installed'; "
                 "ctx=native_session(); ctx.__enter__(); "
@@ -79,7 +81,7 @@ class PriceXlsxPackagingTests(unittest.TestCase):
                 "assert np.count_nonzero(r)==0;ctx.__exit__(None,None,None); "
                 "import pandas as pd; assert save_frame(pd.DataFrame({'比例':[.125]}),sys.argv[1],'整合数据',{}); "
                 "assert load_workbook(sys.argv[1]).active['A2'].value==.125; "
-                "from toolbox_workbook_inspection import load_inspection_pair; "
+                "from shared.excel.workbook_inspection import load_inspection_pair; "
                 "a,c=load_inspection_pair(sys.argv[1],columns=(1,),target_columns=(),sheet_filter=lambda n: True); "
                 "assert a['整合数据']['A2'].value==.125; a.close(); c.close()", str(workbook)],
                 cwd=installed, env=dict(installed_env, TOOLBOX_XLSX_BACKEND="rust",TOOLBOX_COMPUTE_BACKEND="rust"),

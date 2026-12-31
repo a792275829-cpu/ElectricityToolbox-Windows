@@ -9,11 +9,11 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT / "packaging/tauri")]
+sys.path[:0] = [str(ROOT / "packaging/common")]
 import prepare_payload
 import prepare_workspace
 
-TOPOLOGY = Path("500kV断面分析/500kV节点拓扑.md")
+TOPOLOGY = Path("modules/analysis/section_analysis/node_topology.md")
 
 
 class TopologyPackagingTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class TopologyPackagingTests(unittest.TestCase):
                      for p in source.rglob("*") if p.is_file()}
             self.assertIn(TOPOLOGY.as_posix(), files)
             (payload / "manifest.json").write_text(json.dumps({
-                "layout": 2, "version": "test", "build": "topology-test", "files": files,
+                "layout": 3, "version": "test", "build": "topology-test", "files": files,
             }))
             installed = base / "installed/app"
             prepare_workspace.install(
@@ -49,7 +49,7 @@ class TopologyPackagingTests(unittest.TestCase):
             result = subprocess.run([
                 sys.executable, "-B", "-c",
                 "import sys; from pathlib import Path; "
-                "sys.path[:0] = ['.', '电力工具箱', '500kV断面分析']; "
+                "sys.path[:0] = ['.', 'core', 'modules/analysis/section_analysis']; "
                 "from toolbox.runtime import ToolPaths; "
                 "from src.analyze_500kv_section_gaps import parse_topology_edges; "
                 "path = ToolPaths(Path.cwd()).section_analysis_topology; "
@@ -68,7 +68,7 @@ class TopologyPackagingTests(unittest.TestCase):
                         path = source / TOPOLOGY
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_text(content, encoding="utf-8")
-                    with self.assertRaisesRegex(FileNotFoundError, "500kV节点拓扑"):
+                    with self.assertRaisesRegex(FileNotFoundError, "node_topology"):
                         prepare_payload.validate_runtime_assets(source)
 
 

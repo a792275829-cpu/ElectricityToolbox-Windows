@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
-import toolbox_native_excel as native
+from shared.native import excel as native
 
 
 def benchmark(rows=20000, repeats=3, baseline_binary=None):

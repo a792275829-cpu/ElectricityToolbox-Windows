@@ -21,14 +21,14 @@ from openpyxl import Workbook, load_workbook
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / p) for p in ("", "电力工具箱", "电力工具箱/tests")]
+sys.path[:0] = [str(ROOT / p) for p in ("", "core", "core/tests")]
 
 from toolbox.runtime import load_module
-from toolbox_native_excel import excel_session
+from shared.native.excel import excel_session
 
 
 def private_batch(folder, repeats):
-    module = ROOT / "电力工具脚本/private-data-uploader-tool/scripts/batch-recovery.mjs"
+    module = ROOT / "modules/upload/private_batch_upload/scripts/batch-recovery.mjs"
     files = []
     for index in range(12):
         path = folder / f"example{index}.csv"
@@ -56,13 +56,13 @@ def private_batch(folder, repeats):
 
 def compare_report(source, baseline, repeats):
     """Use the same sheet and compare every value, type and row boundary."""
-    from toolbox_native_excel import native_binary
-    from toolbox_native_domain import invoke
+    from shared.native.excel import native_binary
+    from shared.native.domain import invoke
 
     script = "generate_red_marked_report.py"
     variants = {
         "before": (load_module("probe_before", baseline / script), baseline / "toolbox-price-xlsx.exe"),
-        "after": (load_module("probe_after", ROOT / "每日生产经营情况汇报自动生成工具/scripts" / script),
+        "after": (load_module("probe_after", ROOT / "modules/reports/daily_report/scripts" / script),
                   native_binary()),
     }
     result = {"before": [], "after": []}
@@ -112,7 +112,7 @@ def run(folder, repeats):
             samples.append((perf_counter() - start) * 1000)
         record(tool, samples)
 
-    online = load_module("probe_online", ROOT / "上网电量抓取/export_online_energy.py")
+    online = load_module("probe_online", ROOT / "modules/collectors/online_energy/export_online_energy.py")
     rows = [dict(company=c, unit=f"#{u}", time=f"{h:02d}:00", onlineEle=3.5)
             for c in online.COMPANY_DISPLAY_ORDER for u in range(1, 5) for h in range(24)]
     measure("online-energy", lambda: online.save_excel("2026-01-02", rows, folder))
@@ -123,11 +123,11 @@ def run(folder, repeats):
     finally:
         book.close()
 
-    wind = load_module("probe_wind", ROOT / "风力预测截图/wind_forecast_screenshot.py")
+    wind = load_module("probe_wind", ROOT / "modules/collectors/wind_forecast/wind_forecast_screenshot.py")
     forecast = [wind.ForecastRow(f"2026-01-0{i}", 24., 1., (1.,) * 24) for i in range(1, 8)]
     measure("wind-forecast", lambda: wind.render_table_png(forecast, folder / "sample.png"))
 
-    market = load_module("probe_market", ROOT / "市场表更新/update_market_table.py")
+    market = load_module("probe_market", ROOT / "modules/collectors/market_table/update_market_table.py")
     source = folder / "market.xlsx"
     book = Workbook()
     book.active.title = "2026年市场情况"
@@ -144,7 +144,7 @@ def run(folder, repeats):
     book.save(source)
     measure("market-table", lambda: market.validate_workbook_headers(source, range(2026, 2027)))
 
-    spot = load_module("probe_spot", ROOT / "现货价格更新/update_spot_prices.py")
+    spot = load_module("probe_spot", ROOT / "modules/collectors/spot_price/update_spot_prices.py")
     path = folder / "spot.xlsx"
     book = Workbook()
     book.active.title = spot.DAY_AHEAD_SHEET
@@ -170,7 +170,7 @@ def run(folder, repeats):
     if original != path.read_bytes():
         raise AssertionError("source changed")
 
-    tx = load_module("probe_transaction", ROOT / "交易系统信息更新/update_transaction_info.py")
+    tx = load_module("probe_transaction", ROOT / "modules/collectors/transaction_info/update_transaction_info.py")
     book = Workbook()
     book.active.title = tx.SHEET_NAME
     for i in range(180):
@@ -206,13 +206,13 @@ def run(folder, repeats):
     comparison = folder / "出清情况（分公司2026.10.06）.xlsx"
     p1._build_comparison_workbook(comparison, date(2026, 10, 6))
     measure("market-report", lambda: p1.clearing.parse_day_ahead_comparison_workbook(comparison))
-    report = load_module("probe_daily", ROOT / "每日生产经营情况汇报自动生成工具/scripts/generate_red_marked_report.py")
+    report = load_module("probe_daily", ROOT / "modules/reports/daily_report/scripts/generate_red_marked_report.py")
     measure("report", lambda: report._ClearingWorkbookSnapshot(source)["2026年市场情况"].cell(7, 6).value)
     summary = folder / "日前交易结果查询.xlsx"
     p1._build_511_workbook(summary)
     measure("summary-upload", lambda: p1.sum511.parse_workbook(summary))
 
-    group = load_module("probe_group", ROOT / "集团每日上传/upload_daily_report.py")
+    group = load_module("probe_group", ROOT / "modules/upload/group_upload/upload_daily_report.py")
     files = [group.UploadFile(kind=k, path=folder / (k + "20260101.xlsx"), date="2026-01-01")
              for k in ("省内", "能销")]
     book = Workbook()
@@ -228,7 +228,7 @@ def run(folder, repeats):
           patch.object(group, "fetch_capacity_average", return_value=8), patch.object(group, "log")):
         measure("group-upload", province)
     record("private-batch-upload", private_batch(folder, repeats))
-    wps = load_module("probe_wps", ROOT / "wps自动/wps_operations.py")
+    wps = load_module("probe_wps", ROOT / "modules/upload/wps_writer/wps_operations.py")
     regions = [("2026年市场情况", f"B{i}:Y{i+23}") for i in range(4, 292, 24)]
     measure("wps-writer", lambda: wps.read_excel_ranges(source, regions))
     return results

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / '电力工具箱')]
+sys.path[:0] = [str(ROOT), str(ROOT / 'core')]
 TOOLBOX_TEST_TAGS = ()
 
 
@@ -16,7 +16,7 @@ class BrowserDiscoveryTests(unittest.TestCase):
     def test_windows_ocr_uses_system_powershell_without_path(self):
         import tempfile
         from PIL import Image, ImageDraw, ImageFont
-        sys.path.insert(0, str(ROOT / '广东运行日报PDF解析'))
+        sys.path.insert(0, str(ROOT / 'modules/reports/daily_pdf_parser'))
         from gd_pdf_tool.image_labels import recognize_image_labels
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / '中文 标签.png'
@@ -35,7 +35,7 @@ class BrowserDiscoveryTests(unittest.TestCase):
             self.assertIn('燃煤机组', ''.join(label['text'].replace(' ', '') for label in labels))
 
     def test_process_query_does_not_require_powershell_on_path(self):
-        from toolbox_platform import windows_browser_processes
+        from shared.common.platform import windows_browser_processes
         with patch.dict(os.environ, {'PATH': ''}):
             try:
                 rows = windows_browser_processes(os.getpid())
@@ -44,7 +44,7 @@ class BrowserDiscoveryTests(unittest.TestCase):
         self.assertEqual([int(row['ProcessId']) for row in rows], [os.getpid()])
 
     def test_process_query_uses_windows_api_when_environment_roots_are_missing(self):
-        from toolbox_platform import windows_browser_processes
+        from shared.common.platform import windows_browser_processes
         environment = dict(os.environ)
         for name in ('SYSTEMROOT', 'WINDIR'):
             environment.pop(name, None)

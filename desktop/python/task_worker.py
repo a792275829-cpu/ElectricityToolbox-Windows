@@ -7,7 +7,7 @@ import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core")]
 
 
 def main():
@@ -19,12 +19,12 @@ def main():
     args = parser.parse_args()
     from toolbox.runtime import ToolPaths
     from toolbox.workflows import execute
-    from toolbox_cancellation import CANCEL_EXIT_CODE, TaskCancelled, checkpoint
-    from toolbox_cli_login import ERROR_PREFIX
-    from toolbox_task_output import RESULT_PREFIX
+    from shared.common.cancellation import CANCEL_EXIT_CODE, TaskCancelled, checkpoint
+    from shared.auth.cli_login import ERROR_PREFIX
+    from shared.common.task_output import RESULT_PREFIX
     request = json.load(sys.stdin) if args.request_stdin else json.loads(args.request.read_text(encoding="utf-8"))
     print("运行环境已就绪，正在执行任务…", flush=True)
-    from toolbox_native_excel import excel_session
+    from shared.native.excel import excel_session
     try:
         checkpoint()
         with excel_session():

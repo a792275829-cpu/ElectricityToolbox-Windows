@@ -16,10 +16,10 @@ import sqlite3
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core")]
 from toolbox.service import ToolboxService
 from toolbox.runtime import ToolPaths
-from toolbox_platform import process_is_alive
+from shared.common.platform import process_is_alive
 from toolbox.workflows import validate, plan
 
 TOOLBOX_TEST_TAGS = ()
@@ -39,7 +39,7 @@ class HeadlessProtocolTests(unittest.TestCase):
     def test_python_bridge_answers_first_pdf_date_request_before_next_input(self):
         with tempfile.TemporaryDirectory() as temp:
             workspace = Path(temp)
-            parser = Path("广东运行日报PDF解析/gd_pdf_tool/parser.py")
+            parser = Path("modules/reports/daily_pdf_parser/gd_pdf_tool/parser.py")
             (workspace / parser).parent.mkdir(parents=True)
             shutil.copy2(ROOT / parser, workspace / parser)
             text = b"BT /F 12 Tf 50 150 Td (2026-03-11) Tj ET"
@@ -64,7 +64,7 @@ class HeadlessProtocolTests(unittest.TestCase):
             self.assert_first_read_replies(path, "ui.daily.date", "2026-03-11")
 
     def assert_first_read_replies(self, path, method, result):
-        from toolbox_platform import hidden_process_options
+        from shared.common.platform import hidden_process_options
         temp = str(path.parent)
         env = dict(os.environ, TOOLBOX_CODE_ROOT=temp, TOOLBOX_DATA_ROOT=temp,
                    PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
@@ -102,7 +102,7 @@ class HeadlessProtocolTests(unittest.TestCase):
     def test_real_transport_has_no_tk_and_recovers_from_invalid_json(self):
         script = '''import sys, json
 from pathlib import Path
-sys.path[:0] = [str(Path.cwd()), str(Path.cwd() / "电力工具箱"), str(Path.cwd() / "desktop/python")]
+sys.path[:0] = [str(Path.cwd()), str(Path.cwd() / "core"), str(Path.cwd() / "desktop/python")]
 from service_bridge import serve
 from datetime import date
 from toolbox.market_manual_data import normalize_manual_json
@@ -129,8 +129,8 @@ class ServiceTaskTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        script = self.root / '上网电量抓取/export_online_energy.py'
-        script.parent.mkdir()
+        script = self.root / 'modules/collectors/online_energy/export_online_energy.py'
+        script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text('import sys\nprint("sample-output",flush=True)\n')
         self.service = ToolboxService(self.root)
         self.params = dict(tool_id='online-energy', action='run', request_id='one', values=dict(start_date='2026-10-20', end_date='2026-10-20'))
@@ -319,7 +319,7 @@ class ServiceTaskTests(unittest.TestCase):
             self.assertNotIn('private', json.dumps(result))
     def test_verify_checks_saved_credentials_without_returning_them(self):
         self.service.call("credentials.save", {"username": "sample-account", "password": "example-test"})
-        with patch("toolbox_qingneng_login.verify_credentials") as verify:
+        with patch("shared.auth.qingneng_login.verify_credentials") as verify:
             self.assertEqual(self.service.call("credentials.verify", {}), {"valid": True})
             verify.assert_called_once_with("sample-account", "example-test")
 
@@ -330,7 +330,7 @@ class ServiceTaskTests(unittest.TestCase):
             self.assertEqual(catalog.call_count, 2)
 
     def test_failed_task_can_retry_after_service_restart(self):
-        script = self.root / '上网电量抓取/export_online_energy.py'
+        script = self.root / 'modules/collectors/online_energy/export_online_energy.py'
         script.write_text('raise RuntimeError("isolated first failure")\n')
         first = self.service.start(self.params)
         self.assertEqual(self.finish(first).state.value, "failed")
@@ -449,7 +449,7 @@ if (args.includes('--review-only')) {
         requests = [['https://example.invalid/doc', 'Sheet1', 'A1:B1', 1, 2]]
         operation = dict(method='read_online_ranges', arguments=dict(
             requests=requests, browser_mode='cdp', cdp_url='http://127.0.0.1:9222'))
-        with patch('wps自动.wps_operations.read_online_ranges', return_value=[[[1, 2]]]) as read:
+        with patch('modules.upload.wps_writer.wps_operations.read_online_ranges', return_value=[[[1, 2]]]) as read:
             result = execute_wps('inspect', dict(operation=json.dumps(operation)), lambda _: None)
         self.assertEqual(result, [[[1, 2]]])
         self.assertEqual(read.call_args.kwargs['requests'], requests)
@@ -457,7 +457,7 @@ if (args.includes('--review-only')) {
     def test_wps_partial_batch_checkpoints_and_requires_target_review(self):
         from toolbox.workflows import execute_wps
         from toolbox.wps_recovery import read_pending
-        from wps自动 import wps_operations
+        from modules.upload.wps_writer import wps_operations
 
         paths = self.service.paths
         urls = [f'https://example.invalid/document/{index}' for index in range(3)]
@@ -610,6 +610,13 @@ class CommandContracts(unittest.TestCase):
             identify.assert_not_called()
             self.assertEqual(values['report_date'], '2026-08-21')
             self.assertEqual(command[2], '2026-08-21')
+            self.assertNotIn('--reuse-preview', command)
+
+            reused = validate(paths, 'market-report', 'run', dict(
+                day_report=str(file), previous_report=str(file), d2_report=str(file),
+                reuse_preview=True))
+            reused_cmd, _ = plan(paths, 'market-report', 'run', reused)[0]
+            self.assertIn('--reuse-preview', reused_cmd)
 
     def test_mismatched_station_workbooks_are_rejected_before_execution(self):
         with tempfile.TemporaryDirectory() as folder:

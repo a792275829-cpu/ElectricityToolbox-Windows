@@ -16,10 +16,10 @@ from openpyxl import load_workbook
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core")]
 from toolbox.runtime import load_module
-from toolbox_native_excel import excel_session, native_binary
-from toolbox_native_domain import invoke
+from shared.native.excel import excel_session, native_binary
+from shared.native.domain import invoke
 
 
 def verify_book(path):
@@ -47,9 +47,9 @@ def run(args, tmp):
     variants = {}
     for key in ("before", "after"):
         old = key == "before"
-        online = load_module("bench_online_" + key, (base if old else ROOT / "上网电量抓取") / "export_online_energy.py")
-        wind = load_module("bench_wind_" + key, (base if old else ROOT / "风力预测截图") / "wind_forecast_screenshot.py")
-        wind.SCRIPT_DIR = ROOT / "风力预测截图"
+        online = load_module("bench_online_" + key, (base if old else ROOT / "modules/collectors/online_energy") / "export_online_energy.py")
+        wind = load_module("bench_wind_" + key, (base if old else ROOT / "modules/collectors/wind_forecast") / "wind_forecast_screenshot.py")
+        wind.SCRIPT_DIR = ROOT / "modules/collectors/wind_forecast"
         variants[key] = online, wind, base / "toolbox-price-xlsx.exe" if old else native_binary()
     variants["styles"] = variants["after"]
     for d in range(31):
