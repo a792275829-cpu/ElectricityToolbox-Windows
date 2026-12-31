@@ -7,7 +7,7 @@
 **/wps_excel_to_kdocs_config.json
 **/file_dialog_settings.json
 **/.browser-profile/
-南方分公司电力市场日报/.state/
+modules/reports/market_report/.state/
 **/.browser-profile-uploader/
 **/wps-browser-profile/
 **/topology-editor-profile/
@@ -27,7 +27,7 @@
 /runtime/
 /dist/
 /native/price-xlsx/target/
-/500kV断面分析/bin/
+/modules/analysis/section_analysis/bin/
 **/.pytest_cache/
 **/.mypy_cache/
 
@@ -38,12 +38,12 @@
 
 # Generated business data and reports
 **/输出/
-广东电价预测/历史分析/
-集团每日上传/*.xlsx
-每日生产经营情况汇报自动生成工具/输出/
-上网电量抓取/输出/
-500kV断面分析/local_data/
-500kV断面分析/result/
+modules/analysis/guangdong_price/历史分析/
+modules/upload/group_upload/*.xlsx
+modules/reports/daily_report/输出/
+modules/collectors/online_energy/输出/
+modules/analysis/section_analysis/local_data/
+modules/analysis/section_analysis/result/
 
 # Local office temp files
 ~$*
@@ -59,7 +59,7 @@ Thumbs.db
 # Local Codex/Superpowers workspaces
 .worktrees/
 .superpowers/
-电力工具箱/bin/
+core/bin/
 
 # WorkBuddy session data
 /.workbuddy/

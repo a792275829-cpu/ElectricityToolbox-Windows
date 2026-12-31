@@ -32,9 +32,9 @@ class PayloadArchiveTests(unittest.TestCase):
         self.payload = self.root / "payload"
         self.archive = self.root / "build-archive"
         self.tree = self.payload / "app"
-        (self.tree / "电力工具箱").mkdir(parents=True)
+        (self.tree / "core").mkdir(parents=True)
         for index in range(3):
-            (self.tree / "电力工具箱" / f"tool_{index}.py").write_text("x", encoding="utf-8")
+            (self.tree / "core" / f"tool_{index}.py").write_text("x", encoding="utf-8")
 
     def tearDown(self):
         self.temp.cleanup()
@@ -59,7 +59,7 @@ class PayloadArchiveTests(unittest.TestCase):
 
         self.assertFalse(self.tree.exists())
         self.assertEqual(target, self.archive / "20260101-000000/app")
-        self.assertEqual(len(list((target / "电力工具箱").iterdir())), 3)
+        self.assertEqual(len(list((target / "core").iterdir())), 3)
 
     def test_stash_returns_none_for_missing_tree(self):
         self.assertIsNone(payload.stash(self.payload / "runtime/python", "python",

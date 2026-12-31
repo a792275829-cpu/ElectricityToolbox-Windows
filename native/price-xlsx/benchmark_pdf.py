@@ -14,16 +14,16 @@ from PIL import Image, ImageDraw, ImageFont
 import pypdfium2 as pdfium
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core")]
 from toolbox.runtime import load_module
-from toolbox_native_excel import excel_session, native_binary
-from toolbox_native_domain import invoke
-PROJECT = ROOT / "广东运行日报PDF解析/gd_pdf_tool"
+from shared.native.excel import excel_session, native_binary
+from shared.native.domain import invoke
+PROJECT = ROOT / "modules/reports/daily_pdf_parser/gd_pdf_tool"
 
 
 def build(folder):
     pages = []
-    font = ImageFont.truetype(str(ROOT / "风力预测截图/fonts/NotoSerifSC.ttf"), size=48)
+    font = ImageFont.truetype(str(ROOT / "modules/collectors/wind_forecast/fonts/NotoSerifSC.ttf"), size=48)
     for index in range(3):
         image = Image.new("RGB", (1200, 600), "white")
         draw = ImageDraw.Draw(image)

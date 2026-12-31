@@ -319,7 +319,7 @@ pub fn command(args: &[String]) -> Result<()> {
     metadata(payload)?;
     metadata(home)?;
     let manifest = read(&safe(payload, "manifest.json")?)?;
-    if manifest["layout"] != 2
+    if manifest["layout"] != 3
         || manifest["version"] != env!("CARGO_PKG_VERSION")
         || manifest["target"] != "x86_64-pc-windows-msvc"
     {

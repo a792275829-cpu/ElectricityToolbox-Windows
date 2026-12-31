@@ -168,7 +168,7 @@ pub(super) fn backend(cfg: &Config) -> Option<PathBuf> {
         let p = resolve(cfg, &expand(&s));
         return p.is_file().then_some(p);
     }
-    ["native/price-xlsx/target/release", "500kV断面分析/bin"]
+    ["native/price-xlsx/target/release", "modules/analysis/section_analysis/bin"]
         .into_iter()
         .map(|dir| cfg.code_root.join(dir).join("toolbox-price-xlsx.exe"))
         .find(|p| p.is_file())

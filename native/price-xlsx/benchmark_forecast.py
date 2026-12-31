@@ -25,12 +25,12 @@ from openpyxl import load_workbook
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "广东电价预测"
+PROJECT = ROOT / "modules/analysis/guangdong_price"
 EXE = "toolbox-price-xlsx.exe"
 sys.path.insert(0, str(ROOT))
-import toolbox_calendar
-from toolbox_native_excel import excel_session, native_binary
-from toolbox_native_domain import invoke
+from shared.common import calendar as toolbox_calendar
+from shared.native.excel import excel_session, native_binary
+from shared.native.domain import invoke
 
 
 def snapshot(directory):
@@ -38,10 +38,10 @@ def snapshot(directory):
     shutil.copytree(PROJECT / "gd_price_forecast", directory / "gd_price_forecast",
                     ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(PROJECT / "train_d1_forecast.py", directory)
-    shutil.copy2(ROOT / "上网电量抓取/export_online_energy.py", directory)
-    shutil.copy2(ROOT / "风力预测截图/wind_forecast_screenshot.py", directory)
-    shutil.copy2(ROOT / "广东运行日报PDF解析/gd_pdf_tool/parser.py", directory)
-    shutil.copy2(ROOT / "每日生产经营情况汇报自动生成工具/scripts/generate_red_marked_report.py", directory)
+    shutil.copy2(ROOT / "modules/collectors/online_energy/export_online_energy.py", directory)
+    shutil.copy2(ROOT / "modules/collectors/wind_forecast/wind_forecast_screenshot.py", directory)
+    shutil.copy2(ROOT / "modules/reports/daily_pdf_parser/gd_pdf_tool/parser.py", directory)
+    shutil.copy2(ROOT / "modules/reports/daily_report/scripts/generate_red_marked_report.py", directory)
     shutil.copy2(native_binary(), directory / EXE)
 
 

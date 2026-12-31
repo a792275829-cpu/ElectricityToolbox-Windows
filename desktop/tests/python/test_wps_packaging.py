@@ -10,15 +10,15 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / '电力工具箱'), str(ROOT / 'packaging/tauri')]
+sys.path[:0] = [str(ROOT), str(ROOT / 'core'), str(ROOT / 'packaging/common')]
 import prepare_payload
 import prepare_workspace
 from toolbox.runtime import load_module
-import toolbox_credentials
+from shared.auth import credentials as toolbox_credentials
 
-SEED = Path('wps自动/wps_excel_to_kdocs_config.defaults.json')
-UPLOAD_SEED = Path('电力工具脚本/private-data-uploader-tool/upload.config.defaults.json')
-RUNTIME_CONFIG = Path('wps自动/wps_excel_to_kdocs_config.json')
+SEED = Path('modules/upload/wps_writer/wps_excel_to_kdocs_config.defaults.json')
+UPLOAD_SEED = Path('modules/upload/private_batch_upload/upload.config.defaults.json')
+RUNTIME_CONFIG = Path('modules/upload/wps_writer/wps_excel_to_kdocs_config.json')
 TOOLBOX_TEST_TAGS = ()
 
 
@@ -54,11 +54,11 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
         self.assertTrue(prepare_payload.runtime_source(SEED))
         self.assertFalse(prepare_payload.runtime_source(RUNTIME_CONFIG))
         for name in ('wps-browser-profile/Default/Cookies', 'wps-chrome.pid', 'wps-chrome-state.json'):
-            self.assertFalse(prepare_payload.runtime_source(Path('wps自动') / name))
+            self.assertFalse(prepare_payload.runtime_source(Path('modules/upload/wps_writer') / name))
         self.assertEqual(len(self.seed['configs']), 3)
         self.assertEqual(sum(len(item['regions']) for item in self.seed['configs']), 39)
         self.assertTrue(self.seed['overwrite'])
-        self.assertTrue(prepare_payload.runtime_source(Path('wps自动/wps_operations.py')))
+        self.assertTrue(prepare_payload.runtime_source(Path('modules/upload/wps_writer/wps_operations.py')))
         self.assertEqual(self.seed['recent_urls'], [])
         self.assertEqual(set(self.seed), {'overwrite', 'recent_urls', 'browser_mode', 'cdp_url', 'configs'})
         for config in self.seed['configs']:
@@ -87,12 +87,12 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
         self.assertFalse(any((self.root / 'user').rglob('wps-browser-profile')))
 
     def test_source_mode_uses_defaults_without_writing_over_user_settings(self):
-        module = load_module('wps_defaults_packaging_test', ROOT / 'wps自动/wps_operations.py')
+        module = load_module('wps_defaults_packaging_test', ROOT / 'modules/upload/wps_writer/wps_operations.py')
         runtime = self.root / 'local/wps_excel_to_kdocs_config.json'
         with mock.patch.object(module, 'CONFIG_PATH', runtime):
             self.assertEqual(module.load_config(), self.seed)
             self.assertFalse(runtime.exists())
-            runtime.parent.mkdir()
+            runtime.parent.mkdir(parents=True, exist_ok=True)
             runtime.write_text('{"configs":[]}')
             self.assertEqual(module.load_config(), {'configs': []})
             runtime.write_text('invalid json')
@@ -101,7 +101,7 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
             self.assertEqual(runtime.read_text(), 'invalid json')
 
     def test_corrupt_configuration_cannot_be_read_or_overwritten(self):
-        from wps自动 import wps_operations as module
+        from modules.upload.wps_writer import wps_operations as module
 
         runtime = self.root / 'settings.json'
         with mock.patch.object(module, 'CONFIG_PATH', runtime):
@@ -116,10 +116,10 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
                     self.assertEqual(runtime.read_bytes(), payload)
 
     def test_unreadable_configuration_does_not_fall_back_to_defaults(self):
-        from wps自动 import wps_operations as module
+        from modules.upload.wps_writer import wps_operations as module
 
         runtime = self.root / 'settings.json'
-        runtime.mkdir()
+        runtime.mkdir(parents=True, exist_ok=True)
         with mock.patch.object(module, 'CONFIG_PATH', runtime):
             with self.assertRaisesRegex(module.WpsConfigError, '无法读取'):
                 module.load_config()
@@ -128,7 +128,7 @@ class WpsPackagedConfigurationTests(unittest.TestCase):
         self.assertTrue(runtime.is_dir())
 
     def test_atomic_replace_failure_preserves_config_and_cleans_up(self):
-        from wps自动 import wps_operations as module
+        from modules.upload.wps_writer import wps_operations as module
 
         runtime = self.root / 'settings.json'
         original = b'{"configs":[]}'

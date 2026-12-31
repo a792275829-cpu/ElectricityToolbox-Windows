@@ -23,7 +23,7 @@ ALLOWED_DOCS_FILES = {
 }
 ALLOWED_INFRA_DOCS = {
     "desktop/assets/README.md",
-    "packaging/tauri/release_notes.md",
+    "packaging/common/release_notes.md",
 }
 ALLOWED_SKILL_DOCS = {
     ".agents/skills/visual-verification/SKILL.md",
@@ -35,8 +35,8 @@ FORBIDDEN_ARCHIVE_DIRS = (
     "docs/releases",
     "docs/reviews",
     "docs/superpowers",
-    "电力工具箱/docs",
-    "500kV断面分析/docs",
+    "core/docs",
+    "modules/analysis/section_analysis/docs",
     "说明文档",
 )
 
@@ -98,7 +98,7 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         )
 
     def test_project_structure_covers_all_catalog_tool_ids(self):
-        catalog_text = (ROOT / "电力工具箱/toolbox/tool_metadata.py").read_text(encoding="utf-8")
+        catalog_text = (ROOT / "core/toolbox/tool_metadata.py").read_text(encoding="utf-8")
         tool_ids = re.findall(r'ToolMetadata\(\s*"([^"]+)"', catalog_text)
         self.assertEqual(len(tool_ids), 17)
         self.assertEqual(len(set(tool_ids)), 17)
@@ -184,7 +184,7 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         for name, version in pins:
             with self.subTest(dependency=name):
                 self.assertEqual(locked[name.lower()], version)
-        package = ROOT / "电力工具脚本/private-data-uploader-tool/package.json"
+        package = ROOT / "modules/upload/private_batch_upload/package.json"
         playwright = json.loads(package.read_text(encoding="utf-8"))["dependencies"]["playwright"]
         self.assertEqual(playwright, locked["playwright"])
 
@@ -197,15 +197,15 @@ class MaintenanceDocumentationTests(unittest.TestCase):
             text=True,
             encoding="utf-8",
         ).splitlines()
-        bad_root_py = [name for name in tracked if "/" not in name and not name.startswith("toolbox_")]
+        bad_root_py = [name for name in tracked if "/" not in name and (ROOT / name).is_file()]
         self.assertEqual(
             bad_root_py,
             [],
-            f"根目录共享 Python 模块必须以 toolbox_ 开头，否则安装版载荷（packaging/tauri/prepare_payload.py）会漏收：{bad_root_py}",
+            f"仓库根目录禁止散落 .py 文件，共享模块必须放在 shared/ 下：{bad_root_py}",
         )
 
         payload_spec = importlib.util.spec_from_file_location(
-            "prepare_payload_guardrail", ROOT / "packaging/tauri/prepare_payload.py"
+            "prepare_payload_guardrail", ROOT / "packaging/common/prepare_payload.py"
         )
         payload_mod = importlib.util.module_from_spec(payload_spec)
         assert payload_spec.loader is not None
@@ -216,7 +216,7 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         self.assertEqual(
             missing_dirs,
             [],
-            f"packaging/tauri/prepare_payload.py 的 MODULE_DIRECTORIES 包含不存在的目录：{missing_dirs}",
+            f"packaging/common/prepare_payload.py 的 MODULE_DIRECTORIES 包含不存在的目录：{missing_dirs}",
         )
 
         structure_text = (ROOT / "docs/project-structure.md").read_text(encoding="utf-8")

@@ -83,7 +83,12 @@ pub fn form(cfg: &Config, template: &Value, prefs: &Value, today: Date) -> Resul
             "@today" => json!(today.to_string()),
             "@tomorrow" => json!(today.succ_opt().unwrap().to_string()),
             "@yesterday" => json!(today.pred_opt().unwrap().to_string()),
-            "@topology" => json!(cfg.workspace.join("500kV断面分析").join("500kV节点拓扑.md")),
+            "@topology" => json!(cfg
+            .workspace
+            .join("modules")
+            .join("analysis")
+            .join("section_analysis")
+            .join("node_topology.md")),
             "@review" => json!(review(today)),
             _ if s.starts_with("@annual:") => json!(annual(&s[8..], today.year(), prefs)?),
             _ if s.starts_with("@home/") => json!(home().join(s[6..].replace('/', r"\"))),

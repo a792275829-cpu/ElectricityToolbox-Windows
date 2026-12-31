@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parents[1]), str(HERE.parents[1] / "电力工具箱")]
+sys.path[:0] = [str(HERE.parents[1]), str(HERE.parents[1] / "core")]
 from toolbox import service_catalog
 
 

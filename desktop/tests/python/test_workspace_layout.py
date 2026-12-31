@@ -11,10 +11,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / "packaging/tauri")]
+sys.path[:0] = [str(ROOT), str(ROOT / "packaging/common")]
 import workspace_layout as layout
 import prepare_workspace as installer
-from toolbox_storage import data_path
+from shared.common.storage import data_path
 
 
 class LayoutTests(unittest.TestCase):
@@ -63,7 +63,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_migration_separates_sources_data_samples_and_rewrites_only_internal_paths(self):
         result = layout.initialize(self.home)
-        self.assertEqual(result["version"], 2)
+        self.assertEqual(result["version"], 3)
         self.assertEqual((self.home / "app/模块/tool.py").read_text(), "source")
         for name in ("模块/.browser-profile/Default/Cookies", "模块/输出/数据.xlsx", ".toolbox/qingneng/config.json"):
             self.assertEqual((self.home / "data" / name).read_text(), self.files[name])
@@ -71,7 +71,7 @@ class LayoutTests(unittest.TestCase):
         config = json.loads((self.home / "data/模块/config.json").read_text())
         self.assertEqual(config["outputDir"], str(self.home / "data/模块/输出"))
         self.assertEqual(config["external"], "/external/workbook.xlsx")
-        settings = json.loads((self.home / "data/电力工具箱/file_dialog_settings.json").read_text())
+        settings = json.loads((self.home / "data/core/file_dialog_settings.json").read_text())
         self.assertEqual(settings["common_directory"], str(self.home / "samples"))
         self.assertEqual((self.home / "backups/layout-v1-configs/data/模块/config.json").read_text(), self.files["模块/config.json"])
         self.assertFalse(self.old.exists())
@@ -166,7 +166,7 @@ class LayoutTests(unittest.TestCase):
         bootstrap = payload / "bootstrap"
         bootstrap.mkdir()
         for name in ("prepare_workspace.py", "workspace_layout.py"):
-            shutil.copy2(ROOT / "packaging/tauri" / name, bootstrap / name)
+            shutil.copy2(ROOT / "packaging/common" / name, bootstrap / name)
         layout.write_json(payload / "manifest.json", {"build": "v2", "files": {
             "模块/tool.py": installer.digest(payload / "app/模块/tool.py")}, "defaults": []})
         command = [sys.executable, "-I", "-B", str(bootstrap / "prepare_workspace.py"),
@@ -203,7 +203,7 @@ class StoragePathTests(unittest.TestCase):
         import shutil
         if not shutil.which("node"):
             self.skipTest("Node unavailable")
-        module = ROOT / "电力工具脚本/private-data-uploader-tool/scripts/storage-paths.mjs"
+        module = ROOT / "modules/upload/private_batch_upload/scripts/storage-paths.mjs"
         env = {**os.environ, "TOOLBOX_CODE_ROOT": str(ROOT), "TOOLBOX_DATA_ROOT": str(ROOT / ".toolbox/test-data")}
         path = ROOT / ".toolbox/qingneng/config.json"
         result = subprocess.run([shutil.which("node"), "--input-type=module", "-e",
@@ -213,15 +213,15 @@ class StoragePathTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), str(data_path(path)))
 
     def test_payload_only_contains_runtime_sources_and_required_assets(self):
-        spec = importlib.util.spec_from_file_location("payload_layout_test", ROOT / "packaging/tauri/prepare_payload.py")
+        spec = importlib.util.spec_from_file_location("payload_layout_test", ROOT / "packaging/common/prepare_payload.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        for name in ("desktop/python/service_bridge.py", "desktop/python/gpui_update.py", "toolbox_storage.py", "风力预测截图/fonts/NotoSerifSC.ttf",
-                     "每日生产经营情况汇报自动生成工具/模板/每日生产经营情况汇报（自动）.docx", "500kV断面分析/500kV节点拓扑.md"):
+        for name in ("desktop/python/service_bridge.py", "desktop/python/gpui_update.py", "shared/common/storage.py", "modules/collectors/wind_forecast/fonts/NotoSerifSC.ttf",
+                     "modules/reports/daily_report/templates/daily_production_report.docx", "modules/analysis/section_analysis/node_topology.md"):
             self.assertTrue(module.runtime_source(Path(name)), name)
-        for name in ("desktop/tests/python/test_desktop.py", "desktop/src/App.tsx", "packaging/tauri/prepare_payload.py",
-                     ".github/workflows/windows-desktop.yml", "电力工具箱/tests/test_toolbox.py", "上网电量抓取/config.json",
-                     "上网电量抓取/auth_state.json", "测试样例/输入.xlsx", "00_启动/电力工具箱.command"):
+        for name in ("desktop/tests/python/test_desktop.py", "desktop/src/App.tsx", "packaging/common/prepare_payload.py",
+                     ".github/workflows/windows-desktop.yml", "core/tests/test_toolbox.py", "modules/collectors/online_energy/config.json",
+                     "modules/collectors/online_energy/auth_state.json", "测试样例/输入.xlsx", "scripts/start_windows.cmd"):
             self.assertFalse(module.runtime_source(Path(name)), name)
 
 

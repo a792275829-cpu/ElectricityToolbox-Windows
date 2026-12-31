@@ -18,7 +18,7 @@ def load(name, relative):
 
 
 source = load('release_source_tests', 'tools/release_source.py')
-support = load('release_build_support_tests', 'packaging/tauri/build_support.py')
+support = load('release_build_support_tests', 'packaging/common/build_support.py')
 
 
 class ReleaseSourceTests(unittest.TestCase):

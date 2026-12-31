@@ -11,7 +11,7 @@ description: Enforce workbook copy safety, post-write readback verification, Rus
 
 - **精确契约**：中文字段名、日期口径（`D`/`D-1`/`D-2`）、工作表名、单元格范围、字段顺序与输出文件名严禁猜测或擅自改写，优先按标签/日期/表头定位。
 - **副本验证**：默认绝不覆盖用户原始工作簿；实验和回归必须使用副本或指定输出路径。
-- **独立登录态**：`上网电量抓取`、`市场表更新`、`集团每日上传`、`wps自动` 的 `auth_state.json`、锁文件与 `.browser-profile/` 必须各自独立，禁止合并复用，退出后不得遗留锁文件。
+- **独立登录态**：`modules/collectors/online_energy`、`modules/collectors/market_table`、`modules/upload/group_upload`、`modules/upload/wps_writer` 的 `auth_state.json`、锁文件与 `.browser-profile/` 必须各自独立，禁止合并复用，退出后不得遗留锁文件。
 
 ## 2. 写后回读验收（不可跳过）
 

@@ -8,14 +8,14 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / '电力工具箱')]
+sys.path[:0] = [str(ROOT), str(ROOT / 'core')]
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows kernel integration')
 class WindowsPlatformTests(unittest.TestCase):
     def test_frame_metrics_include_both_borders(self):
         import ctypes
-        from toolbox_platform import windows_frame_metrics
+        from shared.common.platform import windows_frame_metrics
 
         metrics = {4: 22, 32: 5, 33: 6, 92: 2}
         with patch.object(ctypes.windll.user32, "GetSystemMetrics", side_effect=metrics.__getitem__):
@@ -23,7 +23,7 @@ class WindowsPlatformTests(unittest.TestCase):
 
     def test_output_mutex_falls_back_only_on_access_denied(self):
         import ctypes
-        from toolbox_platform import directory_lock
+        from shared.common.platform import directory_lock
 
         with patch.object(ctypes, "WinDLL") as win_dll:
             kernel = win_dll.return_value
@@ -61,7 +61,7 @@ class WindowsPlatformTests(unittest.TestCase):
         self.assertIsNone(runner.active_process)
 
     def test_windows_ocr_reads_chinese_labels_with_normalized_boxes(self):
-        sys.path.insert(0, str(ROOT / '广东运行日报PDF解析'))
+        sys.path.insert(0, str(ROOT / 'modules/reports/daily_pdf_parser'))
         from gd_pdf_tool.image_labels import recognize_image_labels
         from PIL import Image, ImageDraw, ImageFont
         with tempfile.TemporaryDirectory() as folder:
@@ -82,7 +82,7 @@ class WindowsPlatformTests(unittest.TestCase):
                 self.assertTrue(0 <= label['box']['origin']['y'] <= 1)
 
     def test_pid_probe_does_not_terminate_running_process(self):
-        from toolbox_platform import process_is_alive
+        from shared.common.platform import process_is_alive
         child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'])
         try:
             self.assertTrue(process_is_alive(child.pid))
@@ -96,7 +96,7 @@ class WindowsPlatformTests(unittest.TestCase):
                 child.wait()
 
     def test_platform_termination_closes_only_the_requested_tree(self):
-        from toolbox_platform import hidden_process_options, terminate_windows_process
+        from shared.common.platform import hidden_process_options, terminate_windows_process
 
         child = subprocess.Popen(
             [sys.executable, '-c', 'import time;time.sleep(30)'],
@@ -121,10 +121,10 @@ class WindowsPlatformTests(unittest.TestCase):
             updater.check()
 
     def test_native_exe_is_discovered(self):
-        import toolbox_native_excel as excel
+        from shared.native import excel as excel
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            binary = root / '500kV断面分析/bin/toolbox-price-xlsx.exe'
+            binary = root / 'modules/analysis/section_analysis/bin/toolbox-price-xlsx.exe'
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b'test')
             with patch.object(excel, 'ROOT', root):
@@ -132,11 +132,11 @@ class WindowsPlatformTests(unittest.TestCase):
 
     def test_output_lock_excludes_other_process_and_releases_on_exit(self):
         # Importing the old implementation fails on Windows (fcntl).
-        from toolbox_workbook_commit import workbook_commit_lock
+        from shared.excel.workbook_commit import workbook_commit_lock
         with tempfile.TemporaryDirectory(prefix='中文 空格 ') as tmp:
             target = Path(tmp) / '表.xlsx'
             script = (
-                'from pathlib import Path; from toolbox_workbook_commit import workbook_commit_lock; '
+                'from pathlib import Path; from shared.excel.workbook_commit import workbook_commit_lock; '
                 f'\nwith workbook_commit_lock([Path({str(target)!r})]):\n    print("locked")'
             )
             with workbook_commit_lock([target]):
@@ -152,7 +152,7 @@ class WindowsPlatformTests(unittest.TestCase):
         script = '''
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path.cwd() / '电力工具箱'))
+sys.path.insert(0, str(Path.cwd() / 'core'))
 from toolbox.tasks import ProcessRunner, CancellationToken
 lines=[]
 ProcessRunner().run([sys.executable, '-u', '-c', "import sys; sys.stdout.buffer.write(('中文日志'+chr(13)+chr(10)+'末行').encode('utf-8'))"], cwd=Path.cwd(), env=None, token=CancellationToken(), on_output=lines.append)
@@ -166,7 +166,7 @@ assert lines == ['中文日志\\n', '末行'], repr(lines)
         script = '''
 import sys, threading, time, os, ctypes
 from pathlib import Path
-sys.path.insert(0, str(Path.cwd() / '电力工具箱'))
+sys.path.insert(0, str(Path.cwd() / 'core'))
 from toolbox.tasks import ProcessRunner, CancellationToken, TaskCancelled
 from toolbox.tasks import windows_process
 original_job = windows_process.ProcessJob
@@ -202,14 +202,14 @@ if h:
 
     def test_persistent_browser_outlives_python_worker_but_other_children_are_reaped(self):
         from toolbox.tasks import ProcessRunner, CancellationToken, TaskCancelled
-        from toolbox_platform import process_is_alive, hidden_process_options
+        from shared.common.platform import process_is_alive, hidden_process_options
         for cancel in (False, True):
             with self.subTest(cancel=cancel):
                 token = CancellationToken()
                 pids = []
                 code = '''
 import json, subprocess, sys, time
-from toolbox_platform import detached_browser_process_options
+from shared.common.platform import detached_browser_process_options
 stdio = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 ordinary = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'], **stdio)
 browser = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'], **stdio, **detached_browser_process_options())

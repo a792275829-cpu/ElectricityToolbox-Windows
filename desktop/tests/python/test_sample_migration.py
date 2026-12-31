@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location("sample_migration", ROOT / "packaging/tauri/migrate_samples.py")
+spec = importlib.util.spec_from_file_location("sample_migration", ROOT / "packaging/common/migrate_samples.py")
 samples = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(samples)
 

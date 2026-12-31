@@ -14,10 +14,10 @@ from zipfile import ZipFile
 from pandas.testing import assert_frame_equal
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT/'电力工具箱'),str(ROOT/'电力工具脚本/电力交易分析工具')]
+sys.path[:0] = [str(ROOT), str(ROOT/'core'),str(ROOT/'modules/analysis/trade_analysis')]
 from toolbox.runtime import load_module
-import toolbox_native_excel as excel
-import toolbox_native_write as writer
+from shared.native import excel as excel
+from shared.native import write as writer
 
 
 def snapshot(path):
@@ -33,8 +33,8 @@ def snapshot(path):
 
 def run(args):
     os.environ['TOOLBOX_XLSX_BACKEND']='rust'
-    old_excel=load_module('old_excel_hotspots',args.baseline_dir/'toolbox_native_excel.py')
-    old_writer=load_module('old_writer_hotspots',args.baseline_dir/'toolbox_native_write.py')
+    old_excel=load_module('old_excel_hotspots',args.baseline_dir/'shared/native/excel.py')
+    old_writer=load_module('old_writer_hotspots',args.baseline_dir/'shared/native/write.py')
     old_binary=args.baseline_dir/'bin/toolbox-price-xlsx'
     old_excel.native_binary=lambda:old_binary
     old_writer.native_binary=lambda:old_binary

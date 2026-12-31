@@ -12,7 +12,7 @@ from unittest import mock
 from openpyxl import Workbook, load_workbook
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / "packaging/tauri")]
+sys.path[:0] = [str(ROOT), str(ROOT / "packaging/common")]
 import prepare_payload
 import prepare_workspace
 
@@ -103,12 +103,12 @@ class RuntimeDataPackagingTests(unittest.TestCase):
     def test_installed_group_upload_uses_bundled_template_with_separate_data_root(self):
         source = self.payload / "app"
         prepare_payload.build_support.export_source(source, predicate=prepare_payload.runtime_source)
-        relative = Path("集团每日上传/templates/省内数据模板.xlsx")
+        relative = Path("modules/upload/group_upload/templates/provincial_data_template.xlsx")
         self.assertIn(relative, prepare_payload.REQUIRED_RUNTIME_ASSETS)
         files = {p.relative_to(source).as_posix(): prepare_workspace.digest(p)
                  for p in source.rglob("*") if p.is_file()}
         (self.payload / "manifest.json").write_text(json.dumps({
-            "layout": 2, "version": "test", "build": "group-template-test", "files": files,
+            "layout": 3, "version": "test", "build": "group-template-test", "files": files,
         }))
         self.install()
         installed = self.base / "user/app"
@@ -117,9 +117,9 @@ class RuntimeDataPackagingTests(unittest.TestCase):
         result = subprocess.run([
             sys.executable, "-B", "-c",
             "import sys; from pathlib import Path; "
-            "sys.path[:0] = ['.', '电力工具箱']; "
+            "sys.path[:0] = ['.', 'core']; "
             "from toolbox.runtime import load_module; "
-            "m = load_module('installed_group_template_test', Path('集团每日上传/upload_daily_report.py')); "
+            "m = load_module('installed_group_template_test', Path('modules/upload/group_upload/upload_daily_report.py')); "
             "folder = Path(sys.argv[1]); folder.mkdir(parents=True, exist_ok=True); "
             "energy = folder / '广东-能销数据-20261023.xlsx'; energy.write_bytes(b'energy'); "
             "day, uploads = m.prepare_upload_files([energy]); "

@@ -23,8 +23,8 @@ description: Execute Windows packaging, isolated installer/patch acceptance, ver
 1. `git fetch origin main --tags`，整理 [CHANGELOG.md](../../../CHANGELOG.md) 的 `[Unreleased]`（保持最多 5 个已发布版本）。
 2. 版本同步与严格验证：
    ```powershell
-   .venv\Scripts\python.exe packaging/tauri/version.py set X.Y.Z --from-unreleased
-   .venv\Scripts\python.exe packaging/tauri/version.py check --tag vX.Y.Z --require-notes
+   .venv\Scripts\python.exe packaging/common/version.py set X.Y.Z --from-unreleased
+   .venv\Scripts\python.exe packaging/common/version.py check --tag vX.Y.Z --require-notes
    .venv\Scripts\python.exe tools/run_tests.py full --strict --compact
    Push-Location desktop/gpui; cargo test --locked; Pop-Location
    ```

@@ -14,10 +14,10 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
-from toolbox_platform import hidden_process_options, process_is_alive
+sys.path[:0] = [str(ROOT), str(ROOT / "core")]
+from shared.common.platform import hidden_process_options, process_is_alive
 
-SERVICE = Path(os.environ.get("TOOLBOX_SERVICE_BINARY", str(ROOT / "电力工具箱/bin" / ("toolbox-service.exe" if os.name == "nt" else "toolbox-service"))))
+SERVICE = Path(os.environ.get("TOOLBOX_SERVICE_BINARY", str(ROOT / "core/bin" / ("toolbox-service.exe" if os.name == "nt" else "toolbox-service"))))
 TOOLBOX_TEST_TAGS = ("gui",)
 
 
@@ -44,7 +44,7 @@ class InstalledRustTests(unittest.TestCase):
                 hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
             return hashes
         defaults = write("defaults", {"模块/config.json": "{}"})
-        self.manifest = dict(version=self.version, layout=2, target="x86_64-pc-windows-msvc",
+        self.manifest = dict(version=self.version, layout=3, target="x86_64-pc-windows-msvc",
                              build=build, files=write("app", files), defaults=list(defaults), default_hashes=defaults)
         self.save_manifest()
 
@@ -134,7 +134,7 @@ class InstalledRustTests(unittest.TestCase):
         previous.write_bytes(b'{"files":{}}')
         source, target = old / "config.json", self.home / "data/config.json"
         source.write_bytes(b"broken")
-        target.parent.mkdir()
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"user")
         self.prepare(False)
         self.assertEqual(target.read_bytes(), b"user")
@@ -205,8 +205,8 @@ class RustServiceTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="rust-service-中文 ")
         self.workspace = Path(self.directory.name)
-        self.script = self.workspace / "上网电量抓取/export_online_energy.py"
-        self.script.parent.mkdir()
+        self.script = self.workspace / "modules/collectors/online_energy/export_online_energy.py"
+        self.script.parent.mkdir(parents=True, exist_ok=True)
         self.script.write_text('print("中文任务日志",flush=True)\n', encoding="utf-8")
         environment = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
                        "TOOLBOX_DATA_ROOT": str(self.workspace), "TOOLBOX_CODE_ROOT": str(self.workspace)}
@@ -215,9 +215,7 @@ class RustServiceTests(unittest.TestCase):
         code_root = ROOT
         if self._testMethodName.startswith("test_wps_"):
             code_root = self.workspace
-            for path in ROOT.glob("toolbox_*.py"):
-                shutil.copy2(path, code_root)
-            for directory in ("desktop/python", "电力工具箱/toolbox"):
+            for directory in ("desktop/python", "core/toolbox", "shared"):
                 shutil.copytree(ROOT / directory, code_root / directory,
                                 ignore=shutil.ignore_patterns("__pycache__"))
         self.environment = environment
@@ -298,7 +296,7 @@ class RustServiceTests(unittest.TestCase):
         import socket
         # The local proxy accepts CONNECT but never opens a tunnel or sends a response.
         app = self.workspace / "app"
-        service = app / "电力工具箱/bin/toolbox-service.exe"
+        service = app / "core/bin/toolbox-service.exe"
         service.parent.mkdir(parents=True)
         shutil.copyfile(SERVICE, service)
         worker = app / "desktop/python/gpui_update.py"
@@ -405,11 +403,11 @@ class RustServiceTests(unittest.TestCase):
                      f"{year}年现货价格分析（{year}.10.5更新）-归湖",
                      f"现货统调市场出清、结算数据{year-1}"]:
             (annual / (name + ".xlsx")).touch()
-        for module, data in [("广东电价预测", dict(masterWorkbook="输入/自选总表.xlsx")),
-                             ("风力预测截图", dict(outputDir="截图")),
-                             ("上网电量抓取", dict(outputDir=str(self.workspace / "导出")))]:
+        for module, data in [("modules/analysis/guangdong_price", dict(masterWorkbook="输入/自选总表.xlsx")),
+                             ("modules/collectors/wind_forecast", dict(outputDir="截图")),
+                             ("modules/collectors/online_energy", dict(outputDir=str(self.workspace / "导出")))]:
             path = self.data / module / "config.json"
-            path.parent.mkdir()
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(len(self.compare_desktop("catalog")), 17)
         self.compare_desktop("ui.bootstrap")
@@ -421,13 +419,13 @@ class RustServiceTests(unittest.TestCase):
         self.compare_desktop("ui.date.normalize", value=20240229)
         self.assertEqual(self.call("tasks"), [])
         self.assertEqual(self.call("events")["events"], [])
-        self.assertFalse((self.workspace / "电力工具箱/file_dialog_settings.json").exists())
+        self.assertFalse((self.workspace / "core/file_dialog_settings.json").exists())
         self.assertEqual(self.call("health.startup")["version"], "1.2.3")
 
     def test_native_preferences_wps_and_restart_without_interpreter(self):
         self.native_only()
-        settings = self.data / "电力工具箱/file_dialog_settings.json"
-        settings.parent.mkdir()
+        settings = self.data / "core/file_dialog_settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text("broken", encoding="utf-8")
         self.call("ui.navigation.save", dict(tool_id="report"))
         with self.assertRaisesRegex(ValueError, "未知工具"):
@@ -482,15 +480,15 @@ class RustServiceTests(unittest.TestCase):
         self.compare_desktop("ui.daily.context", date="2026-1-1", files={"d": str(latest)})
         with self.assertRaisesRegex(ValueError, "文件名日期应为"):
             self.call("ui.daily.context", dict(date="2026-1-1", files={"d2": str(latest)}))
-        folder = self.workspace / "集团每日上传"
+        folder = self.workspace / "modules/upload/group_upload"
         (folder / "templates").mkdir(parents=True)
-        (folder / "templates/省内数据模板.xlsx").touch()
+        (folder / "templates/provincial_data_template.xlsx").touch()
         energy = folder / f"能销{today - timedelta(days=2)}.xls"
         energy.touch()
         self.compare_desktop("auto_match", tool_id="group-upload")
         identified = self.call("ui.group.inspect", dict(files=[str(energy)]))
         self.assertEqual(identified["files"], [str(energy.resolve())])
-        self.assertEqual(identified["_selection"], f"省内数据：省内数据模板.xlsx\n能销数据：{energy.name}")
+        self.assertEqual(identified["_selection"], f"省内数据：provincial_data_template.xlsx\n能销数据：{energy.name}")
         self.assertEqual(self.call("ui.bootstrap")["initial"]["group-upload"], identified)
 
     def test_native_preflight_compatibility_and_rejection_before_admission(self):
@@ -584,8 +582,8 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
         self.assertEqual(self.call("tasks"), [])
 
     def test_legacy_wps_config_read_only_and_write_confirmation(self):
-        path = self.workspace / "wps自动/wps_excel_to_kdocs_config.json"
-        path.parent.mkdir()
+        path = self.workspace / "modules/upload/wps_writer/wps_excel_to_kdocs_config.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
         legacy = dict(excel_path="source.xlsx", kdocs_url="https://example.invalid/sheet",
                       mappings=[dict(source_sheet="来源", source_range="A1:B2",
                                      target_sheet="目标", target_start="C2")])
@@ -814,8 +812,8 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
 
     def test_native_wps_legacy_grouping_and_invalid_ranges_preserve_source(self):
         self.native_only()
-        path = self.data / "wps自动/wps_excel_to_kdocs_config.json"
-        path.parent.mkdir()
+        path = self.data / "modules/upload/wps_writer/wps_excel_to_kdocs_config.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
         mapping = dict(source_sheet="来源", source_range="$a$1:b2", target_sheet="目标", target_start="Z9")
         legacy = dict(excel_path="中文.xlsx", mappings=[
             mapping, dict(mapping, local_file="乙.xlsx", source_range="C3"),
@@ -835,7 +833,7 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
             self.assertEqual(path.read_bytes(), invalid_bytes)
 
     def test_native_wps_transfer_strips_locations_and_requires_overwrite(self):
-        from toolbox_wps_config import build_config_export, runtime_config_from_export_payload
+        from shared.wps.config import build_config_export, runtime_config_from_export_payload
         self.native_only()
         path = self.home / "模板.json"
         doc = dict(name="模板", local_file="private.xlsx", source_type="kdocs", source_url="source",
@@ -864,12 +862,12 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
         self.native_only()
         def status(mode):
             return self.call("ui.wps.login_status", dict(config=json.dumps(dict(browser_mode=mode))))
-        (self.data / "上网电量抓取/.browser-profile").mkdir(parents=True)
-        (self.data / "wps自动/wps-browser-profile").mkdir(parents=True)
+        (self.data / "modules/collectors/online_energy/.browser-profile").mkdir(parents=True)
+        (self.data / "modules/upload/wps_writer/wps-browser-profile").mkdir(parents=True)
         self.assertEqual(status("managed_cdp"), dict(state="logged_out", message="本机尚未登录，请点击“登录 WPS”。"))
         with self.assertRaisesRegex(ValueError, "业务适配进程"):
             status("cdp")
-        (self.data / "wps自动/wps-auth-state.json").write_text('{"schema":"wps_auth_state","cookies":[]}', encoding="utf-8")
+        (self.data / "modules/upload/wps_writer/wps-auth-state.json").write_text('{"schema":"wps_auth_state","cookies":[]}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "业务适配进程"):
             status("managed_cdp")
         self.assertEqual(list(self.data.rglob("*.lock")), [])
@@ -880,7 +878,7 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
         paths = [Path(self.call("ui.logs.save", params)) for _ in range(2)]
         self.assertNotEqual(*paths)
         for path in paths:
-            self.assertTrue(path.parent.samefile(self.data / "电力工具箱/logs/report"))
+            self.assertTrue(path.parent.samefile(self.data / "core/logs/report"))
             self.assertEqual(path.read_text("utf-8"), "输出\npassword=[已隐藏]\nhttps://example.invalid/?[参数已隐藏]")
         with self.assertRaisesRegex(ValueError, "未知工具"):
             self.call("ui.logs.save", dict(params, tool_id="../other"))
@@ -1238,7 +1236,7 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
             "import sys\n"
             f"sys.path.insert(0, {str(ROOT)!r})\n"
             "from openpyxl import Workbook\n"
-            "from toolbox_task_output import record_task_output\n"
+            "from shared.common.task_output import record_task_output\n"
             "print('无数据：这是与业务状态无关的测试文字')\n"
             "book = Workbook()\nbook.active['A1'] = 0.125\nbook.active['A1'].number_format = '0.0%'\n"
             f"book.save({str(output)!r})\nbook.close()\n"
@@ -1271,9 +1269,9 @@ console.log(JSON.stringify({token:'b'.repeat(64), count:1, previous:[1], changed
         workbook.active['A1'] = 42
         workbook.save(source_file)
         workbook.close()
-        target = self.workspace / 'wps自动/wps_operations.py'
-        target.parent.mkdir()
-        source = (ROOT / 'wps自动/wps_operations.py').read_text(encoding='utf-8')
+        target = self.workspace / 'modules/upload/wps_writer/wps_operations.py'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source = (ROOT / 'modules/upload/wps_writer/wps_operations.py').read_text(encoding='utf-8')
         # Use production writing/readback, registry and owned worker processes.
         # Only browser connection and the WPS endpoint use isolated fixtures.
         source += '''
@@ -1423,8 +1421,8 @@ def open_browser_context(playwright, *args, **kwargs):
             self.script.write_text(
                 "import os,sys\n"
                 f"sys.path.insert(0, {str(ROOT)!r})\n"
-                "from toolbox_qingneng_login import LoginError\n"
-                "from toolbox_cli_login import emit_login_error\n"
+                "from shared.auth.qingneng_login import LoginError\n"
+                "from shared.auth.cli_login import emit_login_error\n"
                 "assert os.environ.get('TOOLBOX_CLI_PROTOCOL') == '1'\n"
                 f"error=LoginError({kind!r}, 'review-login-failure password=synthetic-secret')\n"
                 f"emit_login_error(error)\nsys.exit({exit_code})\n", encoding="utf-8")
@@ -1465,7 +1463,7 @@ def open_browser_context(playwright, *args, **kwargs):
 import os, time, sys
 from pathlib import Path
 sys.path.insert(0, {str(ROOT)!r})
-from toolbox_cancellation import checkpoint
+from shared.common.cancellation import checkpoint
 home = Path({str(home)!r})
 name = {name!r}
 (home / name).touch()
@@ -1542,8 +1540,8 @@ for _ in range(1000):
                         self.stop()
 
     def test_workbook_update_accepts_cancellation_and_keeps_original(self):
-        target = self.workspace / "市场表更新/update_market_table.py"
-        target.parent.mkdir()
+        target = self.workspace / "modules/collectors/market_table/update_market_table.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
             "import os, time\nfrom pathlib import Path\n"
             "cancel = Path(os.environ['TOOLBOX_TASK_CANCEL_FILE'])\n"
@@ -1596,7 +1594,7 @@ for _ in range(1000):
     def test_wps_login_auto_saves_cookies_closes_window_and_checks_status_over_http(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
-        from toolbox_platform import find_windows_browser
+        from shared.common.platform import find_windows_browser
         browser = find_windows_browser()
         if browser is None:
             self.skipTest("Microsoft Edge or Google Chrome is required")
@@ -1630,12 +1628,12 @@ for _ in range(1000):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f'http://127.0.0.1:{server.server_port}'
-        target = self.workspace / 'wps自动/wps_operations.py'
-        target.parent.mkdir()
+        target = self.workspace / 'modules/upload/wps_writer/wps_operations.py'
+        target.parent.mkdir(parents=True, exist_ok=True)
         legacy_profile = target.parent / 'wps-browser-profile'
         legacy_profile.mkdir()
         (legacy_profile / 'legacy.dat').write_text('old', encoding='utf-8')
-        source = (ROOT / 'wps自动/wps_operations.py').read_text(encoding='utf-8')
+        source = (ROOT / 'modules/upload/wps_writer/wps_operations.py').read_text(encoding='utf-8')
         source += (
             f'\nWPS_LOGIN_STATUS_URL = {base + "/status"!r}\n'
             f'WPS_AUTH_COOKIE_DOMAINS = ("kdocs.cn", "wps.cn", "127.0.0.1", "localhost")\n'
@@ -1672,8 +1670,8 @@ for _ in range(1000):
 
     def test_host_disconnect_waits_for_cooperative_write(self):
         marker = self.workspace / "completed.txt"
-        target = self.workspace / "市场表更新/update_market_table.py"
-        target.parent.mkdir()
+        target = self.workspace / "modules/collectors/market_table/update_market_table.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(f'import time\nfrom pathlib import Path\ntime.sleep(.5)\nPath({str(marker)!r}).write_text("complete")\n', encoding="utf-8")
         workbook = self.workspace / "市场.xlsx"
         workbook.touch()

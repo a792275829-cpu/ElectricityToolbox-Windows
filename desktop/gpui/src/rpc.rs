@@ -34,7 +34,7 @@ pub fn service_command(paths: &ToolPaths) -> Result<Command, String> {
             command
         }
         Ok("rust" | "") | Err(std::env::VarError::NotPresent) => {
-            let mut binary = root.join("电力工具箱/bin/toolbox-service.exe");
+            let mut binary = root.join("core/bin/toolbox-service.exe");
             if paths.installed.is_none() {
                 if let Some(path) = std::env::var_os("TOOLBOX_SOURCE_SERVICE") {
                     binary = path.into();

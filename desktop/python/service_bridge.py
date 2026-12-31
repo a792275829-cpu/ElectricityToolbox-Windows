@@ -11,11 +11,11 @@ from dataclasses import asdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "电力工具箱")]
+sys.path[:0] = [str(ROOT), str(ROOT / "core")]
 from toolbox.service import ToolboxService
 from toolbox.tasks import TaskEvent, TaskEventKind
 from toolbox.tasks.errors import error_detail
-from toolbox_redaction import redact
+from shared.common.redaction import redact
 
 READ_ONLY_IO = frozenset({
     "ui.local.sheets", "ui.diagnostics", "ui.group.inspect", "ui.daily.date", "ui.daily.context",

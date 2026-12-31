@@ -48,7 +48,7 @@ def receive(commands, cancel, expected):
 
 def native_download(version, directory, mode, cancel):
     """Only the bundled Rust service resolves releases and fetches assets."""
-    service = Path(__file__).resolve().parents[2] / '电力工具箱/bin/toolbox-service.exe'
+    service = Path(__file__).resolve().parents[2] / 'core/bin/toolbox-service.exe'
     if cancel.is_set():
         raise Cancelled('已取消更新。')
     with subprocess.Popen([service, '--windows-update-download', version, directory, mode],

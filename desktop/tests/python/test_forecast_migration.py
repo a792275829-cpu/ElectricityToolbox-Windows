@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location("migrate_forecast_data", ROOT / "packaging/tauri/migrate_forecast_data.py")
+spec = importlib.util.spec_from_file_location("migrate_forecast_data", ROOT / "packaging/common/migrate_forecast_data.py")
 migration = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(migration)
 
@@ -20,13 +20,13 @@ class ForecastMigrationTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.source = Path(self.temporary.name) / "original"
         self.target = Path(self.temporary.name) / "native"
-        self.source_module = self.source / "广东电价预测"
-        self.target_module = self.target / "广东电价预测"
+        self.source_module = self.source / "modules/analysis/guangdong_price"
+        self.target_module = self.target / "modules/analysis/guangdong_price"
         for module in (self.source_module, self.target_module):
             (module / "gd_price_forecast").mkdir(parents=True)
-            shutil.copyfile(ROOT / "广东电价预测/gd_price_forecast/paths.py", module / "gd_price_forecast/paths.py")
+            shutil.copyfile(ROOT / "modules/analysis/guangdong_price/gd_price_forecast/paths.py", module / "gd_price_forecast/paths.py")
         self.master = self.source_module / "自选历史/业务总表.xlsx"
-        self.master.parent.mkdir()
+        self.master.parent.mkdir(parents=True, exist_ok=True)
         self.master.write_bytes(b"original-workbook-byte-content")
         (self.source_module / "config.json").write_text(json.dumps({"masterWorkbook": str(self.master)}))
         self.config = self.target_module / "config.json"
@@ -48,7 +48,7 @@ class ForecastMigrationTests(unittest.TestCase):
 
     def test_existing_different_data_is_preserved_without_config_change(self):
         dest = self.target_module / "输出/业务总表.xlsx"
-        dest.parent.mkdir()
+        dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"new-user-data")
         previous = self.config.read_bytes()
         with self.assertRaises(FileExistsError):
@@ -58,7 +58,7 @@ class ForecastMigrationTests(unittest.TestCase):
 
     def test_optional_initial_workbook_is_copied(self):
         initial = self.source_module / "输入/广东数据初始总表.xlsx"
-        initial.parent.mkdir()
+        initial.parent.mkdir(parents=True, exist_ok=True)
         initial.write_bytes(b"initial-data")
         report = migration.migrate(self.source, self.target)
         self.assertTrue(report["initial_workbook_available"])

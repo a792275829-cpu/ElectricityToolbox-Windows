@@ -15,10 +15,10 @@ from unittest.mock import patch
 from openpyxl import Workbook, load_workbook
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / p) for p in ("", "电力工具箱", "电力工具箱/tests")]
+sys.path[:0] = [str(ROOT / p) for p in ("", "core", "core/tests")]
 from toolbox.runtime import load_module
-from toolbox_native_excel import excel_session
-import toolbox_native_workbook as native
+from shared.native.excel import excel_session
+from shared.native import workbook as native
 from test_transaction_info_update import TransactionInfoUpdateTests as Tx
 
 START = date(2026, 1, 1)
@@ -128,9 +128,9 @@ def trial(folder, kind, app, count, source):
 
 def run(folder, repeats):
     result = {}
-    for name, script in (("spot", "现货价格更新/update_spot_prices.py"),
-                         ("transaction", "交易系统信息更新/update_transaction_info.py"),
-                         ("market", "市场表更新/update_market_table.py")):
+    for name, script in (("spot", "modules/collectors/spot_price/update_spot_prices.py"),
+                         ("transaction", "modules/collectors/transaction_info/update_transaction_info.py"),
+                         ("market", "modules/collectors/market_table/update_market_table.py")):
         app = load_module("bench_" + name, ROOT / script)
         source = sample(folder, name, app)
         for count in (3, 7):

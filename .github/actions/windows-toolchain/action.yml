@@ -38,7 +38,7 @@ runs:
       with:
         node-version-file: .node-version
         cache: npm
-        cache-dependency-path: 电力工具脚本/private-data-uploader-tool/package-lock.json
+        cache-dependency-path: modules/upload/private_batch_upload/package-lock.json
     - name: Install pinned Rust toolchain
       if: inputs.full == 'true'
       shell: pwsh
@@ -76,7 +76,7 @@ runs:
     - name: Source launcher dependency and version smoke
       if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
-      run: ./start_source_test.ps1 -Smoke -Python (Get-Command python).Source
+      run: ./scripts/start_source_test.ps1 -Smoke -Python (Get-Command python).Source
     - name: Run GPUI desktop tests
       if: inputs.full == 'true' && inputs.run_tests == 'true'
       working-directory: desktop/gpui
@@ -88,12 +88,12 @@ runs:
     - run: cargo test --manifest-path native/price-xlsx/Cargo.toml --locked
       if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
-    - run: python packaging/tauri/version.py check --require-notes
+    - run: python packaging/common/version.py check --require-notes
       if: inputs.full == 'true' && inputs.run_tests == 'true'
       shell: pwsh
     - name: Install optional uploader dependencies
       if: inputs.full == 'true' && inputs.run_tests == 'true'
-      working-directory: 电力工具脚本/private-data-uploader-tool
+      working-directory: modules/upload/private_batch_upload
       shell: pwsh
       run: npm ci --ignore-scripts --no-audit --no-fund
     - name: Install pinned NSIS for real installer regressions

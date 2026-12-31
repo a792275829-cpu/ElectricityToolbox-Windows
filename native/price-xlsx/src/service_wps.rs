@@ -47,7 +47,9 @@ pub fn config(cfg: &Config, method: &str, p: &Value) -> Result<Value, String> {
     }
     let mut path = cfg
         .data_root()
-        .join("wps自动")
+        .join("modules")
+        .join("upload")
+        .join("wps_writer")
         .join("wps_excel_to_kdocs_config.json");
     if method == "wps.save" {
         if !p["config"]["configs"].is_array() {
@@ -58,7 +60,9 @@ pub fn config(cfg: &Config, method: &str, p: &Value) -> Result<Value, String> {
     if !path.is_file() {
         path = cfg
             .workspace
-            .join("wps自动")
+            .join("modules")
+        .join("upload")
+        .join("wps_writer")
             .join("wps_excel_to_kdocs_config.defaults.json")
     }
     normalize(&read(&path)?)
@@ -107,7 +111,13 @@ pub fn local_status(cfg: &Config, p: &Value) -> Result<Option<Value>, String> {
         normalize(&v)?
     };
     if settings["browser_mode"] != "cdp"
-        && !cfg.data_root().join("wps自动/wps-auth-state.json").is_file()
+        && !cfg
+            .data_root()
+            .join("modules")
+            .join("upload")
+            .join("wps_writer")
+            .join("wps-auth-state.json")
+            .is_file()
     {
         return Ok(Some(
             json!({"state":"logged_out","message":"本机尚未登录，请点击“登录 WPS”。"}),

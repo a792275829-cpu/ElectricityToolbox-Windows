@@ -13,14 +13,14 @@
 
 ## 业务契约
 
-- 分析与预测见[功率调整助手](../功率调整助手/README.md)、[500kV 断面分析](../500kV断面分析/README.md)和[广东电价预测](../广东电价预测/gdfire_api.md)。
-- 工作簿更新见[功率调整收益统计表](../功率调整收益统计表更新/README.md)和[现货价格更新](../现货价格更新/README.md)。
-- 解析与上传见[广东运行日报 PDF 解析](../广东运行日报PDF解析/README.md)、[私有数据批量上传](../电力工具脚本/private-data-uploader-tool/README.md)和[集团每日上传模板](../集团每日上传/templates/README.md)。
+- 分析与预测见[功率调整助手](../modules/analysis/power_adjust/README.md)、[500kV 断面分析](../modules/analysis/section_analysis/README.md)和[广东电价预测](../modules/analysis/guangdong_price/gdfire_api.md)。
+- 工作簿更新见[功率调整收益统计表](../modules/collectors/power_benefit/README.md)和[现货价格更新](../modules/collectors/spot_price/README.md)。
+- 解析与上传见[广东运行日报 PDF 解析](../modules/reports/daily_pdf_parser/README.md)、[私有数据批量上传](../modules/upload/private_batch_upload/README.md)和[集团每日上传模板](../modules/upload/group_upload/templates/README.md)。
 
 ## 资源与发行
 
-- [项目来源](../NOTICE.md) · [应用图标](../desktop/assets/README.md) · [截图字体](../风力预测截图/fonts/README.md)
-- [500kV 节点拓扑](../500kV断面分析/500kV节点拓扑.md)由打包脚本收录为运行时资源。[通用安装说明](../packaging/tauri/release_notes.md)由发行脚本拼接。两份文件均须保留原格式。
+- [项目来源](../NOTICE.md) · [应用图标](../desktop/assets/README.md) · [截图字体](../modules/collectors/wind_forecast/fonts/README.md)
+- [500kV 节点拓扑](../modules/analysis/section_analysis/node_topology.md)由打包脚本收录为运行时资源。[通用安装说明](../packaging/common/release_notes.md)由发行脚本拼接。两份文件均须保留原格式。
 
 ## 按需 Agent Skills
 

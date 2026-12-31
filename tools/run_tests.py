@@ -36,8 +36,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLBOX = ROOT / "电力工具箱"
-SECTION = ROOT / "500kV断面分析"
+TOOLBOX = ROOT / "core"
+SECTION = ROOT / "modules/analysis/section_analysis"
 DESKTOP_TESTS = ROOT / "desktop/tests/python"
 TOOLBOX_TESTS = TOOLBOX / "tests"
 SECTION_TESTS = SECTION / "tests"
@@ -51,13 +51,13 @@ GROUP_DIRECTORIES = {
     "toolbox": (TOOLBOX, TOOLBOX_TESTS),
     "section": (SECTION, SECTION_TESTS),
     "desktop": (ROOT, DESKTOP_TESTS),
-    "market-report": (ROOT / "南方分公司电力市场日报", ROOT / "南方分公司电力市场日报/tests"),
-    "report": (ROOT / "每日生产经营情况汇报自动生成工具/scripts", ROOT / "每日生产经营情况汇报自动生成工具/scripts"),
-    "trade": (ROOT / "电力工具脚本/电力交易分析工具", ROOT / "电力工具脚本/电力交易分析工具/tests"),
-    "summary": (ROOT / "电力工具脚本/电量汇总工具", ROOT / "电力工具脚本/电量汇总工具/tests"),
-    "wind": (ROOT / "风力预测截图", ROOT / "风力预测截图/tests"),
+    "market-report": (ROOT / "modules/reports/market_report", ROOT / "modules/reports/market_report/tests"),
+    "report": (ROOT / "modules/reports/daily_report/scripts", ROOT / "modules/reports/daily_report/tests"),
+    "trade": (ROOT / "modules/analysis/trade_analysis", ROOT / "modules/analysis/trade_analysis/tests"),
+    "summary": (ROOT / "modules/upload/energy_summary", ROOT / "modules/upload/energy_summary/tests"),
+    "wind": (ROOT / "modules/collectors/wind_forecast", ROOT / "modules/collectors/wind_forecast/tests"),
 }
-NODE_TESTS = ROOT / "电力工具脚本/private-data-uploader-tool/tests"
+NODE_TESTS = ROOT / "modules/upload/private_batch_upload/tests"
 
 
 @dataclass

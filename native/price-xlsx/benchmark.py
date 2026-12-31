@@ -12,7 +12,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "500kV断面分析"))
+sys.path.insert(0, str(ROOT / "modules/analysis/section_analysis"))
 from src.deduplicate_500kv_prices import process_workbook
 from src.generate_500kv_blockage_map import _run_pipeline
 from openpyxl import load_workbook
@@ -79,7 +79,7 @@ def benchmark(input_path, topology, repeats):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("input", type=Path)
-    parser.add_argument("--topology", type=Path, default=ROOT / "500kV断面分析/500kV节点拓扑.md")
+    parser.add_argument("--topology", type=Path, default=ROOT / "modules/analysis/section_analysis/node_topology.md")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()

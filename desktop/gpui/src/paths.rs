@@ -25,9 +25,9 @@ impl ToolPaths {
             || !root.join("desktop/python/service_bridge.py").is_file()
             || !root.join("desktop/python/service_compat.py").is_file()
             || !root.join("desktop/python/task_worker.py").is_file()
-            || !root.join("电力工具箱/toolbox/service.py").is_file()
+            || !root.join("core/toolbox/service.py").is_file()
         {
-            return Err("源码工作区无效，请通过 start_gpui_test.ps1 启动。".into());
+            return Err("源码工作区无效，请通过 scripts/start_gpui_test.ps1 启动。".into());
         }
         let python = env::var_os("TOOLBOX_PYTHON")
             .filter(|v| !v.is_empty())
@@ -35,7 +35,7 @@ impl ToolPaths {
             .unwrap_or_else(|| root.join(".venv/Scripts/python.exe"));
         if !python.is_absolute() || !python.is_file() {
             return Err(format!(
-                "源码 Python 不可用：{}。请运行 setup_windows.ps1。",
+                "源码 Python 不可用：{}。请运行 scripts/setup_windows.ps1。",
                 python.display()
             ));
         }
@@ -73,8 +73,8 @@ impl ToolPaths {
             "desktop/python/service_bridge.py",
             "desktop/python/service_compat.py",
             "desktop/python/task_worker.py",
-            "电力工具箱/bin/toolbox-service.exe",
-            "电力工具箱/toolbox/service.py",
+            "core/bin/toolbox-service.exe",
+            "core/toolbox/service.py",
         ] {
             if !payload.join("app").join(required).is_file() {
                 return Err(format!(
@@ -95,7 +95,7 @@ impl ToolPaths {
             .map_err(|e| format!("无法读取安装载荷清单：{e}"))?;
         let manifest: serde_json::Value =
             serde_json::from_slice(&manifest).map_err(|e| format!("安装载荷清单无法解析：{e}"))?;
-        if manifest["layout"].as_u64() != Some(2)
+        if manifest["layout"].as_u64() != Some(3)
             || manifest["version"].as_str() != Some(env!("CARGO_PKG_VERSION"))
             || manifest["target"].as_str() != Some("x86_64-pc-windows-msvc")
         {
@@ -156,7 +156,7 @@ impl ToolPaths {
         let payload = install.root.join("payload");
         // Run from the immutable payload, never from the copy being synchronized.
         let mut setup =
-            std::process::Command::new(payload.join("app/电力工具箱/bin/toolbox-service.exe"));
+            std::process::Command::new(payload.join("app/core/bin/toolbox-service.exe"));
         crate::platform::hide_console(&mut setup);
         let output = setup
             .current_dir(&payload)

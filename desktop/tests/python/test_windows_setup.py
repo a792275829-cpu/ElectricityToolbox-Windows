@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from toolbox_platform import windows_powershell_executable
+from shared.common.platform import windows_powershell_executable
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -24,7 +24,7 @@ class WindowsSetupTests(unittest.TestCase):
         try:
             spec.loader.exec_module(module)
         finally:
-            sys.path.remove(str(ROOT / "packaging/tauri"))
+            sys.path.remove(str(ROOT / "packaging/common"))
             sys.path.remove(str(ROOT / "tools"))
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -65,7 +65,7 @@ Write-Output 'PINNED_PYTHON=OK'
             return subprocess.run(
                 [str(windows_powershell_executable()), "-NoProfile", "-NonInteractive",
                  "-ExecutionPolicy", "Bypass", "-File", str(script), expected,
-                 sys.executable, str(ROOT / "setup_windows.ps1")],
+                 sys.executable, str(ROOT / "scripts/setup_windows.ps1")],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
             )
 

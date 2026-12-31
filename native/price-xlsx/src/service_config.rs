@@ -81,7 +81,7 @@ pub fn save(path: &Path, data: &Value) -> Result<Value, String> {
     Ok(json!(true))
 }
 pub fn settings(cfg: &Config, name: &str) -> PathBuf {
-    cfg.data_root().join("电力工具箱").join(name)
+    cfg.data_root().join("core").join(name)
 }
 pub fn dialogs(cfg: &Config) -> Value {
     read(&settings(cfg, "file_dialog_settings.json")).unwrap_or_else(|_| json!({}))
@@ -163,7 +163,11 @@ pub fn dialog(cfg: &Config, method: &str, p: &Value) -> Result<Value, String> {
     Ok(json!(true))
 }
 pub fn forecast(cfg: &Config) -> Result<(PathBuf, PathBuf), String> {
-    let dir = cfg.data_root().join("广东电价预测");
+    let dir = cfg
+        .data_root()
+        .join("modules")
+        .join("analysis")
+        .join("guangdong_price");
     let data = read(&dir.join("config.json"))?;
     let path = |k: &str, default: &str| {
         resolve(
@@ -185,18 +189,36 @@ pub fn directory(cfg: &Config, tool: &str) -> Result<PathBuf, String> {
     let data = cfg.data_root();
     let wind = tool == "wind-forecast";
     let module = match tool {
-        "online-energy" => "上网电量抓取",
-        "wind-forecast" => "风力预测截图",
-        "report" => return Ok(data.join("每日生产经营情况汇报自动生成工具").join("输出")),
-        "market-report" => return Ok(data.join("南方分公司电力市场日报").join("输出")),
-        "power-adjust" => return Ok(data.join("功率调整助手")),
+        "online-energy" => ["modules", "collectors", "online_energy"],
+        "wind-forecast" => ["modules", "collectors", "wind_forecast"],
+        "report" => {
+            return Ok(data
+                .join("modules")
+                .join("reports")
+                .join("daily_report")
+                .join("输出"))
+        }
+        "market-report" => {
+            return Ok(data
+                .join("modules")
+                .join("reports")
+                .join("market_report")
+                .join("输出"))
+        }
+        "power-adjust" => {
+            return Ok(data
+                .join("modules")
+                .join("analysis")
+                .join("power_adjust"))
+        }
         _ => return Err("该工具没有独立输出目录".into()),
     };
-    let conf = read(&data.join(module).join("config.json"))?;
+    let module_dir = data.join(module[0]).join(module[1]).join(module[2]);
+    let conf = read(&module_dir.join("config.json"))?;
     if let Some(s) = conf["outputDir"].as_str().filter(|s| !s.is_empty()) {
         let path = expand(s);
         if wind {
-            return Ok(data.join(module).join(path));
+            return Ok(module_dir.join(path));
         }
         if data != cfg.workspace {
             if let Ok(relative) = resolve(cfg, &path).strip_prefix(&cfg.workspace) {
@@ -207,7 +229,7 @@ pub fn directory(cfg: &Config, tool: &str) -> Result<PathBuf, String> {
     }
     Ok(home()
         .join("Downloads")
-        .join(if wind { module } else { "上网电量" }))
+        .join(if wind { "风力预测截图" } else { "上网电量" }))
 }
 pub fn output(cfg: &Config, p: &Value) -> Result<Value, String> {
     let tool = p["tool_id"].as_str().unwrap_or("");
@@ -262,7 +284,14 @@ pub fn business(cfg: &Config, p: &Value) -> Result<Value, String> {
     if s.is_empty() {
         return Err("路径不能为空".into());
     }
-    let path = resolve(cfg, &cfg.workspace.join("广东电价预测").join(expand(s)));
+    let path = resolve(
+        cfg,
+        &cfg.workspace
+            .join("modules")
+            .join("analysis")
+            .join("guangdong_price")
+            .join(expand(s)),
+    );
     Ok(json!(if p["workbook"] == true {
         path.parent().unwrap_or(&path)
     } else {

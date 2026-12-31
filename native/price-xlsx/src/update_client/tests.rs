@@ -83,7 +83,7 @@ for index,tree in enumerate(trees):
     for name,data in {
         'electricity-toolbox.exe':str(index),
         'payload/manifest.json':json.dumps({'version':f'1.{index}'}),
-        'payload/app/电力工具箱/bin/toolbox-service.exe':'helper'+str(index),
+        'payload/app/core/bin/toolbox-service.exe':'helper'+str(index),
         'payload/app/测试.py':'module',
         'payload/app/'+'长目录/'*40+'数据.txt':str(index),
         ('payload/old' if index==0 else 'payload/new'):'data',

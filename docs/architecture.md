@@ -7,7 +7,7 @@
 ```text
 GPUI 桌面界面（desktop/gpui/，toolbox-gpui.exe）
         ↕ JSON-lines，协议版本 3
-电力工具箱/bin/toolbox-service.exe（Rust 常驻任务服务）
+core/bin/toolbox-service.exe（Rust 常驻任务服务）
         ├─ Rust 桌面初始化、配置、匹配、预检与诊断
         ├─ 按需启动 desktop/python/service_compat.py → 本地只读解析或 Python 桌面服务
         ↕ 受管理工作进程（Job Object）
@@ -30,7 +30,7 @@ desktop/python/task_worker.py
 
 ### 桌面任务历史与异常中断
 
-GPUI 默认由 `desktop/gpui/src/rpc.rs` 启动 Rust 服务。源码启动脚本先构建当前配置的 `toolbox-service`，安装版使用工作区中的 `电力工具箱/bin/toolbox-service.exe`。需要排查兼容性时，在启动前设置 `TOOLBOX_SERVICE_BACKEND=python` 可切回 `desktop/python/service_bridge.py`。移除变量或设为 `rust` 即可恢复默认。运行中不会自动切换服务或重新提交请求。两种后端共用版本 1 的 SQLite 表和请求摘要格式。
+GPUI 默认由 `desktop/gpui/src/rpc.rs` 启动 Rust 服务。源码启动脚本先构建当前配置的 `toolbox-service`，安装版使用工作区中的 `core/bin/toolbox-service.exe`。需要排查兼容性时，在启动前设置 `TOOLBOX_SERVICE_BACKEND=python` 可切回 `desktop/python/service_bridge.py`。移除变量或设为 `rust` 即可恢复默认。运行中不会自动切换服务或重新提交请求。两种后端共用版本 1 的 SQLite 表和请求摘要格式。
 
 - 用户数据目录下的 `.toolbox/task_history.sqlite3` 保存任务状态、时间、输出路径、可安全重试的参数和脱敏错误。首次建库时导入同目录的旧 `task_history.json`，保留原文件。
 - 两种后端通过 `tasks.maintenance` 共用清理逻辑。桌面启动时检查一次，运行中每小时检查是否已执行当日自动清理。保留政策原子写入 `.toolbox/task-retention.json`。普通记录、成功日志、失败或取消日志分别默认保留 180、7、30 天。清理与任务写入用同一历史库事务串行，有任务在运行或排队时推迟清理。只删除已结束、无需核验的记录和由单一任务引用的 `logs/runs` 工作日志。目录重解析点、共享或被占用的日志跳过。待核验记录及日志长期保留。
@@ -58,18 +58,18 @@ Node 在用户数据目录 `.toolbox/batch-upload/` 按站点、单元和提交�
 
 续传先合并回读历史提交，结束或中断时合并回读本次已提交部分。完整成功回执按日期、数据类型及适用的来源匹配唯一已上传记录。服务端未提供文件摘要，核验只能确认导入回执与平台状态一致。缺少可用日期时保留待核验，不猜测其他日期。明确全批失败允许下次确认重试，混合或不完整回执不能按返回顺序分配给文件。
 
-## 2. 用户运行目录 v2 与兼容迁移
+## 2. 用户运行目录 v3 与兼容迁移
 
 - **安装版载荷**：`%LOCALAPPDATA%\电力工具箱\payload`（含 `app/`、`runtime/`、`defaults/`、`bootstrap/`、`manifest.json`）。
-- **安装版启动**由 GPUI 从载荷直接运行 `app/电力工具箱/bin/toolbox-service.exe --prepare-workspace`。Rust 读取 v2 目录标记，发现未完成的旧目录迁移时先按 `state/layout-pending.json` 恢复。仅改写指向旧目录的配置路径，跳过浏览器配置目录。随后核对受管清单，利用文件 ID、大小、写入时间与 NTFS ChangeTime 复用已验证摘要。签名缺失或变化时重新计算 SHA-256。先备份全部变更原件，再逐文件原子替换并回读，最后写入 `state/installed.json`。同步出错时按相反顺序恢复源码。默认资源只补缺，不覆盖已有用户文件。
+- **安装版启动**由 GPUI 从载荷直接运行 `app/core/bin/toolbox-service.exe --prepare-workspace`。Rust 读取目录版本标记：v1 工作区先按 `state/layout-pending.json` 迁入 v2，v2 工作区再按 `state/layout-v3-pending.json` 将 `data/` 下旧中文子目录事务迁移至 `core/` 与 `modules/<domain>/<tool>/`，并仅改写指向旧目录的配置路径（跳过浏览器配置目录）。随后核对受管清单，利用文件 ID、大小、写入时间与 NTFS ChangeTime 复用已验证摘要。签名缺失或变化时重新计算 SHA-256。先备份全部变更原件，再逐文件原子替换并回读，最后写入 `state/installed.json`。同步出错时按相反顺序恢复源码。默认资源只补缺，不覆盖已有用户文件。
 - **安装版用户工作区**：`%APPDATA%\com.electricity.toolbox`
   - `app/`：受发行清单管理的业务源码（更新可替换；检测到本地修改时先完整备份到 `backups/source-updates/` 再恢复发行源码）
   - `data/`：用户拥有的配置、独立登录态、浏览器 profile、数据总表与输出（更新保留）
   - `samples/`、`state/`、`backups/`、`logs/`、`cache/`
-- **源码调试隔离**：`start_source_test.ps1` 与 `start_gpui_test.ps1` 均构建并启动 GPUI，测试数据位于 `.toolbox/gpui-test/data/`，独立于安装版数据目录。
-- **路径解析**：源码和模板从 `app/` 读取，内部写入统一走 `toolbox_storage.data_path()`（Node 侧走 `storage-paths.mjs`），仅在设置 `TOOLBOX_CODE_ROOT` / `TOOLBOX_DATA_ROOT` 时生效；外部工作簿路径保持原值。
+- **源码调试隔离**：`scripts/start_source_test.ps1` 与 `scripts/start_gpui_test.ps1` 均构建并启动 GPUI，测试数据位于 `.toolbox/gpui-test/data/`，独立于安装版数据目录。
+- **路径解析**：源码和模板从 `app/` 读取，内部写入统一走 `shared.common.storage.data_path()`（Node 侧走 `storage-paths.mjs`），仅在设置 `TOOLBOX_CODE_ROOT` / `TOOLBOX_DATA_ROOT` 时生效；外部工作簿路径保持原值。
 - **迁移工具**：
-  - 手动迁移工作区：`.venv\Scripts\python.exe packaging\tauri\workspace_layout.py <用户目录>`（导入旧开发数据加 `--import-from <旧目录>`，执行前须关闭工具箱与浏览器任务）。
+  - 手动迁移工作区：`.venv\Scripts\python.exe packaging\common\workspace_layout.py <用户目录>`（导入旧开发数据加 `--import-from <旧目录>`，执行前须关闭工具箱与浏览器任务）。
   - 迁入测试样例：`migrate_samples.py --source <原目录> --destination <用户目录> --app-home`。
   - 迁入预测总表：`migrate_forecast_data.py --source <原目录> --destination <用户目录>`。
 
@@ -92,7 +92,7 @@ Node 在用户数据目录 `.toolbox/batch-upload/` 按站点、单元和提交�
 | 文件事务与任务服务 | 指纹、互斥锁、备份替换、协议 3 调度、SQLite 历史与中断恢复、Job Object 取消与受保护写入 | 专项业务预检、原业务工作进程与回读验证、可选 Python 兼容服务 |
 
 - **数值与回退口径**：中文字段、日期偏移、工作表顺序与 Decimal 口径沿用原实现；预测浮点归约允许 `rtol=atol=1e-10`（NaN 位置、列顺序与 dtype 严格一致）。`auto` 模式仅在纯读取/计算不支持时回退 Python；**已进入原生写入后不自动切换引擎重试**。
-- **局部检查**：收益统计默认通过 `toolbox_workbook_inspection.py` 流式读取关键列，遇复杂合并/边框传播自动回退完整工作簿。交易系统信息尾部检查在 `auto` 模式下默认走 Python（`native_in_auto=False`）。
+- **局部检查**：收益统计默认通过 `shared/excel/workbook_inspection.py` 流式读取关键列，遇复杂合并/边框传播自动回退完整工作簿。交易系统信息尾部检查在 `auto` 模式下默认走 Python（`native_in_auto=False`）。
 - **拓扑编辑器**：`TOOLBOX_DOMAIN_BACKEND=rust` 启用线路范围分类和相邻时点检查，只传节点属性、点位是否有值和线路信息。`auto` 下此项使用 Python，避免交互预览时启动进程和传输点位的开销。OCR 近似匹配在 `auto` 下优先使用 Rust，候选只用于决定是否重新识别。
 - **OCR 候选**：离线工具按站名与记录全量评分，每站最多保留 6 条。预标注只对原有别名索引命中的记录评分，空列表保持为空。`auto` 在全量评分达到 2,000 对、相邻框 128 像素分区内记录数平方和达到 10,000、补裁框与全部记录达到 200,000 对时，分别使用 Rust。补裁冲突仍须由 Python 复核中心距离严格小于 30 像素。
 - **现货价格**：`rust` 模式批量校验所选场站的每日价格。仅完整记录参与重复日期检查，允许跳过残缺日期时仍拒绝重复完整记录。`auto` 使用 Python，避免对 24 点短序列进行跨进程往返。

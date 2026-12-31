@@ -2,7 +2,7 @@ import sys, unittest, os, threading, time, subprocess
 from pathlib import Path
 from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / '电力工具箱')]
+sys.path[:0] = [str(ROOT), str(ROOT / 'core')]
 if os.name == "nt":
     from toolbox.tasks.windows_process import ProcessJob
 
@@ -85,7 +85,7 @@ class JobBarrierTests(unittest.TestCase):
 
     def test_real_independent_stdio_descendant_fast_exit_and_cancel(self):
         from toolbox.tasks import ProcessRunner, CancellationToken, TaskCancelled
-        from toolbox_platform import process_is_alive
+        from shared.common.platform import process_is_alive
         for cancel in (False, True):
             with self.subTest(cancel=cancel):
                 token, pids = CancellationToken(), []

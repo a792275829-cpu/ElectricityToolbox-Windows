@@ -13,7 +13,7 @@ use std::{
 };
 type Inventory = BTreeMap<String, Entry>;
 const LIMIT: u64 = 32 << 20;
-const HELPER: &str = "payload/app/电力工具箱/bin/toolbox-service.exe";
+const HELPER: &str = "payload/app/core/bin/toolbox-service.exe";
 
 pub(crate) struct Stage {
     pub path: PathBuf,

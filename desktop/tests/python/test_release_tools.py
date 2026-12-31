@@ -366,10 +366,10 @@ class InstallerGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "tools").mkdir()
-            (root / "packaging/tauri").mkdir(parents=True)
+            (root / "packaging/common").mkdir(parents=True)
             (root / "packaging/windows").mkdir()
             shutil.copy2(ROOT / "packaging/windows/build.ps1", root / "packaging/windows/build.ps1")
-            for name in ("tools/release_source.py", "packaging/tauri/version.py"):
+            for name in ("tools/release_source.py", "packaging/common/version.py"):
                 (root / name).write_text("# release preflight fixture\n", encoding="utf-8")
             (root / ".node-version").write_text("22.23.3", encoding="utf-8")
             (root / ".python-version").write_text(".".join(map(str, sys.version_info[:3])), encoding="utf-8")
