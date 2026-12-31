@@ -331,5 +331,67 @@ pub fn command(args: &[String]) -> Result<()> {
         return Err(Error::other("安装目录与工作区重叠"));
     }
     layout::initialize(home)?;
-    install(payload, home, manifest)
+    // The versioned backup directory can push otherwise valid managed paths
+    // past MAX_PATH. Pass the canonical Windows paths to tempfile as well.
+    install(&p, &h, manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synchronizes_legacy_files_with_long_backup_paths() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("workspace");
+        let payload = fixture.path().join("payload");
+        let legacy = format!(
+            "legacy-uploader/{}/{}/bidiProtocolPermissions.js",
+            "a".repeat(65),
+            "b".repeat(65)
+        );
+        let old = home.join("app").join(&legacy);
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"legacy").unwrap();
+        let old_hash = digest(&mut File::open(&old).unwrap()).unwrap();
+        fs::create_dir_all(home.join("state")).unwrap();
+        save(&home.join("state/layout.json"), &json!({"version": 2})).unwrap();
+        save(
+            &home.join("state/installed.json"),
+            &json!({"build": "old", "files": {(legacy.clone()): old_hash}}),
+        )
+        .unwrap();
+        fs::create_dir_all(payload.join("app")).unwrap();
+        save(
+            &payload.join("manifest.json"),
+            &json!({
+                "layout": 3,
+                "version": env!("CARGO_PKG_VERSION"),
+                "target": "x86_64-pc-windows-msvc",
+                "build": "new",
+                "files": {},
+                "defaults": [],
+                "default_hashes": {},
+            }),
+        )
+        .unwrap();
+
+        command(&[
+            payload.to_string_lossy().into_owned(),
+            home.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        let backup = fs::read_dir(home.join("backups/source-updates"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join(legacy);
+        assert!(backup.to_string_lossy().encode_utf16().count() >= 260);
+        assert_eq!(fs::read(backup).unwrap(), b"legacy");
+        assert!(!old.exists());
+        assert_eq!(read(&home.join("state/installed.json")).unwrap()["build"], "new");
+    }
 }
