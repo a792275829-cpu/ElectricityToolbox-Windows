@@ -776,8 +776,15 @@ def _cell_style(
         decorations.append("line-through")
     if decorations:
         rules.append(f"text-decoration:{' '.join(decorations)}")
-    horizontal = cell.alignment.horizontal
-    if horizontal in {"left", "center", "right", "justify"}:
+    horizontal = {
+        "left": "left",
+        "center": "center",
+        "right": "right",
+        "justify": "justify",
+        "centerContinuous": "center",
+        "distributed": "justify",
+    }.get(cell.alignment.horizontal)
+    if horizontal:
         rules.append(f"text-align:{horizontal}")
     if cell.alignment.vertical in {"top", "center", "bottom"}:
         vertical = "middle" if cell.alignment.vertical == "center" else cell.alignment.vertical
@@ -785,7 +792,8 @@ def _cell_style(
     if cell.alignment.wrap_text:
         rules.append("white-space:normal")
     if cell.alignment.indent:
-        rules.append(f"padding-left:{3 + int(cell.alignment.indent) * 9}px")
+        edge = "right" if horizontal == "right" else "left"
+        rules.append(f"padding-{edge}:{3 + int(cell.alignment.indent) * 9}px")
     for edge in ("left", "right", "top", "bottom"):
         rule = _border_rule(getattr(cell.border, edge), edge, theme_colors, border_cache)
         if rule:

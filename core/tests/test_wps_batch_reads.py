@@ -237,6 +237,96 @@ class WpsBatchReadTests(unittest.TestCase):
                 self.assertEqual(evaluate.call_count, 2)
                 self.assertEqual(context.close.call_count, int(owned))
 
+    def test_node_price_sheet_compatibility_across_layouts(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        module = load_module("wps_node_price_compat_test", root / "modules/upload/wps_writer/wps_operations.py")
+        da_province = [100 + i for i in range(96)]
+        rt_province = [200 + i for i in range(96)]
+        da_coal = [300 + i for i in range(96)]
+        rt_coal = [400 + i for i in range(96)]
+        da_offshore = [500 + i for i in range(96)]
+        rt_offshore = [600 + i for i in range(96)]
+
+        def write_row(sheet, row: int, start_col: int, values: list[int]) -> None:
+            for offset, value in enumerate(values):
+                sheet.cell(row, start_col + offset, value)
+
+        with tempfile.TemporaryDirectory() as directory:
+            split_path = Path(directory) / "split.xlsx"
+            wb = Workbook()
+            da = wb.active
+            da.title = "日前节点电价汇总"
+            write_row(da, 2, 2, da_province)
+            write_row(da, 4, 2, da_coal)
+            write_row(da, 8, 2, da_offshore)
+            rt = wb.create_sheet("实时节点电价汇总")
+            write_row(rt, 3, 2, rt_province)
+            write_row(rt, 5, 2, rt_coal)
+            write_row(rt, 9, 2, rt_offshore)
+            wb.save(split_path)
+            wb.close()
+
+            combined_path = Path(directory) / "combined.xlsx"
+            wb = Workbook()
+            combined = wb.active
+            combined.title = "节点电价汇总"
+            write_row(combined, 2, 2, da_province)
+            write_row(combined, 3, 2, rt_province)
+            write_row(combined, 8, 2, da_offshore)
+            write_row(combined, 9, 2, rt_offshore)
+            wb.save(combined_path)
+            wb.close()
+
+            legacy_path = Path(directory) / "legacy.xlsx"
+            wb = Workbook()
+            province = wb.active
+            province.title = "全省汇总"
+            write_row(province, 2, 1, da_province)
+            write_row(province, 4, 1, rt_province)
+            offshore = wb.create_sheet("海风汇总")
+            write_row(offshore, 2, 1, da_offshore)
+            write_row(offshore, 4, 1, rt_offshore)
+            wb.save(legacy_path)
+            wb.close()
+
+            split_requests = [
+                ("日前节点电价汇总", "B2:CS2"),
+                ("实时节点电价汇总", "B3:CS3"),
+                ("日前节点电价汇总", "B8:CS8"),
+                ("实时节点电价汇总", "B9:CS9"),
+            ]
+            legacy_requests = [
+                ("全省汇总", "A2:CR2"),
+                ("全省汇总", "A4:CR4"),
+                ("海风汇总", "A2:CR2"),
+                ("海风汇总", "A4:CR4"),
+            ]
+            combined_requests = [
+                ("节点电价汇总", "B2:CS2"),
+                ("节点电价汇总", "B3:CS3"),
+                ("节点电价汇总", "B4:CS4"),
+                ("节点电价汇总", "B5:CS5"),
+                ("节点电价汇总", "B8:CS8"),
+                ("节点电价汇总", "B9:CS9"),
+            ]
+            expected_four = [([da_province], 1, 96), ([rt_province], 1, 96), ([da_offshore], 1, 96), ([rt_offshore], 1, 96)]
+            expected_six = [
+                ([da_province], 1, 96),
+                ([rt_province], 1, 96),
+                ([da_coal], 1, 96),
+                ([rt_coal], 1, 96),
+                ([da_offshore], 1, 96),
+                ([rt_offshore], 1, 96),
+            ]
+            with mock.patch.dict("os.environ", TOOLBOX_XLSX_BACKEND="python"):
+                self.assertEqual(module.read_excel_ranges(split_path, split_requests), expected_four)
+                self.assertEqual(module.read_excel_ranges(split_path, legacy_requests), expected_four)
+                self.assertEqual(module.read_excel_ranges(split_path, combined_requests), expected_six)
+                self.assertEqual(module.read_excel_ranges(combined_path, split_requests), expected_four)
+                self.assertEqual(module.read_excel_ranges(combined_path, legacy_requests), expected_four)
+                self.assertEqual(module.read_excel_ranges(legacy_path, split_requests), expected_four)
+                self.assertEqual(module.read_excel_ranges(legacy_path, legacy_requests), expected_four)
+
 
 if __name__ == "__main__":
     unittest.main()

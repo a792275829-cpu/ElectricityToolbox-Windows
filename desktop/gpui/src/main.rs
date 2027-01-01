@@ -125,12 +125,45 @@ struct Pilot {
     close_prompt: bool,
 }
 
+struct StartupData {
+    boot: Value,
+    tasks: Value,
+    wps: Value,
+    events: Value,
+}
+
+fn load_startup_data(service: &Arc<Backend>) -> Result<StartupData, String> {
+    let boot = service.request("ui.bootstrap", json!({}))?;
+    let tasks = service.request("tasks", json!({}))?;
+    let wps = service.request("wps.get", json!({}))?;
+    let events = service.request("events", json!({"after": 0}))?;
+    Ok(StartupData {
+        boot,
+        tasks,
+        wps,
+        events,
+    })
+}
+
+fn shutdown_backend_best_effort(backend: &Arc<Backend>) {
+    let _ = backend.request("shutdown", json!({"cancel": true}));
+    if backend
+        .wait_for_exit(std::time::Duration::from_secs(3))
+        .is_err()
+    {
+        let _ = backend.kill();
+        let _ = backend.wait_for_exit(std::time::Duration::from_secs(2));
+    }
+}
+
 impl Pilot {
     fn new(
         paths: ToolPaths,
         backend: Arc<Backend>,
+        startup: StartupData,
         notices: async_channel::Receiver<Notice>,
         ready_event: Option<std::ffi::OsString>,
+        startup_begin: std::time::Instant,
         initial_page: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -180,148 +213,33 @@ impl Pilot {
             }
         }));
 
-        let service = backend.clone();
-        let boot_paths = paths.clone();
-        cx.spawn_in(window, async move |view, cx| {
-            let initialized = cx
-                .background_spawn(async move {
-                    let boot = service.request("ui.bootstrap", json!({}))?;
-                    let tasks = service.request("tasks", json!({}))?;
-                    let wps = service.request("wps.get", json!({}))?;
-                    let events = service.request("events", json!({"after": 0}))?;
-                    let recovery = updater::recovery_message(&boot_paths);
-                    Ok::<_, String>((boot, tasks, events, wps, recovery))
-                })
-                .await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                match initialized {
-                    Ok((boot, tasks, events, wps, recovery)) => {
-                        if let Some(tool) = rows(&boot["catalog"])
-                            .iter()
-                            .find(|tool| tool["id"] == ONLINE)
-                        {
-                            for (input, key) in view.dates.iter().zip(["start_date", "end_date"]) {
-                                if let Some(field) = rows(&tool["fields"])
-                                    .iter()
-                                    .find(|field| field["key"] == key)
-                                {
-                                    input.update(cx, |input, cx| {
-                                        input.set_value(text(&field["default"]), window, cx)
-                                    });
-                                }
-                            }
-                        }
-                        view.report = boot["initial"][REPORT].clone();
-                        view.forms = ToolForms::load(&boot, window, cx);
-                        view.wps.config = wps;
-                        view.boot = boot;
-                        view.apply_events(tasks, events);
-                        view.ready = true;
-                        if let Some(message) = recovery {
-                            view.system.version_status = message.clone();
-                            view.system.update_error = true;
-                            let notice = window.prompt(
-                                PromptLevel::Warning,
-                                "上次更新未完成",
-                                Some(&message),
-                                &["知道了"],
-                                cx,
-                            );
-                            cx.spawn_in(window, async move |_, _| {
-                                let _ = notice.await;
-                            })
-                            .detach();
-                        }
-                        view.check_updates_silent(window, cx);
-                        view.start_retention_timer(window, cx);
-                        let target_page = initial_page
-                            .as_deref()
-                            .filter(|page| {
-                                *page == "task-center"
-                                    || rows(&view.boot["catalog"])
-                                        .iter()
-                                        .any(|tool| tool["id"] == *page)
-                            })
-                            .or_else(|| {
-                                let last = text(&view.boot["last_tool"]);
-                                rows(&view.boot["catalog"])
-                                    .iter()
-                                    .any(|tool| tool["id"] == last)
-                                    .then_some(last)
-                            });
-                        if target_page == Some("task-center") {
-                            view.open_panel(Panel::History, window, cx);
-                        } else if let Some(page) = target_page {
-                            let page = page.to_owned();
-                            view.navigate(&page, window, cx);
-                        }
-                        if let Some(path) = view.report["day_report"]
-                            .as_str()
-                            .filter(|path| !path.is_empty())
-                        {
-                            view.detect_date(path.to_owned(), window, cx);
-                        }
-                        if let Some(event_name) = ready_event.clone() {
-                            let service = view.backend.clone();
-                            let boot_home = view.paths.app_home.clone();
-                            window.on_next_frame(move |window, _| {
-                                let event_name = event_name.clone();
-                                let service = service.clone();
-                                let boot_home = boot_home.clone();
-                                window.on_next_frame(move |window, cx| {
-                                    window
-                                        .spawn(cx, async move |cx| {
-                                            let ping_ok = cx
-                                                .background_spawn(async move {
-                                                    service.ping().is_ok()
-                                                })
-                                                .await;
-                                            if !ping_ok {
-                                                platform::record_startup_error(
-                                                    Some(&boot_home),
-                                                    "gpui-ready",
-                                                    "业务后台 ping 健康检查未通过",
-                                                );
-                                                return;
-                                            }
-                                            for _ in 0..25 {
-                                                let visible = cx
-                                                    .update(|window, _| {
-                                                        platform::is_window_visible(window)
-                                                    })
-                                                    .unwrap_or(false);
-                                                if visible {
-                                                    platform::clear_startup_error(&boot_home);
-                                                    platform::signal_update_ready(&event_name);
-                                                    return;
-                                                }
-                                                cx.background_executor()
-                                                    .timer(std::time::Duration::from_millis(80))
-                                                    .await;
-                                            }
-                                            platform::record_startup_error(
-                                                Some(&boot_home),
-                                                "gpui-ready",
-                                                "主窗口在 2 秒内未进入可见状态",
-                                            );
-                                        })
-                                        .detach();
-                                });
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        platform::record_startup_error(
-                            Some(&view.paths.app_home),
-                            "gpui-bootstrap",
-                            &error,
-                        );
-                        eprintln!("工具箱启动失败：{error}");
-                        view.error = error;
-                    }
+        let StartupData {
+            boot,
+            tasks,
+            wps: wps_config,
+            events,
+        } = startup;
+        if let Some(tool) = rows(&boot["catalog"])
+            .iter()
+            .find(|tool| tool["id"] == ONLINE)
+        {
+            for (input, key) in dates.iter().zip(["start_date", "end_date"]) {
+                if let Some(field) = rows(&tool["fields"])
+                    .iter()
+                    .find(|field| field["key"] == key)
+                {
+                    input.update(cx, |input, cx| {
+                        input.set_value(text(&field["default"]), window, cx)
+                    });
                 }
-                cx.notify();
-            });
+            }
+        }
+        let report = boot["initial"][REPORT].clone();
+        let forms = ToolForms::load(&boot, window, cx);
+        let mut wps = Wps::default();
+        wps.config = wps_config;
+
+        cx.spawn_in(window, async move |view, cx| {
             while let Ok(notice) = notices.recv().await {
                 let _ = view.update_in(cx, |view, window, cx| match notice {
                     Notice::Event(event)
@@ -339,12 +257,12 @@ impl Pilot {
         })
         .detach();
 
-        Self {
+        let mut pilot = Self {
             paths,
             backend,
-            forms: ToolForms::default(),
+            forms,
             system: SystemPanel::new(window, cx),
-            wps: Wps::default(),
+            wps,
             power_adjust: power_adjust::PowerAdjustState::new(window, cx),
             request: HashMap::new(),
             date_picker: None,
@@ -352,19 +270,19 @@ impl Pilot {
             date_linked: true,
             forecast_predict: true,
             tool_settings: false,
-            boot: Value::Null,
+            boot,
             tasks: Value::Null,
             dates,
             search,
             command_first: cx.focus_handle(),
             _subscriptions: subscriptions,
-            report: json!({}),
+            report,
             current: ONLINE.into(),
             logs: HashMap::new(),
             cursor: 0,
             refreshing: false,
             refresh_again: false,
-            ready: false,
+            ready: true,
             error: String::new(),
             report_date: String::new(),
             manual: Value::Null,
@@ -388,7 +306,136 @@ impl Pilot {
             closing: false,
             topology_open: false,
             close_prompt: false,
+        };
+        pilot.apply_events(tasks, events);
+        pilot.check_updates_silent(window, cx);
+        pilot.start_retention_timer(window, cx);
+        let target_page = initial_page
+            .as_deref()
+            .filter(|page| {
+                *page == "task-center"
+                    || rows(&pilot.boot["catalog"])
+                        .iter()
+                        .any(|tool| tool["id"] == *page)
+            })
+            .or_else(|| {
+                let last = text(&pilot.boot["last_tool"]);
+                rows(&pilot.boot["catalog"])
+                    .iter()
+                    .any(|tool| tool["id"] == last)
+                    .then_some(last)
+            })
+            .map(str::to_owned);
+        if target_page.as_deref() == Some("task-center") {
+            pilot.open_panel(Panel::History, window, cx);
+        } else if let Some(page) = target_page {
+            pilot.navigate(&page, window, cx);
         }
+        if let Some(path) = pilot.report["day_report"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+        {
+            pilot.detect_date(path, window, cx);
+        }
+        if let Some(event_name) = ready_event {
+            let service = pilot.backend.clone();
+            let boot_home = pilot.paths.app_home.clone();
+            let view = cx.weak_entity();
+            window.on_next_frame(move |window, _| {
+                let event_name = event_name.clone();
+                let service = service.clone();
+                let boot_home = boot_home.clone();
+                let view = view.clone();
+                window.on_next_frame(move |window, cx| {
+                    window
+                        .spawn(cx, async move |cx| {
+                            let ping_service = service.clone();
+                            let ping_ok = cx
+                                .background_spawn(async move { ping_service.ping().is_ok() })
+                                .await;
+                            if !ping_ok {
+                                platform::record_startup_error(
+                                    Some(&boot_home),
+                                    "gpui-ready",
+                                    "业务后台 ping 健康检查未通过",
+                                );
+                                cx.background_spawn(async move {
+                                    shutdown_backend_best_effort(&service);
+                                })
+                                .await;
+                                std::process::exit(1);
+                            }
+                            for _ in 0..25 {
+                                let visible = cx
+                                    .update(|window, _| platform::is_window_visible(window))
+                                    .unwrap_or(false);
+                                if visible {
+                                    platform::clear_startup_error(&boot_home);
+                                    platform::signal_update_ready(&event_name);
+                                    platform::record_startup_info(
+                                        Some(&boot_home),
+                                        "gpui-ready",
+                                        &format!(
+                                            "主窗口已可见并触发更新就绪事件（total={}ms）",
+                                            startup_begin.elapsed().as_millis()
+                                        ),
+                                    );
+                                    let _ = view.update_in(cx, |view, window, cx| {
+                                        view.check_update_recovery(window, cx);
+                                    });
+                                    return;
+                                }
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(80))
+                                    .await;
+                            }
+                            platform::record_startup_error(
+                                Some(&boot_home),
+                                "gpui-ready",
+                                "主窗口在 2 秒内未进入可见状态",
+                            );
+                            cx.background_spawn(async move {
+                                shutdown_backend_best_effort(&service);
+                            })
+                            .await;
+                            std::process::exit(1);
+                        })
+                        .detach();
+                });
+            });
+        } else {
+            pilot.check_update_recovery(window, cx);
+        }
+        pilot
+    }
+
+    fn check_update_recovery(&self, window: &Window, cx: &Context<Self>) {
+        let boot_paths = self.paths.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let recovery = cx
+                .background_spawn(async move { updater::recovery_message(&boot_paths) })
+                .await;
+            if let Some(message) = recovery {
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.system.version_status = message.clone();
+                    view.system.update_error = true;
+                    let notice = window.prompt(
+                        PromptLevel::Warning,
+                        "上次更新未完成",
+                        Some(&message),
+                        &["知道了"],
+                        cx,
+                    );
+                    cx.spawn_in(window, async move |_, _| {
+                        let _ = notice.await;
+                    })
+                    .detach();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn call(
@@ -1266,11 +1313,17 @@ fn run(
         }
     };
 
+    let startup_begin = std::time::Instant::now();
+    let prepare_begin = std::time::Instant::now();
     paths.prepare()?;
+    let prepare_ms = prepare_begin.elapsed().as_millis();
+
+    let spawn_begin = std::time::Instant::now();
     let (tx, rx) = async_channel::unbounded();
     let backend = Backend::spawn(service_command(&paths)?, move |notice| {
         let _ = tx.try_send(notice);
     })?;
+    let spawn_ms = spawn_begin.elapsed().as_millis();
 
     if smoke {
         let result = run_smoke_check(&backend);
@@ -1292,6 +1345,27 @@ fn run(
         })
     });
 
+    let bootstrap_begin = std::time::Instant::now();
+    let startup = match load_startup_data(&backend) {
+        Ok(data) => data,
+        Err(err) => {
+            shutdown_backend_best_effort(&backend);
+            return Err(err);
+        }
+    };
+    let bootstrap_ms = bootstrap_begin.elapsed().as_millis();
+    let total_ms = startup_begin.elapsed().as_millis();
+    if ready_event.is_some() || total_ms >= 2_000 {
+        platform::record_startup_info(
+            Some(&paths.app_home),
+            "gpui-startup",
+            &format!(
+                "开窗前初始化完成（total={total_ms}ms, prepare={prepare_ms}ms, spawn={spawn_ms}ms, bootstrap={bootstrap_ms}ms, update_relaunch={}）",
+                ready_event.is_some()
+            ),
+        );
+    }
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -1312,18 +1386,35 @@ fn run(
             };
             let service = backend.clone();
             let app_paths = paths.clone();
+            let error_home = paths.app_home.clone();
             let page = initial_page.clone();
             let result = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| Pilot::new(app_paths, service, rx, ready_event, page, window, cx))
+                cx.new(|cx| {
+                    Pilot::new(
+                        app_paths,
+                        service,
+                        startup,
+                        rx,
+                        ready_event,
+                        startup_begin,
+                        page,
+                        window,
+                        cx,
+                    )
+                })
             });
             cx.spawn(async move |cx| {
                 if let Err(error) = result.await {
-                    eprintln!("无法打开 GPUI 窗口：{error}");
+                    let message = format!("无法打开 GPUI 窗口：{error}");
+                    platform::record_startup_error(Some(&error_home), "gpui-window", &message);
+                    eprintln!("{message}");
                     cx.background_spawn(async move {
-                        let _ = backend.request("shutdown", json!({"cancel": true}));
-                        let _ = backend.wait();
+                        shutdown_backend_best_effort(&backend);
                     })
                     .await;
+                    if platform::is_update_relaunch() {
+                        std::process::exit(1);
+                    }
                     cx.update(|cx| cx.quit());
                 } else {
                     cx.update(|cx| cx.activate(true));
@@ -1342,9 +1433,76 @@ fn main() {
         platform::record_startup_error(resolved_home.as_deref(), "gpui-startup", &err);
         if smoke {
             eprintln!("GPUI_SMOKE_ERR={err}");
+        } else if platform::is_update_relaunch() {
+            eprintln!("工具箱更新启动失败：{err}");
         } else {
             platform::show_startup_error(&err);
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::{load_startup_data, platform, shutdown_backend_best_effort, Backend};
+    use std::process::Command;
+
+    #[test]
+    fn load_startup_data_fetches_all_four_bootstrap_rpcs_and_cleans_up_on_error() {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+            while ($line = [Console]::ReadLine()) {
+                $req = $line | ConvertFrom-Json
+                switch ($req.method) {
+                    'ui.bootstrap' { @{id=$req.id; result=@{catalog=@(); initial=@{}}} | ConvertTo-Json -Compress }
+                    'tasks'        { @{id=$req.id; result=@()} | ConvertTo-Json -Compress }
+                    'wps.get'      { @{id=$req.id; result=@{configs=@()}} | ConvertTo-Json -Compress }
+                    'events'       { @{id=$req.id; result=@{cursor=0; events=@()}} | ConvertTo-Json -Compress }
+                    'shutdown'     { @{id=$req.id; result=$true} | ConvertTo-Json -Compress; break }
+                    default        { @{id=$req.id; error='unexpected'} | ConvertTo-Json -Compress }
+                }
+            }
+            "#,
+        ]);
+        platform::hide_console(&mut command);
+        let backend = Backend::spawn(command, |_| {}).unwrap();
+        let data = load_startup_data(&backend).unwrap();
+        assert!(data.boot["catalog"].is_array());
+        assert!(data.tasks.is_array());
+        assert!(data.wps["configs"].is_array());
+        assert_eq!(data.events["cursor"], 0);
+        shutdown_backend_best_effort(&backend);
+        assert!(backend.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn load_startup_data_error_allows_clean_backend_shutdown_before_window() {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+            while ($line = [Console]::ReadLine()) {
+                $req = $line | ConvertFrom-Json
+                if ($req.method -eq 'ui.bootstrap') {
+                    @{id=$req.id; error='bootstrap boom'} | ConvertTo-Json -Compress
+                } elseif ($req.method -eq 'shutdown') {
+                    @{id=$req.id; result=$true} | ConvertTo-Json -Compress
+                    break
+                }
+            }
+            "#,
+        ]);
+        platform::hide_console(&mut command);
+        let backend = Backend::spawn(command, |_| {}).unwrap();
+        let err = load_startup_data(&backend).err().unwrap();
+        assert!(err.contains("bootstrap boom"), "{err}");
+        shutdown_backend_best_effort(&backend);
+        assert!(backend.try_wait().unwrap().is_some());
     }
 }

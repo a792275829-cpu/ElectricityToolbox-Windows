@@ -89,7 +89,7 @@ h3 { margin:11px 0 7px; color:var(--navy); font-size:18.5px; line-height:1.35; }
 .appendix-table thead tr:has(th[data-tall-cell="true"]),
 .appendix-table tbody tr.subtable-header:has(td[data-tall-cell="true"]) { height:34px !important; }
 .appendix-table tbody tr:not(.subtable-header):has(td[data-tall-cell="true"]) { height:31px !important; }
-.balanced-wrap { display:block; width:100%; text-align:center; }
+.balanced-wrap { display:block; width:100%; text-align:inherit; }
 .balanced-wrap > span { display:block; white-space:nowrap; }
 .source-notes { margin:4px 0 0; color:#405d82; font-size:8.5pt; line-height:1.5; }
 .source-notes p { margin:3px 0; }

@@ -245,7 +245,7 @@ impl Pilot {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(
                         tool.map(|tool| text(&tool["name"]))
-                            .unwrap_or("正在启动电力工具箱…")
+                            .unwrap_or("电力工作工具箱")
                             .to_owned(),
                     )
                     .when(tool.is_some(), |header| {

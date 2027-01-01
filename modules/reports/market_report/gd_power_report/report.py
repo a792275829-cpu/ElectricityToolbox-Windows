@@ -392,18 +392,39 @@ def _annotate_day_recap_groups(
 def _prioritize_source_table_style(style: str) -> str:
     rules: list[str] = []
     has_background = False
+    has_padding = False
+    has_padding_left = False
+    has_padding_right = False
+    text_align: str | None = None
     for source_rule in str(style or "").split(";"):
         rule = source_rule.strip()
-        if not rule:
+        if not rule or ":" not in rule:
             continue
-        property_name = rule.split(":", 1)[0].strip()
+        property_name, raw_value = rule.split(":", 1)
+        property_name = property_name.strip().lower()
+        clean_value = re.sub(r"\s*!important\s*$", "", raw_value, flags=re.IGNORECASE).strip().lower()
         if property_name == "background-color":
             has_background = True
-        if property_name == "background-color" or property_name.startswith("border-"):
+        elif property_name == "padding":
+            has_padding = True
+        elif property_name == "padding-left":
+            has_padding_left = True
+        elif property_name == "padding-right":
+            has_padding_right = True
+        elif property_name == "text-align":
+            text_align = clean_value
+        if (
+            property_name in {"background-color", "text-align", "vertical-align"}
+            or property_name.startswith("border-")
+        ) and not raw_value.strip().lower().endswith("!important"):
             rule = f"{rule}!important"
         rules.append(rule)
     if not has_background:
         rules.append("background-color:#FFFFFF!important")
+    if text_align in {"left", "justify"} and not (has_padding or has_padding_left):
+        rules.append("padding-left:4px")
+    if text_align in {"right", "justify"} and not (has_padding or has_padding_right):
+        rules.append("padding-right:4px")
     return ";".join(rules)
 
 

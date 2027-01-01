@@ -392,8 +392,9 @@ def write_workbook(
     if node_prices:
         if not station_names:
             workbook.remove(workbook.active)
-        write_node_price_sheet(workbook, node_prices)
-        logger("已生成工作表：节点电价汇总（96 点，单位元/MWh）")
+        write_node_price_sheets(workbook, node_prices)
+        sheet_names = "、".join(title for _, title, _ in NODE_PRICE_SHEETS)
+        logger(f"已生成工作表：{sheet_names}（96 点，单位元/MWh）")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     final_path = save_workbook_with_fallback(workbook, output_path)
@@ -401,28 +402,35 @@ def write_workbook(
     return final_path
 
 
-NODE_PRICE_SHEET = "节点电价汇总"
+NODE_PRICE_GROUPS = ("全省", "煤核", "气机", "海风", "光伏", "清远")
+NODE_PRICE_SHEETS = (
+    ("日前", "日前节点电价汇总", 2),
+    ("实时", "实时节点电价汇总", 3),
+)
 
 
-def write_node_price_sheet(workbook: Workbook, node_prices) -> None:
-    worksheet = workbook.create_sheet(NODE_PRICE_SHEET)
-    worksheet.freeze_panes = "B2"
-    style_header(worksheet.cell(1, 1, "元/MWh"))
-    for column, slot in enumerate(NODE_TIME_SLOTS, 2):
-        style_header(worksheet.cell(1, column, slot))
+def write_node_price_sheets(workbook: Workbook, node_prices) -> None:
     fill = PatternFill("solid", fgColor="92D050")
-    row = 2
-    for group in ("全省", "煤核", "气机", "海风", "光伏", "清远"):
-        for market in ("日前", "实时"):
+    for market, sheet_title, start_row in NODE_PRICE_SHEETS:
+        worksheet = workbook.create_sheet(sheet_title)
+        worksheet.freeze_panes = "B2"
+        style_header(worksheet.cell(1, 1, "元/MWh"))
+        for column, slot in enumerate(NODE_TIME_SLOTS, 2):
+            style_header(worksheet.cell(1, column, slot))
+        result = node_prices.get(market)
+        group_values = (
+            {
+                "全省": result.province_prices,
+                "海风": result.prices,
+                **result.group_prices,
+            }
+            if result
+            else {}
+        )
+        for index, group in enumerate(NODE_PRICE_GROUPS):
+            row = start_row + index * 2
             style_body(worksheet.cell(row, 1, f"{group}{market}"), bold=False)
-            result = node_prices.get(market)
-            values = ()
-            if result:
-                values = {
-                    "全省": result.province_prices,
-                    "海风": result.prices,
-                    **result.group_prices,
-                }.get(group, ())
+            values = group_values.get(group, ())
             for column in range(2, len(NODE_TIME_SLOTS) + 2):
                 cell = worksheet.cell(row, column)
                 style_body(cell, bold=False)
@@ -430,18 +438,15 @@ def write_node_price_sheet(workbook: Workbook, node_prices) -> None:
                 if values:
                     cell.value = values[column - 2]
                     cell.fill = fill
-            row += 1
-    for row, market in enumerate(("日前", "实时"), 15):
-        result = node_prices.get(market)
-        worksheet.cell(row, 1, f"{market}来源日期")
-        worksheet.cell(row, 2, result.day.isoformat() if result else "未提供")
-    set_widths(worksheet)
-    worksheet.column_dimensions["A"].width = 16
+        worksheet.cell(15, 1, f"{market}来源日期")
+        worksheet.cell(15, 2, result.day.isoformat() if result else "未提供")
+        set_widths(worksheet)
+        worksheet.column_dimensions["A"].width = 16
 
 
 def verify_node_price_sheet(expected, actual) -> None:
     if (actual.max_row, actual.max_column) != (expected.max_row, expected.max_column):
-        raise ValueError("节点电价汇总回读：工作表尺寸不一致")
+        raise ValueError(f"{expected.title}回读：工作表尺寸不一致")
     for expected_row, actual_row in zip(expected.iter_rows(), actual.iter_rows()):
         for source, saved in zip(expected_row, actual_row):
             matches = source.value == saved.value
@@ -449,7 +454,7 @@ def verify_node_price_sheet(expected, actual) -> None:
                 matches = math.isclose(source.value, saved.value, rel_tol=1e-14)
             saved_format = getattr(saved, "number_format", None) or "General"
             if not matches or source.number_format != saved_format:
-                raise ValueError(f"节点电价汇总回读：{source.coordinate} 的值或格式不一致")
+                raise ValueError(f"{expected.title}回读：{source.coordinate} 的值或格式不一致")
 
 
 def ordered_station_names(groups: dict[str, list[UnitData]]) -> list[str]:
@@ -654,8 +659,9 @@ def save_workbook_atomically(workbook: Workbook, output_path: Path) -> None:
         try:
             if not verification.sheetnames:
                 raise ValueError("生成的汇总工作簿不包含任何工作表")
-            if NODE_PRICE_SHEET in workbook.sheetnames:
-                verify_node_price_sheet(workbook[NODE_PRICE_SHEET], verification[NODE_PRICE_SHEET])
+            for _, sheet_name, _ in NODE_PRICE_SHEETS:
+                if sheet_name in workbook.sheetnames:
+                    verify_node_price_sheet(workbook[sheet_name], verification[sheet_name])
         finally:
             verification.close()
         temporary_path.replace(output_path)

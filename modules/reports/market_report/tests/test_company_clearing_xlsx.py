@@ -896,6 +896,81 @@ class NewTemplateTests(unittest.TestCase):
         self.assertEqual([row["cells"][0]["value"] for row in day["rows"][-25:-1]], [f"{h}:00" for h in range(24)])
         self.assertEqual(MODULE._day_ahead_company_profit(sheet), 25)
 
+    def test_source_faithful_tables_preserve_excel_alignment_and_padding(self):
+        Alignment = openpyxl.styles.Alignment
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "新"
+        cells = {
+            "A2": date(2027, 1, 10), "A4": date(2027, 1, 10),
+            "A5": "单位：万千瓦,万千瓦时,元/MWh,万元",
+            "A6": "南方分公司", "K6": "日前出清", "Q6": "当日合计", "U7": "盈亏",
+            "A8": "火电机组合计", "B8": "常规未设对齐", "C8": "顶部靠左", "D8": "底部缩进右对齐",
+            "E8": "跨列居中", "F8": "分散对齐", "U8": 20,
+            "A30": "新能源", "M30": "日前全电量", "U31": "盈亏",
+            "A32": "分公司", "U32": 5, "B37": "1、测试备注。",
+            "A43": "时刻", "B43": "分公司火电", "A71": "合计",
+        }
+        for coordinate, value in cells.items():
+            sheet[coordinate] = value
+        sheet.merge_cells("A4:U4")
+        sheet.merge_cells("A5:U5")
+        sheet["A4"].alignment = Alignment(horizontal="left", vertical="center")
+        sheet["A5"].alignment = Alignment(horizontal="right", vertical="center")
+        sheet["B8"].alignment = Alignment(horizontal="general")
+        sheet["C8"].alignment = Alignment(horizontal="left", vertical="top")
+        sheet["D8"].alignment = Alignment(horizontal="right", vertical="bottom", indent=2)
+        sheet["E8"].alignment = Alignment(horizontal="centerContinuous", vertical="center")
+        sheet["F8"].alignment = Alignment(horizontal="distributed", vertical="center")
+        sheet["B37"].alignment = Alignment(horizontal="left", vertical="center")
+
+        day = MODULE._day_appendix_model(sheet, "A4:U71", [])
+        block = _prepare_appendix_for_display(day, "day_ahead")["blocks"][0]
+
+        title_style = block["rows"][0]["cells"][0]["style"]
+        unit_style = block["rows"][1]["cells"][0]["style"]
+        row8_cells = block["rows"][4]["cells"]
+        note_style = block["rows"][33]["cells"][1]["style"]
+
+        self.assertIn("text-align:left!important", title_style)
+        self.assertIn("padding-left:4px", title_style)
+        self.assertIn("text-align:right!important", unit_style)
+        self.assertIn("padding-right:4px", unit_style)
+        self.assertNotIn("text-align:", row8_cells[1]["style"])
+        self.assertIn("text-align:left!important", row8_cells[2]["style"])
+        self.assertIn("vertical-align:top!important", row8_cells[2]["style"])
+        self.assertIn("padding-left:4px", row8_cells[2]["style"])
+        self.assertIn("text-align:right!important", row8_cells[3]["style"])
+        self.assertIn("vertical-align:bottom!important", row8_cells[3]["style"])
+        self.assertIn("padding-right:21px", row8_cells[3]["style"])
+        self.assertNotIn("padding-right:4px", row8_cells[3]["style"])
+        self.assertIn("text-align:center!important", row8_cells[4]["style"])
+        self.assertIn("text-align:justify!important", row8_cells[5]["style"])
+        self.assertIn("padding-left:4px", row8_cells[5]["style"])
+        self.assertIn("padding-right:4px", row8_cells[5]["style"])
+        self.assertIn("text-align:left!important", note_style)
+        self.assertNotIn("!important!important", note_style)
+        self.assertNotIn("padding-left:4px", note_style)
+
+        # 旧版日前复盘（day-recap, source_faithful=True）同样保留显式对齐，实时表不加 !important。
+        legacy_sheet = openpyxl.Workbook().active
+        legacy_sheet.title = MODULE.SHEET_NAME
+        legacy_sheet["A1"] = "汕头"
+        legacy_sheet["A1"].alignment = Alignment(horizontal="right", vertical="bottom")
+        legacy_table = MODULE._table_model(legacy_sheet, "A1:B1", [])
+        recap_block = _prepare_appendix_for_display(
+            legacy_table, "day_ahead", source_faithful_day_recap=True
+        )["blocks"][0]
+        realtime_block = _prepare_appendix_for_display(
+            legacy_table, "realtime"
+        )["blocks"][0]
+        recap_style = recap_block["rows"][0]["cells"][0]["style"]
+        realtime_style = realtime_block["rows"][0]["cells"][0]["style"]
+        self.assertIn("text-align:right!important", recap_style)
+        self.assertIn("vertical-align:bottom!important", recap_style)
+        self.assertIn("padding-right:4px", recap_style)
+        self.assertNotIn("text-align:right!important", realtime_style)
+
 
 class OperationTests(unittest.TestCase):
     def test_legacy_basic_info_rows_include_the_new_haimen_units(self):
