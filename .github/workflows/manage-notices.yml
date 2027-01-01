@@ -1,0 +1,100 @@
+name: 管理紧急通知 (Notices)
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 操作类型（add=新增发布 / replace_all=覆盖为单条 / disable=停用 / enable=启用 / remove=删除 / clear=清空 / list=查看 / init=初始化分支）
+        required: true
+        type: choice
+        default: add
+        options:
+          - add
+          - replace_all
+          - disable
+          - enable
+          - remove
+          - clear
+          - list
+          - init
+      level:
+        description: 通知级别（仅 add / replace_all 生效）
+        required: false
+        type: choice
+        default: warning
+        options:
+          - info
+          - warning
+          - danger
+      title:
+        description: 通知标题（单行，add / replace_all 必填）
+        required: false
+        type: string
+      content:
+        description: 通知正文（add / replace_all 必填，可用 \n 表示换行）
+        required: false
+        type: string
+      version_range:
+        description: 生效版本范围，留空=全部版本（示例：<=1.0.4、>=1.0.0、1.0.0..1.0.4 或 1.0.4）
+        required: false
+        type: string
+      expires_at:
+        description: 截止时间，北京时间，留空=长期有效（示例：2027-01-15 或 2027-01-15 23:59）
+        required: false
+        type: string
+      action_type:
+        description: 附加操作按钮（仅 add / replace_all 生效）
+        required: false
+        type: choice
+        default: none
+        options:
+          - none
+          - check_update
+          - url
+      action_label:
+        description: 按钮文字（可选，如：检查更新 / 查看说明）
+        required: false
+        type: string
+      action_url:
+        description: 外部链接地址（仅 action_type=url 时必填，仅支持 https://）
+        required: false
+        type: string
+      notice_id:
+        description: 通知 ID（add/replace_all 可留空自动生成；disable/enable/remove 必填）
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: manage-notices
+  cancel-in-progress: false
+
+jobs:
+  manage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Update notices branch via GitHub API
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+          NOTICE_OPERATION: ${{ inputs.operation }}
+          NOTICE_LEVEL: ${{ inputs.level }}
+          NOTICE_TITLE: ${{ inputs.title }}
+          NOTICE_CONTENT: ${{ inputs.content }}
+          NOTICE_VERSION_RANGE: ${{ inputs.version_range }}
+          NOTICE_EXPIRES_AT: ${{ inputs.expires_at }}
+          NOTICE_ACTION_TYPE: ${{ inputs.action_type }}
+          NOTICE_ACTION_LABEL: ${{ inputs.action_label }}
+          NOTICE_ACTION_URL: ${{ inputs.action_url }}
+          NOTICE_ID: ${{ inputs.notice_id }}
+        run: |
+          python3 -X utf8 tools/notices.py --repo "$GITHUB_REPOSITORY" dispatch

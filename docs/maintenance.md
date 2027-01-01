@@ -117,3 +117,13 @@ Windows 版本单调递增，已公开的稳定版和暂停分发的版本都占
 ```
 
 GitHub 不可变发行锁定已公开附件与标签，允许更新正文、prerelease 和 latest 状态，与暂停分发方式兼容。启用前先在测试仓库验证公开、暂停与保留历史补丁的全过程。后续在发行环境接入 Windows 代码签名，使用现有签名参数，验收签名与时间戳后再要求签名产物。
+
+## 5. 紧急通知维护（`notices` 分支）
+
+仓库提供手动工作流 `.github/workflows/manage-notices.yml`（通过 GitHub Actions `workflow_dispatch` 触发），用于维护独立分支 `notices` 中的 `notices.json`，不污染 `main` 提交历史，也不触发 CI。
+
+登录 GitHub 打开仓库 **Actions → 管理紧急通知 (Notices) → Run workflow**，直接复用仓库内置 `GITHUB_TOKEN` 执行 `tools/notices.py`：
+
+- 支持 `add`（新增发布）、`replace_all`（覆盖为单条）、`disable` / `enable` / `remove`（按 ID 启停/删除）、`clear`（一键清空）、`list`（查看列表与 CDN 状态）、`init`（初始化 `notices` 分支）。
+- 表单正文框为单行输入，可用 `\n` 表示换行；版本范围支持 `<=1.0.4`、`>=1.0.0`、`1.0.0..1.0.4` 或精确版本 `1.0.4`（留空为全部版本）。
+- 每次执行完毕会在工作流 **Summary** 页展示当前通知表、模拟弹窗预览与 CDN 同步状态。
