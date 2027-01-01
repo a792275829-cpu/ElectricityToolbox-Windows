@@ -637,3 +637,27 @@ fn recovery_notifies_once_and_only_cleans_owned_success() {
     assert!(cache::cleanup(home, parent, &state).is_some());
     assert!(!cache.exists());
 }
+
+#[test]
+fn recovery_waits_for_installing_transition_to_finish() {
+    let fixture = Fixture::new();
+    let home = fixture.home.path().to_path_buf();
+    let status = home.join("state/windows-update.json");
+    crate::service_config::save(
+        &status,
+        &json!({"state":"installing","version":"1.2"}),
+    )
+    .unwrap();
+    let status_writer = status.clone();
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        crate::service_config::save(
+            &status_writer,
+            &json!({"state":"failed","version":"1.2","error":"delayed rollback"}),
+        )
+        .unwrap();
+    });
+    let result = recovery_with_poll(&home, "1.0", 40, Duration::from_millis(10));
+    writer.join().unwrap();
+    assert_eq!(result["error"], "delayed rollback");
+}

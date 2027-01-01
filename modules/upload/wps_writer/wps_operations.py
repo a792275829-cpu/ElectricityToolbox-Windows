@@ -826,11 +826,68 @@ def _read_native_regions(path, archive, grouped, members, binary, version, share
 
 
 _LEGACY_NODE_PRICE_RANGES = {
-    ("全省汇总", "A2:CR2"): ("节点电价汇总", "B2:CS2"),
-    ("全省汇总", "A4:CR4"): ("节点电价汇总", "B3:CS3"),
-    ("海风汇总", "A2:CR2"): ("节点电价汇总", "B8:CS8"),
-    ("海风汇总", "A4:CR4"): ("节点电价汇总", "B9:CS9"),
+    ("全省汇总", "A2:CR2"): ("日前节点电价汇总", "B2:CS2"),
+    ("全省汇总", "A4:CR4"): ("实时节点电价汇总", "B3:CS3"),
+    ("海风汇总", "A2:CR2"): ("日前节点电价汇总", "B8:CS8"),
+    ("海风汇总", "A4:CR4"): ("实时节点电价汇总", "B9:CS9"),
 }
+_SPLIT_TO_LEGACY_NODE_PRICE_RANGES = {
+    target: source for source, target in _LEGACY_NODE_PRICE_RANGES.items()
+}
+_NODE_PRICE_COMPAT_SHEETS = {
+    "全省汇总",
+    "海风汇总",
+    "节点电价汇总",
+    "日前节点电价汇总",
+    "实时节点电价汇总",
+}
+_DAYAHEAD_NODE_PRICE_ROWS = {2, 4, 6, 8, 10, 12}
+_REALTIME_NODE_PRICE_ROWS = {3, 5, 7, 9, 11, 13}
+
+
+def _resolve_node_price_requests(
+    workbook_path: Path, requests: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    if not any(sheet_name in _NODE_PRICE_COMPAT_SHEETS for sheet_name, _ in requests):
+        return requests
+    sheets = set(read_excel_sheet_names(workbook_path))
+    from openpyxl.utils import range_boundaries
+
+    resolved: list[tuple[str, str]] = []
+    for request in requests:
+        sheet_name, source_range = request
+        if sheet_name in sheets:
+            resolved.append(request)
+            continue
+        if request in _LEGACY_NODE_PRICE_RANGES:
+            split_sheet, target_range = _LEGACY_NODE_PRICE_RANGES[request]
+            if split_sheet in sheets:
+                resolved.append((split_sheet, target_range))
+            elif "节点电价汇总" in sheets:
+                resolved.append(("节点电价汇总", target_range))
+            else:
+                resolved.append(request)
+            continue
+        if sheet_name in {"日前节点电价汇总", "实时节点电价汇总"}:
+            if "节点电价汇总" in sheets:
+                resolved.append(("节点电价汇总", source_range))
+            elif request in _SPLIT_TO_LEGACY_NODE_PRICE_RANGES:
+                legacy_sheet, legacy_range = _SPLIT_TO_LEGACY_NODE_PRICE_RANGES[request]
+                resolved.append((legacy_sheet, legacy_range) if legacy_sheet in sheets else request)
+            else:
+                resolved.append(request)
+            continue
+        if sheet_name == "节点电价汇总":
+            _, top, _, bottom = range_boundaries(source_range)
+            if top == bottom:
+                if top in _DAYAHEAD_NODE_PRICE_ROWS and "日前节点电价汇总" in sheets:
+                    resolved.append(("日前节点电价汇总", source_range))
+                    continue
+                if top in _REALTIME_NODE_PRICE_ROWS and "实时节点电价汇总" in sheets:
+                    resolved.append(("实时节点电价汇总", source_range))
+                    continue
+        resolved.append(request)
+    return resolved
 
 
 def read_excel_ranges(
@@ -841,13 +898,7 @@ def read_excel_ranges(
         raise FileNotFoundError(f"找不到表格文件：{workbook_path}")
     if not requests:
         return []
-    if any(request in _LEGACY_NODE_PRICE_RANGES for request in requests):
-        sheets = set(read_excel_sheet_names(workbook_path))
-        if "节点电价汇总" in sheets:
-            requests = [
-                request if request[0] in sheets else _LEGACY_NODE_PRICE_RANGES.get(request, request)
-                for request in requests
-            ]
+    requests = _resolve_node_price_requests(workbook_path, requests)
 
     from shared.native.excel import backend_mode, native_binary
 

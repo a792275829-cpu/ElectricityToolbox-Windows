@@ -189,17 +189,17 @@
           "target_end": "O26"
         },
         {
-          "source_sheet": "全省汇总",
-          "source_start": "A2",
-          "source_end": "CR2",
+          "source_sheet": "日前节点电价汇总",
+          "source_start": "B2",
+          "source_end": "CS2",
           "target_sheet": "全省节点均价（日更）",
           "target_start": "B3",
           "target_end": "CS3"
         },
         {
-          "source_sheet": "海风汇总",
-          "source_start": "A2",
-          "source_end": "CR2",
+          "source_sheet": "日前节点电价汇总",
+          "source_start": "B8",
+          "source_end": "CS8",
           "target_sheet": "全省节点均价（日更）",
           "target_start": "B5",
           "target_end": "CS5"
@@ -326,17 +326,17 @@
           "target_end": "Q26"
         },
         {
-          "source_sheet": "全省汇总",
-          "source_start": "A4",
-          "source_end": "CR4",
+          "source_sheet": "实时节点电价汇总",
+          "source_start": "B3",
+          "source_end": "CS3",
           "target_sheet": "全省节点均价（日更）",
           "target_start": "B4",
           "target_end": "CS4"
         },
         {
-          "source_sheet": "海风汇总",
-          "source_start": "A4",
-          "source_end": "CR4",
+          "source_sheet": "实时节点电价汇总",
+          "source_start": "B9",
+          "source_end": "CS9",
           "target_sheet": "全省节点均价（日更）",
           "target_start": "B6",
           "target_end": "CS6"

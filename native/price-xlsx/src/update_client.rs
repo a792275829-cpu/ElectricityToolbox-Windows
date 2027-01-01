@@ -219,18 +219,35 @@ impl Attempt<'_> {
     }
 }
 
+const RECOVERY_INSTALLING_POLL_ATTEMPTS: usize = 150;
+const RECOVERY_INSTALLING_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
 fn recovery(home: &Path, current: &str) -> Value {
+    recovery_with_poll(
+        home,
+        current,
+        RECOVERY_INSTALLING_POLL_ATTEMPTS,
+        RECOVERY_INSTALLING_POLL_INTERVAL,
+    )
+}
+
+fn recovery_with_poll(
+    home: &Path,
+    current: &str,
+    max_attempts: usize,
+    interval: Duration,
+) -> Value {
     if let Some(dir) = cache::directory(home) {
         cache::prune(&dir, MAX_FILE);
     }
     let path = home.join("state/windows-update.json");
     let mut error = None;
-    for _ in 0..50 {
+    for _ in 0..max_attempts {
         let Some(mut state) = read_json(&path, MAX_INFO) else {
             break;
         };
         if state["state"] == "installing" {
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(interval);
             continue;
         }
         if state["state"] == "failed" && state["notified"] != true {

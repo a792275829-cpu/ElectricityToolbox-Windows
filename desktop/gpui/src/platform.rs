@@ -49,11 +49,13 @@ fn update_ready_token() -> Option<String> {
     (!token.is_empty()).then(|| token.to_owned())
 }
 
-pub fn record_startup_error(app_home: Option<&Path>, stage: &str, error: &str) {
-    let Some(home) = app_home.map(Path::to_path_buf).or_else(fallback_app_home) else {
-        return;
-    };
-    let clean = crate::redaction::redact(error).replace(['\r', '\n'], " ");
+pub fn is_update_relaunch() -> bool {
+    update_ready_token().is_some()
+}
+
+fn append_startup_log(app_home: Option<&Path>, level: &str, stage: &str, message: &str) -> Option<(PathBuf, String)> {
+    let home = app_home.map(Path::to_path_buf).or_else(fallback_app_home)?;
+    let clean = crate::redaction::redact(message).replace(['\r', '\n'], " ");
     let _ = (|| -> std::io::Result<()> {
         use std::io::Write;
         let dir = home.join("logs");
@@ -72,9 +74,20 @@ pub fn record_startup_error(app_home: Option<&Path>, stage: &str, error: &str) {
             .append(true)
             .open(&log_path)?;
         let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
-        writeln!(file, "[{now}] [ERROR] [{stage}] {clean}")?;
+        writeln!(file, "[{now}] [{level}] [{stage}] {clean}")?;
         Ok(())
     })();
+    Some((home, clean))
+}
+
+pub fn record_startup_info(app_home: Option<&Path>, stage: &str, message: &str) {
+    let _ = append_startup_log(app_home, "INFO", stage, message);
+}
+
+pub fn record_startup_error(app_home: Option<&Path>, stage: &str, error: &str) {
+    let Some((home, clean)) = append_startup_log(app_home, "ERROR", stage, error) else {
+        return;
+    };
 
     if let Some(token) = update_ready_token() {
         let _ = (|| -> std::io::Result<()> {
@@ -495,13 +508,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("state")).unwrap();
         std::fs::write(dir.join("state/startup-error.json"), "{}").unwrap();
+        record_startup_info(
+            Some(&dir),
+            "gpui-startup",
+            "开窗前初始化完成 total=120ms",
+        );
         record_startup_error(
             Some(&dir),
             "gpui-startup",
             "准备失败 password=secret-token\n第二行",
         );
         let content = std::fs::read_to_string(dir.join("logs/desktop-startup.log")).unwrap();
-        assert!(content.contains("[gpui-startup]"), "{content}");
+        assert!(content.contains("[INFO] [gpui-startup]"), "{content}");
+        assert!(content.contains("[ERROR] [gpui-startup]"), "{content}");
         assert!(content.contains("准备失败"), "{content}");
         assert!(!content.contains("secret-token"), "{content}");
         clear_startup_error(&dir);

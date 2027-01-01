@@ -57,6 +57,17 @@ class NodePriceTests(unittest.TestCase):
         workbook.close()
         return path
 
+    def assert_blank_rows(self, sheet, rows):
+        for row in rows:
+            for column in range(1, len(NODE_TIME_SLOTS) + 2):
+                cell = sheet.cell(row, column)
+                self.assertIsNone(cell.value)
+                self.assertIsNone(cell.fill.fill_type)
+                self.assertIsNone(cell.border.left.style)
+                self.assertIsNone(cell.border.right.style)
+                self.assertIsNone(cell.border.top.style)
+                self.assertIsNone(cell.border.bottom.style)
+
     def test_identical_duplicates_count_once_in_summary(self):
         """同名节点按时点比较数值，重复行不得改变均价或全省电价。"""
         paths = [self.source(), self.source("实时", "2026-11-10")]
@@ -73,19 +84,30 @@ class NodePriceTests(unittest.TestCase):
             output = summary.run_summary(self.folder, self.folder / "测试汇总.xlsx")
         workbook = load_workbook(output, data_only=True)
         try:
-            self.assertEqual(workbook.sheetnames, ["海门", "节点电价汇总"])
-            sheet = workbook["节点电价汇总"]
-            for row, label, expected in (
-                (2, "全省日前", [i - 50.25 for i in range(96)]),
-                (3, "全省实时", [i - 50.25 for i in range(96)]),
-                (8, "海风日前", list(range(96))),
-                (9, "海风实时", list(range(96))),
+            self.assertEqual(workbook.sheetnames, ["海门", "日前节点电价汇总", "实时节点电价汇总"])
+            dayahead = workbook["日前节点电价汇总"]
+            realtime = workbook["实时节点电价汇总"]
+            for sheet in (dayahead, realtime):
+                self.assertEqual(sheet.freeze_panes, "B2")
+                self.assertEqual(sheet["A1"].value, "元/MWh")
+                self.assertEqual([cell.value for cell in sheet[1]][1:], NODE_TIME_SLOTS)
+                self.assertEqual(sheet.max_row, 15)
+            for sheet, row, label, expected in (
+                (dayahead, 2, "全省日前", [i - 50.25 for i in range(96)]),
+                (realtime, 3, "全省实时", [i - 50.25 for i in range(96)]),
+                (dayahead, 8, "海风日前", list(range(96))),
+                (realtime, 9, "海风实时", list(range(96))),
             ):
                 self.assertEqual(sheet.cell(row, 1).value, label)
                 self.assertEqual([cell.value for cell in sheet[row][1:]], expected)
                 self.assertTrue(all(cell.number_format == "0.00" for cell in sheet[row][1:]))
-            self.assertEqual(sheet["B15"].value, "2026-11-12")
-            self.assertEqual(sheet["B16"].value, "2026-11-10")
+                self.assertTrue(all(cell.fill.fill_type == "solid" for cell in sheet[row][1:]))
+            self.assert_blank_rows(dayahead, (3, 5, 7, 9, 11, 13, 14))
+            self.assert_blank_rows(realtime, (2, 4, 6, 8, 10, 12, 14))
+            self.assertEqual(dayahead["A15"].value, "日前来源日期")
+            self.assertEqual(dayahead["B15"].value, "2026-11-12")
+            self.assertEqual(realtime["A15"].value, "实时来源日期")
+            self.assertEqual(realtime["B15"].value, "2026-11-10")
         finally:
             workbook.close()
         self.assertEqual([p.read_bytes() for p in paths], originals)
@@ -114,11 +136,23 @@ class NodePriceTests(unittest.TestCase):
         self.source()
         output = summary.run_summary(self.folder, self.folder / "测试汇总.xlsx")
         workbook = load_workbook(output, data_only=True)
-        self.assertEqual(workbook.sheetnames, ["节点电价汇总"])
-        self.assertEqual(workbook.active["B16"].value, "未提供")
-        for row in (3, 4, 9):
-            self.assertTrue(all(cell.value is None for cell in workbook.active[row][1:]))
-        workbook.close()
+        try:
+            self.assertEqual(workbook.sheetnames, ["日前节点电价汇总", "实时节点电价汇总"])
+            dayahead = workbook["日前节点电价汇总"]
+            realtime = workbook["实时节点电价汇总"]
+            self.assertEqual(dayahead["A15"].value, "日前来源日期")
+            self.assertEqual(dayahead["B15"].value, "2026-11-12")
+            self.assertEqual(realtime["A15"].value, "实时来源日期")
+            self.assertEqual(realtime["B15"].value, "未提供")
+            self.assertTrue(all(cell.value is None for cell in dayahead[4][1:]))
+            for row, label in zip((3, 5, 7, 9, 11, 13), ("全省实时", "煤核实时", "气机实时", "海风实时", "光伏实时", "清远实时")):
+                self.assertEqual(realtime.cell(row, 1).value, label)
+                self.assertTrue(all(cell.value is None for cell in realtime[row][1:]))
+                self.assertTrue(all(cell.fill.fill_type is None for cell in realtime[row][1:]))
+            self.assert_blank_rows(dayahead, (3, 5, 7, 9, 11, 13, 14))
+            self.assert_blank_rows(realtime, (2, 4, 6, 8, 10, 12, 14))
+        finally:
+            workbook.close()
 
     def test_builtin_summary_uses_matched_nodes_and_leaves_missing_market_blank(self):
         path = self.source()
@@ -134,16 +168,20 @@ class NodePriceTests(unittest.TestCase):
         output = summary.run_summary(self.folder, self.folder / "测试汇总.xlsx")
         workbook = load_workbook(output, data_only=True)
         try:
-            sheet = workbook["节点电价汇总"]
-            self.assertEqual([cell.value for cell in sheet[1]][1:], NODE_TIME_SLOTS)
+            dayahead = workbook["日前节点电价汇总"]
+            realtime = workbook["实时节点电价汇总"]
+            self.assertEqual([cell.value for cell in dayahead[1]][1:], NODE_TIME_SLOTS)
+            self.assertEqual([cell.value for cell in realtime[1]][1:], NODE_TIME_SLOTS)
             for row, label, expected in ((4, "煤核日前", 20), (6, "气机日前", 40),
                                          (10, "光伏日前", 50), (12, "清远日前", 60)):
-                self.assertEqual(sheet.cell(row, 1).value, label)
-                self.assertEqual([cell.value for cell in sheet[row][1:]], [expected] * 96)
-                self.assertTrue(all(cell.number_format == "0.00" for cell in sheet[row][1:]))
-                self.assertTrue(all(cell.value is None for cell in sheet[row + 1][1:]))
-            self.assertEqual(sheet["B15"].value, "2026-11-12")
-            self.assertEqual(sheet["B16"].value, "未提供")
+                self.assertEqual(dayahead.cell(row, 1).value, label)
+                self.assertEqual([cell.value for cell in dayahead[row][1:]], [expected] * 96)
+                self.assertTrue(all(cell.number_format == "0.00" for cell in dayahead[row][1:]))
+                self.assertTrue(all(cell.value is None for cell in realtime[row + 1][1:]))
+            self.assert_blank_rows(dayahead, (3, 5, 7, 9, 11, 13, 14))
+            self.assert_blank_rows(realtime, (2, 4, 6, 8, 10, 12, 14))
+            self.assertEqual(dayahead["B15"].value, "2026-11-12")
+            self.assertEqual(realtime["B15"].value, "未提供")
         finally:
             workbook.close()
         self.assertEqual(parse_node_prices(path).group_counts, {"煤核": 2, "气机": 1, "光伏": 1, "清远": 1})
