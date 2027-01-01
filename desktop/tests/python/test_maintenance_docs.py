@@ -158,7 +158,10 @@ class MaintenanceDocumentationTests(unittest.TestCase):
 
     def test_only_current_workflow_entry_points_and_pinned_actions(self):
         workflows = ROOT / ".github/workflows"
-        self.assertEqual({p.name for p in workflows.glob("*.yml")}, {"windows-desktop.yml", "release.yml"})
+        self.assertEqual(
+            {p.name for p in workflows.glob("*.yml")},
+            {"windows-desktop.yml", "release.yml", "manage-notices.yml"},
+        )
         docs = (ROOT / "docs/maintenance.md").read_text(encoding="utf-8")
         common = "./.github/actions/windows-toolchain"
         action = (ROOT / ".github/actions/windows-toolchain/action.yml").read_text(encoding="utf-8")
@@ -167,7 +170,8 @@ class MaintenanceDocumentationTests(unittest.TestCase):
             self.assertIn(step, action)
         for path in workflows.glob("*.yml"):
             self.assertIn(path.name, docs)
-            self.assertIn(f"uses: {common}", path.read_text(encoding="utf-8"))
+            if path.name in {"windows-desktop.yml", "release.yml"}:
+                self.assertIn(f"uses: {common}", path.read_text(encoding="utf-8"))
         for text in (action, *(p.read_text(encoding="utf-8") for p in workflows.glob("*.yml"))):
             for reference in re.findall(r"^\s*- uses: (.*)$", text, re.M):
                 if reference != common:
@@ -176,6 +180,9 @@ class MaintenanceDocumentationTests(unittest.TestCase):
         for marker in ("build-and-verify:", "environment: release", "needs: build-and-verify",
                        "id-token: write", "attestations: write", "tools/release_ci.py"):
             self.assertIn(marker, release)
+        notices_wf = (workflows / "manage-notices.yml").read_text(encoding="utf-8")
+        for marker in ("workflow_dispatch:", "permissions: {}", "contents: write", "tools/notices.py"):
+            self.assertIn(marker, notices_wf)
 
     def test_runtime_lock_tracks_all_direct_pins_and_playwright_matches_node(self):
         windows = ROOT / "packaging/windows"
