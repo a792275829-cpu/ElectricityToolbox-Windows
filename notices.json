@@ -1,4 +1,12 @@
 {
   "schema_version": 1,
-  "notices": []
+  "notices": [
+    {
+      "id": "2027-01-02-notice-1",
+      "enabled": true,
+      "level": "info",
+      "title": "test",
+      "content": "tset"
+    }
+  ]
 }
