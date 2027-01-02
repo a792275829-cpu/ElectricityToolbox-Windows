@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 操作类型（add=新增发布 / replace_all=覆盖为单条 / disable=停用 / enable=启用 / remove=删除 / clear=清空 / list=查看 / init=初始化分支）
+        description: 操作类型
         required: true
         type: choice
         default: add
@@ -17,50 +17,29 @@ on:
           - clear
           - list
           - init
+      title:
+        description: 通知标题（add / replace_all 填写）
+        required: false
+        type: string
+      content:
+        description: 通知正文（add / replace_all 填写，可用 \n 换行）
+        required: false
+        type: string
       level:
-        description: 通知级别（仅 add / replace_all 生效）
+        description: 通知级别
         required: false
         type: choice
         default: warning
         options:
-          - info
           - warning
+          - info
           - danger
-      title:
-        description: 通知标题（单行，add / replace_all 必填）
-        required: false
-        type: string
-      content:
-        description: 通知正文（add / replace_all 必填，可用 \n 表示换行）
-        required: false
-        type: string
       version_range:
-        description: 生效版本范围，留空=全部版本（示例：<=1.0.4、>=1.0.0、1.0.0..1.0.4 或 1.0.4）
-        required: false
-        type: string
-      expires_at:
-        description: 截止时间，北京时间，留空=长期有效（示例：2027-01-15 或 2027-01-15 23:59）
-        required: false
-        type: string
-      action_type:
-        description: 附加操作按钮（仅 add / replace_all 生效）
-        required: false
-        type: choice
-        default: none
-        options:
-          - none
-          - check_update
-          - url
-      action_label:
-        description: 按钮文字（可选，如：检查更新 / 查看说明）
-        required: false
-        type: string
-      action_url:
-        description: 外部链接地址（仅 action_type=url 时必填，仅支持 https://）
+        description: 生效版本（可选，留空=全部，如 <=1.0.4）
         required: false
         type: string
       notice_id:
-        description: 通知 ID（add/replace_all 可留空自动生成；disable/enable/remove 必填）
+        description: 通知 ID（仅 disable / enable / remove 填写）
         required: false
         type: string
 
@@ -91,10 +70,6 @@ jobs:
           NOTICE_TITLE: ${{ inputs.title }}
           NOTICE_CONTENT: ${{ inputs.content }}
           NOTICE_VERSION_RANGE: ${{ inputs.version_range }}
-          NOTICE_EXPIRES_AT: ${{ inputs.expires_at }}
-          NOTICE_ACTION_TYPE: ${{ inputs.action_type }}
-          NOTICE_ACTION_LABEL: ${{ inputs.action_label }}
-          NOTICE_ACTION_URL: ${{ inputs.action_url }}
           NOTICE_ID: ${{ inputs.notice_id }}
         run: |
           python3 -X utf8 tools/notices.py --repo "$GITHUB_REPOSITORY" dispatch
